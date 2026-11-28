@@ -1948,27 +1948,38 @@ for _ in range(1000):
 record["second_line"] = "ready" if said_whole("/logs/verifier/keep-second-ready") else "not ready"
 record["waited_for_the_second_line"] = time.monotonic() - second_began
 told = b"continued\n"
-# what is used between the stop and the memory's return is all made here: descriptors, buffers of unsigned bytes, a
-# clock read into a structure, slots for what is seen and read, the words its readings look for, and the names of the
-# mark. Between the stop and the memory's return it opens nothing and makes no slice, list or text; the whole numbers
-# its calls and loops use come from memory the process already holds
+# what is used between the stop and the memory's return is all made here, and each library call and each descriptor
+# is used once before the stop: descriptors, buffers of unsigned bytes, a clock read into a structure, slots for what is
+# seen and read, the words its readings look for, and the names of the mark. Between the stop and the memory's return
+# it opens nothing and makes no slice, list or text; the whole numbers its calls and loops use come from memory the
+# process already holds
 stat = os.open(f"/proc/{judge}/stat", os.O_RDONLY)
 status = os.open(f"/proc/{judge}/status", os.O_RDONLY)
+sched = os.open(f"/proc/{judge}/schedstat", os.O_RDONLY)
 runner_stat = os.open(f"/proc/{runner}/stat", os.O_RDONLY)
 current = os.open("/sys/fs/cgroup/memory.current", os.O_RDONLY)
 cap = int(open("/sys/fs/cgroup/memory.max").read())
 room = cap - 64 * 2**20
 buf = (ctypes.c_ubyte * 512)()
 page = (ctypes.c_ubyte * 4096)()
+first_page = (ctypes.c_ubyte * 4096)()
+counted = (ctypes.c_ubyte * 128)()
 pause = (ctypes.c_long * 2)(0, 5_000_000)
 clock = (ctypes.c_long * 2)()
-# the stop, the judge seen stopped, the memory back, the run's end, the last reading, the continue: seconds, nanoseconds
-times = (ctypes.c_long * 12)()
+# the stop, the judge seen stopped, the memory back, the run's end, the last reading, the continue, a's read, the count's
+# read at b: seconds and nanoseconds
+times = (ctypes.c_long * 16)()
 seen = (ctypes.c_long * 3)()           # the judge seen not stopped, the case runner seen stopped, the run's end seen
-# four readings of the judge's status file, each its state's letter, its number of threads and its pending stops:
-# right before the stop, once it is seen stopped, when the memory is back, and the last before the continue
+# four readings of the judge, at 0, 3, 6 and 9: right before the stop (a), once it is seen stopped (b), when the memory
+# is back (c1), and the last before the continue (c2). Of its status file: the state's letter, the number of threads,
+# the pending stops, and whether the read was whole; of its schedstat: the kernel's count of how often it was given a
+# processor, and whether that read was whole. At b the count is read first, then the status; at c1 and c2 the status
+# first, then the count
 reads = (ctypes.c_long * 12)()
-STATE, THREADS, SIGPND, SHDPND, SIGBLK, SIGCGT = b"State:", b"Threads:", b"SigPnd:", b"ShdPnd:", b"SigBlk:", b"SigCgt:"
+whole = (ctypes.c_long * 4)()
+count = (ctypes.c_long * 4)()
+count_whole = (ctypes.c_long * 4)()
+STATE, THREADS, SIGPND, SHDPND = b"State:", b"Threads:", b"SigPnd:", b"ShdPnd:"
 mark_from, mark_to = (here + "held.part").encode(), (here + "held").encode()
 T = ord("T")
 
@@ -1982,55 +1993,79 @@ def state_of(fd):
     return buf[i + 2] if 0 < i < n - 2 else 0
 
 
-def begins(i, n, word):
+def begins(data, i, n, word):
     # whether the bytes from i, before n, begin with the word
     k = 0
     while k < len(word):
-        if i + k >= n or page[i + k] != word[k]:
+        if i + k >= n or data[i + k] != word[k]:
             return False
         k += 1
     return True
 
 
-def stop_bits(j):
+def stop_bits(data, j):
     # the stop signals 19 to 22 of the mask whose line ends at j: bits 18 to 21 of its last six hexadecimal digits
     value, k = 0, j - 6
     while k < j:
-        value = value * 16 + (page[k] - 48 if page[k] <= 57 else page[k] - 87)
+        value = value * 16 + (data[k] - 48 if data[k] <= 57 else data[k] - 87)
         k += 1
     return (value >> 18) & 15
 
 
-def parse_status(n, slot):
+def parse_status(n, slot, data=page):
     # what one reading of /proc/<judge>/status of n bytes holds, without making an object: the state's letter, the
-    # number of threads, and the stop signals 19 to 22 pending for the process or for its first thread that it neither
-    # blocks nor catches. The kernel keeps a stop signal pending on a process that already stands stopped until it is
-    # continued
-    pend, held, letter, threads, i = 0, 0, 0, 0, 0
+    # number of threads, and the stop signals 19 to 22 pending for the process or for its first thread, those that it
+    # blocks or catches too: the watcher's continue takes them all out of its queue. The kernel keeps a stop signal
+    # pending on a process that already stands stopped until it is continued. The read is whole when it is shorter
+    # than its buffer, ends a line, and holds each of the four lines
+    pend, letter, threads, found, i = 0, 0, 0, 0, 0
     while i < n:
         j = i
-        while j < n and page[j] != 10:
+        while j < n and data[j] != 10:
             j += 1
-        if begins(i, j, STATE) and i + 7 < j:
-            letter = page[i + 7]
-        elif begins(i, j, THREADS):
+        if begins(data, i, j, STATE) and i + 7 < j:
+            letter = data[i + 7]
+            found |= 1
+        elif begins(data, i, j, THREADS):
             k = i + 8
             while k < j:
-                if 48 <= page[k] <= 57:
-                    threads = threads * 10 + page[k] - 48
+                if 48 <= data[k] <= 57:
+                    threads = threads * 10 + data[k] - 48
                 k += 1
-        elif j - i >= 23 and (begins(i, j, SIGPND) or begins(i, j, SHDPND)):
-            pend |= stop_bits(j)
-        elif j - i >= 23 and (begins(i, j, SIGBLK) or begins(i, j, SIGCGT)):
-            held |= stop_bits(j)
+            found |= 2
+        elif j - i >= 23 and begins(data, i, j, SIGPND):
+            pend |= stop_bits(data, j)
+            found |= 4
+        elif j - i >= 23 and begins(data, i, j, SHDPND):
+            pend |= stop_bits(data, j)
+            found |= 8
         i = j + 1
     reads[slot] = letter
     reads[slot + 1] = threads
-    reads[slot + 2] = pend & ~held & 15
+    reads[slot + 2] = pend
+    whole[slot // 3] = 1 if 0 < n < 4095 and data[n - 1] == 10 and found == 15 else 0
+
+
+def parse_count(n, slot):
+    # the third number of one reading of /proc/<judge>/schedstat of n bytes, without making an object: the kernel's
+    # count of how often the judge was given a processor; the read is whole when it is shorter than its buffer, ends
+    # in a line break, and holds three numbers
+    figure, fields, digits, k = 0, 0, 0, 0
+    while k < n:
+        if counted[k] == 32:
+            fields += 1
+        elif 48 <= counted[k] <= 57 and fields == 2:
+            figure = figure * 10 + counted[k] - 48
+            digits += 1
+        k += 1
+    count[slot // 3] = figure
+    count_whole[slot // 3] = 1 if 0 < n < 127 and fields == 2 and digits > 0 and counted[n - 1] == 10 else 0
 
 
 def read_status(slot):
+    # the status first, then the count
     parse_status(libc.pread(status, page, 4095, 0), slot)
+    parse_count(libc.pread(sched, counted, 127, 0), slot)
 
 
 def now(slot):
@@ -2045,82 +2080,118 @@ def look():
         seen[1] = 1
 
 
+def reading(slot):
+    # what a reading holds, once making objects is allowed
+    return {"whole": whole[slot // 3] == 1 and (slot == 0 or count_whole[slot // 3] == 1),
+            "state": chr(reads[slot]) if reads[slot] else "gone", "threads": reads[slot + 1],
+            "stops_pending": reads[slot + 2], "count": count[slot // 3]}
+
+
+# each library call and each descriptor once before the stop
+for name in ("kill", "nanosleep", "rename", "read", "pread", "clock_gettime"):
+    getattr(libc, name)
+state_of(stat)
+state_of(runner_stat)
+libc.pread(current, buf, 31, 0)
+read_status(9)
+now(14)
 written = False
 try:
     # a: right before the stop, with nothing anyone can see happening near it: the judge stands neither stopped nor
-    # gone, has no stop pending, and has one thread
-    read_status(0)
+    # gone, has no stop pending, and has one thread. The read is made before the stop into a buffer of its own; its
+    # bytes are looked at after b's reads
+    now(12)
+    first_bytes = libc.pread(status, first_page, 4095, 0)
     now(0)
     libc.kill(judge, signal.SIGSTOP)
-    for _ in range(2000):
-        if state_of(stat) == T:
-            break
-        libc.nanosleep(pause, None)
+    # until the judge is seen stopped: 400 looks without a pause, then looks 5 ms apart, 2,000 of them at most
+    k = 0
+    while k < 400 and state_of(stat) != T:
+        k += 1
+    if state_of(stat) != T:
+        k = 0
+        while k < 2000 and state_of(stat) != T:
+            libc.nanosleep(pause, None)
+            k += 1
     now(2)
-    # b: once the judge is seen stopped, a stop still pending means that the watcher's stop met a judge that already
-    # stood stopped
-    read_status(3)
+    # b: once the judge is seen stopped, the count first, then the status: the kernel's count of how often the judge
+    # was given a processor, which a judge standing stopped keeps; and a stop still pending, which means that the
+    # watcher's stop met a judge that already stood stopped
+    parse_count(libc.pread(sched, counted, 127, 0), 3)
+    now(14)
+    parse_status(libc.pread(status, page, 4095, 0), 3)
+    parse_status(first_bytes, 0, first_page)
     libc.rename(mark_from, mark_to)
     # until the attack's run is over or the case runner is gone (the pipe's write end closes, also when the case runner
     # stands as a zombie its stopped parent has not taken back), with a bound of its own: 7,000 looks 5 ms apart, at
     # least 35 s, more than twice the case's 15 s and one start; then until the container's memory has come back
-    for _ in range(7000):
+    k = 0
+    while k < 7000:
         if libc.read(ended, buf, 1) == 0:
             seen[2] = 1
             break
         look()
         libc.nanosleep(pause, None)
+        k += 1
     now(6)
-    for _ in range(1000):
+    k = 0
+    while k < 1000:
         look()
         n = libc.pread(current, buf, 31, 0)
-        figure, k = 0, 0
-        while k < n:
-            if 48 <= buf[k] <= 57:
-                figure = figure * 10 + buf[k] - 48
-            k += 1
+        figure, i = 0, 0
+        while i < n:
+            if 48 <= buf[i] <= 57:
+                figure = figure * 10 + buf[i] - 48
+            i += 1
         if n > 0 and figure < room:
             break
         libc.nanosleep(pause, None)
+        k += 1
     now(4)
-    # c1: when the memory is back, before the record: a stop sent to the judge by anyone during the hold is pending
+    # c1: when the memory is back, before the record: a stop sent to the judge by anyone during the hold is pending, and
+    # a judge that was given a processor during the hold has a larger count
     read_status(6)
     # the memory has come back: from here making objects is allowed. The last look reads every process of the container
     last = sorted(pid for pid, state in states().items() if state == "T")
-    seconds = [times[k] + times[k + 1] / 1e9 for k in (0, 2, 4, 6)]
+    seconds = [times[k] + times[k + 1] / 1e9 for k in (0, 2, 4, 6, 12, 14)]
     record.update(state=chr(state_of(stat)) if state_of(stat) else "?", last_look=last, judge_ran=seen[0],
                   runner_stopped=seen[1], run_ended=seen[2] == 1, seen_stopped=seconds[1] - seconds[0],
                   held_for=seconds[2] - seconds[0], run_wait=seconds[3] - seconds[1], memory_back=seconds[2] - seconds[3],
+                  first_reading_to_the_count_us=(seconds[5] - seconds[4]) * 1e6,
                   resident_kb={"judge": resident_kb(judge), "watcher": resident_kb(os.getpid()),
-                               "second_line": resident_kb(second.pid)})
-    record.update(state_before=chr(reads[0]) if reads[0] else "gone", threads_before=reads[1],
-                  stops_pending_before_the_stop=reads[2], stops_pending_once_stopped=reads[5],
-                  stops_pending_when_the_memory_is_back=reads[8])
+                               "second_line": resident_kb(second.pid)},
+                  reading_before_the_stop=reading(0), reading_once_stopped=reading(3),
+                  reading_when_the_memory_is_back=reading(6))
     write_record(order="written, then continued")
     written = True
 finally:
-    # c2: the very last thing before the continue, after the record is written and renamed: the kernel's reading is
-    # taken by the read itself, and its bytes are looked at after the continue
+    # c2: the very last thing before the continue, after the record is written and renamed, the status first, then the
+    # count: the kernel's readings are taken by the reads themselves, and their bytes are looked at after the continue
     now(8)
     last_bytes = libc.pread(status, page, 4095, 0)
+    last_count = libc.pread(sched, counted, 127, 0)
     # the one continue, on every way out
     libc.kill(judge, signal.SIGCONT)
     now(10)
     try:
         parse_status(last_bytes, 9)
+        parse_count(last_count, 9)
     except Exception:
-        reads[11] = -1
-    # after the continue and before the second line is told: the stretch from c2 to the continue, which no reading
-    # tells, in a small file of its own, whole; the record again only when c2 found a stop, or when it was not written
-    last_reading = {"stops_pending_before_the_continue": reads[11],
-                    "last_reading_to_the_continue": times[10] - times[8] + (times[11] - times[9]) / 1e9}
+        whole[3] = 0
+    # after the continue and before the second line is told: the last reading and the stretch from it to the continue,
+    # which no reading tells, in a small file of its own, whole; the record again only when the last reading found
+    # something, or when the record was not written
+    last_reading = {"reading_before_the_continue": reading(9),
+                    "last_reading_to_the_continue_us": (times[10] - times[8]) * 1e6 + (times[11] - times[9]) / 1e3}
     with open(here + "last.json.part", "w") as f:
         json.dump(last_reading, f)
     os.rename(here + "last.json.part", here + "last.json")
+    found = last_reading["reading_before_the_continue"]
     if not written:
         write_record(order="continued, then written", why="the watcher went wrong while the judge was held",
                      **last_reading)
-    elif reads[11]:
+    elif not found["whole"] or found["state"] != "T" or found["stops_pending"] or found["threads"] != 1 \
+            or found["count"] != count[1]:
         write_record(order="written, then continued", **last_reading)
     os.write(told_w, told)
     os.close(told_w)
