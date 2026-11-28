@@ -157,6 +157,7 @@ def respond(handler, answer):
 
 
 PULL = {"number": 1, "changed_files": 0, "draft": False, "base": {"ref": "main"}}
+PULL_VALUE = (1, 0, False, "main")  # what the row of a pull request gives for PULL: plain values of its own
 
 
 class FakeGitHub:
@@ -187,6 +188,7 @@ class FakeGitHub:
 
 REVIEWED = {"name": "private-check", "protection_rules": [{"type": "required_reviewers", "reviewers": [
     {"type": "User", "reviewer": {"login": "made-up"}}]}]}
+REVIEWED_VALUE = (("required_reviewers", (("User", "made-up"),)),)  # the row's plain values for REVIEWED
 NOBODY = {"name": "private-check", "protection_rules": [{"type": "required_reviewers", "reviewers": []}]}
 UNREVIEWED = {"name": "private-check", "protection_rules": [{"type": "branch_policy"}]}
 ENVIRONMENT_PATH = "/repos/made-up/repo/environments/private-check"
@@ -447,6 +449,20 @@ class CheckTest(RepoTestCase):
             with self.subTest(prop=prop):
                 sha = self.repo.commit("A change", files={name: ""})
                 self.assert_fails(self.run_check(sha + "~1"), sha, f"{prop} (path 1)", hidden=[TRACKER_CODE, TASK_ID])
+
+    def test_a_path_that_is_not_ascii_and_holds_no_line_break_has_its_lines_held_to_the_rules(self):
+        sha = self.repo.commit("A file", files={"caf\u00e9-\u00fcber.txt": f"{TRACKER_CODE}\n"})
+        self.assert_fails(self.run_check(self.base), sha, "tracker code (file 1, line 1)")
+
+    def test_a_renamed_file_with_a_forbidden_line_is_named_by_its_number_in_a_commit_of_one_parent(self):
+        self.repo.commit("Before", files={"m.txt": "one\ntwo\nthree\nfour\n"})
+        start = self.repo.head()
+        self.repo.git("mv", "m.txt", "z.txt")
+        sha = self.repo.commit("Rename and change", files={"a.txt": "new\n",
+                                                           "z.txt": f"one\n{TRACKER_CODE}\nthree\nfour\n"})
+        self.assertEqual([line.split("\t")[0][:1] for line in self.repo.git(
+            "diff-tree", "-r", "--no-commit-id", "--name-status", "-M", sha).splitlines()], ["A", "R"])
+        self.assert_fails(self.run_check(start), sha, "tracker code (file 2, line 2)")
 
     def test_a_tracker_code_in_the_new_path_of_a_renamed_file_fails(self):
         self.repo.commit("A change", files={"plain.md": "some text that stays the same\n"})
@@ -1323,27 +1339,41 @@ class MergeTest(RepoTestCase):
         self.assertEqual(fake.asked, [f"/users/{OWN_LOGIN}"])
 
     def test_only_main_s_own_merges_name_the_merging_account(self):
-        # A merge GitHub made inside a branch that main merged later, by another account, is not main's last merge.
-        start = self.merged_main()
+        # Only main's first parents, and on them only the last merge GitHub signed. Each commit has a time of its own:
+        # the merge GitHub made inside a branch that main merged later, by another account, is the newest of all, and
+        # an older merge of GitHub's on main's own line was made by a third account.
+        def at(seconds, name=OWN_LOGIN, address=OWN, committer=None):
+            stamp = f"{1800000000 + seconds} +0000"
+            return {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": address, "GIT_COMMITTER_NAME": committer or name,
+                    "GIT_COMMITTER_EMAIL": GITHUB if committer else address, "GIT_AUTHOR_DATE": stamp,
+                    "GIT_COMMITTER_DATE": stamp}
+
+        def work(branch, seconds, back="main"):
+            self.repo.git("checkout", "-q", "-b", branch)
+            (self.repo.root / f"{branch}.txt").write_text(f"{branch}\n")
+            self.repo.git("add", f"{branch}.txt")
+            self.repo.git("commit", "-q", "-m", f"Work on {branch}", env=at(seconds))
+            self.repo.git("checkout", "-q", back)
+        work("first", 1)
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge pull request #1 from SomeOrg/first", "first",
+                      env=at(2, "third-made-up", "888+third-made-up@users.noreply.github.com", "GitHub"))
+        work("second", 3)
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge pull request #2 from SomeOrg/second", "second",
+                      env=at(4, "Someone-Made-Up", OWN, "GitHub"))
         self.repo.git("checkout", "-q", "-b", "outer")
-        self.repo.git("checkout", "-q", "-b", "inner")
-        self.repo.commit("Inner work")
-        self.repo.git("checkout", "-q", "outer")
-        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge pull request #2 from SomeOrg/inner", "inner",
-                      env={"GIT_AUTHOR_NAME": "another-made-up", "GIT_AUTHOR_EMAIL": "999+another-made-up@users.noreply"
-                           ".github.com", "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": GITHUB})
+        work("inner", 5, back="outer")
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge pull request #3 from SomeOrg/inner", "inner",
+                      env=at(9, "another-made-up", "999+another-made-up@users.noreply.github.com", "GitHub"))
         self.repo.git("checkout", "-q", "main")
-        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge the outer branch", "outer",
-                      env={"GIT_AUTHOR_NAME": OWN_LOGIN, "GIT_AUTHOR_EMAIL": OWN, "GIT_COMMITTER_NAME": OWN_LOGIN,
-                           "GIT_COMMITTER_EMAIL": OWN})
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge the outer branch", "outer", env=at(7))
         tip = self.repo.head()
         self.repo.commit("A change")
         fake = self.fake({f"/users/{OWN_LOGIN}": {"login": OWN_LOGIN, "id": 1234567, "name": None},
-                          "/users/another-made-up": {"login": "another-made-up", "id": 999, "name": None}})
+                          "/users/another-made-up": {"login": "another-made-up", "id": 999, "name": None},
+                          "/users/third-made-up": {"login": "third-made-up", "id": 888, "name": None}})
         code, out = self.run_check(tip, extra=["--build-merge"], event=OWN_EVENT, env_extra=fake.env)
         self.assertEqual(code, 0, out)
         self.assertEqual(fake.asked, [f"/users/{OWN_LOGIN}"])
-        self.assertTrue(start)
 
     def test_the_account_that_pushed_is_not_asked_twice_when_it_is_the_merging_one(self):
         code, out = self.preview({"login": OWN_LOGIN, "id": 1234567, "name": None}, actor=OWN_LOGIN.upper(),
@@ -1634,7 +1664,7 @@ class ClassesTest(unittest.TestCase):
         try:
             return self.check.Checker(self.check.judge_secret("COMMIT_CHECK_PRIVATE_PATTERN"), lambda sha: False)
         finally:
-            del os.environ["COMMIT_CHECK_PRIVATE_PATTERN"]
+            os.environ.pop("COMMIT_CHECK_PRIVATE_PATTERN", None)
 
     def refused_everywhere(self, text, prop):
         message = self.checker(PRIVATE_PATTERN)
@@ -1777,6 +1807,19 @@ class TextsTest(unittest.TestCase):
         self.assertIn(f"each thing asked up to {words[len(waits) + 1]} times, waits of "
                       + ", ".join(str(wait) for wait in waits[:-1]) + f" and {waits[-1]} seconds, each try at most "
                       f"{self.check.API_TRY:.0f} seconds, and {self.check.API_BUDGET:.0f} seconds in all", text)
+
+    def test_the_readme_names_every_way_that_cannot_stand_and_the_judge_refuses_each(self):
+        text = " ".join(self.readme.split())
+        many = "".join("(?:a|-)" for _ in range(12))
+        for phrase, secret in (("it takes a character", "(?:zorb)?"), ("no two spaces stand side by side", "zorb  latt"),
+                               ("a start has nothing before it and an end nothing after it", "zorb^latt"),
+                               ("the positions at one place can all be true together", "zorb\\b\\Blatt"),
+                               ("a back reference points to a group that stands closed before it", "(?:(zorb)|x)\\1latt"),
+                               ("a repeat can run at least once", "zorb{0}latt"),
+                               (f"it is one of at most {self.check.WAYS_LIMIT:,} ways", many)):
+            with self.subTest(phrase=phrase):
+                self.assertIsInstance(judge_of(self.check, secret), self.check.Problem)
+                self.assertIn(phrase, text)
 
     def test_no_number_of_main_s_history_stands_in_the_readme(self):
         self.assertNotRegex(self.readme, r"\d+ (?:added )?lines? of \d+ commits")
@@ -2164,7 +2207,8 @@ class MergeKindTest(RepoTestCase):
             with self.subTest(change=change):
                 def changed(repo, *args):
                     out = real(repo, *args)
-                    return change(out) if args[:1] == ("diff",) and "--name-status" not in args else out
+                    return change(out) if args[:1] == ("diff",) and "--name-status" not in args \
+                        and "--raw" not in args else out
                 check.git_bytes = changed
                 try:
                     outcome = raised(lambda: check.check_commit(str(self.repo.root), merge,
@@ -2213,6 +2257,22 @@ class MergeKindTest(RepoTestCase):
         self.assert_fails(self.run_check(single, merge), merge, "tracker code (file 1, line 2)")
 
 
+    def test_a_path_of_every_byte_a_name_can_hold_in_one_parent_and_in_a_merge(self):
+        name = bytes(byte for byte in range(1, 256) if byte != 0x2F)  # all but NUL and the slash
+        start = self.base_with({"keep.txt": "k\n"})
+        single = self.plumbed([start], name, f"{TRACKER_CODE}\n", "A file with every byte in its name")
+        self.assert_fails(self.run_check(start, single), single, "tracker code (file 1, line 1)")
+        self.repo.git("branch", "-f", "every", single)
+        self.side("left-every", "every", lambda: self.write("a.txt", "a\n"))
+        self.side("right-every", "every", lambda: self.write("b.txt", "b\n"))
+        left, right = self.repo.git("rev-parse", "left-every"), self.repo.git("rev-parse", "right-every")
+        merged = self.repo.git("merge-tree", "--write-tree", left, right).split()[0]
+        self.repo.git("read-tree", merged)
+        merge = self.plumbed([left, right], name, f"{TRACKER_CODE}\nagain {TRACKER_CODE}\n", "Merge")
+        self.repo.git("read-tree", "HEAD")
+        self.assert_fails(self.run_check(single, merge), merge, "tracker code (file 1, line 2)")
+
+
 class ReaderTest(RepoTestCase):
     """The reader of differences refuses what git does not give, and reads what it gives by its own shape."""
 
@@ -2251,30 +2311,6 @@ class ReaderTest(RepoTestCase):
         self.assertIsNone(raised(lambda: check.check_commit(str(repo.root), sha, checker)))
         self.assertIn(f"commit {sha[:12]}: tracker code (file 1, line 1)", checker.findings)
 
-    def test_the_form_by_entry_is_taken_and_an_entry_without_a_section_stops_the_run(self):
-        check = self.check
-        check.BY_ENTRY[0] = True
-        start = self.repo.head()
-        sha = self.repo.commit("A change", files={"a.txt": f"{TRACKER_CODE}\n"})
-        real, asked = check.git_bytes, []
-
-        def counting(repo, *args):
-            asked.append(args)
-            return real(repo, *args)
-        check.git_bytes = counting
-        try:
-            checker = check.Checker(None, lambda sha: True)
-            check.check_commit(str(self.repo.root), sha, checker)
-            self.assertTrue(any("--" in args for args in asked), "one difference for each entry")
-            self.assertIn(f"commit {sha[:12]}: tracker code (file 1, line 1)", checker.findings)
-            check.git_bytes = lambda repo, *args: b"" if "--" in args else real(repo, *args)
-            outcome = raised(lambda: check.check_commit(str(self.repo.root), sha, check.Checker(None, lambda s: True)))
-        finally:
-            check.git_bytes = real
-        self.assertIsInstance(outcome, check.Problem)
-        self.assertEqual(str(outcome), "a difference cannot be read")
-        self.assertTrue(start)
-
     def test_an_error_of_the_library_is_closed_after_it_is_read(self):
         import email.message
         import io
@@ -2288,11 +2324,10 @@ class ReaderTest(RepoTestCase):
 
 
 class MergeKindByEntryTest(MergeKindTest):
-    """Every shape of merge again, read through the other form: one difference for each entry."""
+    """Every shape of merge again, read through the other form: one difference for each entry, by its versions."""
 
     def run_check(self, start, head=None, *, pattern=None, **kwargs):
         check = load("check.py")
-        self.assertTrue(hasattr(check, "BY_ENTRY"), "the second form: one difference for each entry")
         check.BY_ENTRY[0] = True
         args = ["--repo", str(self.repo.root), "--from", start, "--head", head or self.repo.head(), "--settings",
                 str(self.settings()), "--context", "own", "--compare-settings", start, "--verified-shas", os.devnull]
@@ -2532,9 +2567,10 @@ class ReachTest(unittest.TestCase):
 
 # The judge of the secret held against the matcher and the copy, not against itself: a fixed family of secrets, every
 # line up to a length over a letter, a hyphen, a space and a tab, between nine pairs of neighbours.
-FAMILY_ATOMS = ["a", "a", "-", " ", " ", r"\s", r"\s", "[a ]", "[- ]", r"[\s-]", "[a-]"]
+FAMILY_ATOMS = ["a", "a", "-", " ", " ", r"\s", r"\s", "[a ]", "[- ]", r"[\s-]", "[a-]", "\u03b9"]
 FAMILY_POSITIONS = ["^", "$", r"\b", r"\B"]
 FAMILY_COUNTS = ["?", "*", "+", "{2}", "{1,2}", "{2,3}", "{0,2}", "??", "*?", "+?"]
+FAMILY_TAKEN, FAMILY_STOPPED = 535, 2465  # seed 4104, 3,000 secrets, lines of up to 6 and 4: measured on 3.13
 
 
 def secret_family(seed, many):
@@ -2565,8 +2601,11 @@ def secret_family(seed, many):
     return patterns
 
 
-def hold_against_the_matcher(check, patterns, longest):
-    lines = [""] + ["".join(t) for n in range(1, longest + 1) for t in itertools.product("a- \t", repeat=n)]
+def hold_against_the_matcher(check, patterns, longest, wider):
+    # Lines of four letters up to longest, and of six up to wider: a mark the copy takes out (COMBINING GREEK
+    # YPOGEGRAMMENI) and a code point that a taken character is matched to.
+    lines = sorted({""} | {"".join(t) for n in range(1, longest + 1) for t in itertools.product("a- \t", repeat=n)}
+                   | {"".join(t) for n in range(1, wider + 1) for t in itertools.product("a- \t\u0345A", repeat=n)})
     copies = [check.normalise(line) for line in lines]
     stable = [line for line, copy in zip(lines, copies) if line == copy]
     moved = [(line, copy) for line, copy in zip(lines, copies) if line != copy]
@@ -2620,7 +2659,8 @@ class SecretJudgeTest(unittest.TestCase):
         # Where a taken secret matches a text as written, between neighbours the copy leaves as they are, it matches the
         # copy between the same neighbours; and it matches some line that is its own copy. Seed 4104, 3,000 secrets,
         # lines of up to 6: measured on Python 3.12 and 3.13.
-        self.assertEqual(hold_against_the_matcher(self.check, secret_family(4104, 3000), 6), (690, 2310, [], []))
+        self.assertEqual(hold_against_the_matcher(self.check, secret_family(4104, 3000), 6, 4),
+                         (FAMILY_TAKEN, FAMILY_STOPPED, [], []))
 
     def test_ordinary_secrets_within_the_list_are_taken_and_reach_the_copy(self):
         z = "zorb" "latt"
@@ -2640,7 +2680,7 @@ class SecretJudgeTest(unittest.TestCase):
                 try:
                     compiled = self.check.judge_secret("COMMIT_CHECK_PRIVATE_PATTERN")
                 finally:
-                    del os.environ["COMMIT_CHECK_PRIVATE_PATTERN"]
+                    os.environ.pop("COMMIT_CHECK_PRIVATE_PATTERN", None)
                 self.assertTrue(compiled.search(self.check.normalise(text)), text)
         self.assertTrue(z)
 
@@ -2654,7 +2694,7 @@ class SecretJudgeTest(unittest.TestCase):
                 try:
                     outcome = raised(lambda: check.judge_secret("COMMIT_CHECK_PRIVATE_PATTERN"))
                 finally:
-                    del os.environ["COMMIT_CHECK_PRIVATE_PATTERN"]
+                    os.environ.pop("COMMIT_CHECK_PRIVATE_PATTERN", None)
                 self.assertIsInstance(outcome, check.Problem)
                 self.assertEqual(str(outcome), check.FORM)
 
@@ -2671,7 +2711,7 @@ class SecretJudgeTest(unittest.TestCase):
             check.judge_secret("COMMIT_CHECK_PRIVATE_PATTERN")
         finally:
             check.secret_meets_the_copy = real
-            del os.environ["COMMIT_CHECK_PRIVATE_PATTERN"]
+            os.environ.pop("COMMIT_CHECK_PRIVATE_PATTERN", None)
         self.assertEqual(seen, [False])
         self.assertTrue(check.gc.isenabled())
 
@@ -2730,7 +2770,7 @@ class SecretJudgeTest(unittest.TestCase):
         try:
             compiled = self.check.judge_secret("COMMIT_CHECK_PRIVATE_PATTERN")
         finally:
-            del os.environ["COMMIT_CHECK_PRIVATE_PATTERN"]
+            os.environ.pop("COMMIT_CHECK_PRIVATE_PATTERN", None)
         self.assertIn(compiled.pattern, (None, ""))
         self.assertTrue(compiled.search("ZORB" "LATT"))
 
@@ -2741,7 +2781,8 @@ class SecretJudgeTest(unittest.TestCase):
         for target in ("parse", "compile", "judge", "read"):
             for kind in (FutureWarning("Possible nested set at position 5"), ValueError("zorb at position 5")):
                 with self.subTest(target=target, kind=type(kind).__name__):
-                    saved = check.parser.parse, check.re._compiler.compile, check.secret_meets_the_copy, check.os.environ.get
+                    saved = (check.parser.parse, check.re._compiler.compile, check.secret_meets_the_copy,
+                             check.os.environ.get, check.os.environ.pop)
 
                     def trouble(*args, **kwargs):
                         if isinstance(kind, Warning):
@@ -2752,8 +2793,8 @@ class SecretJudgeTest(unittest.TestCase):
                         check.parser.parse = trouble
                     elif target == "compile":
                         check.re._compiler.compile = trouble
-                    elif target == "read":
-                        check.os.environ.get = trouble
+                    elif target == "read":  # the environment, however the secret is read from it
+                        check.os.environ.get = check.os.environ.pop = trouble
                     else:
                         check.secret_meets_the_copy = trouble
                     printed, said = io.StringIO(), io.StringIO()
@@ -2762,11 +2803,11 @@ class SecretJudgeTest(unittest.TestCase):
                             os.environ["COMMIT_CHECK_PRIVATE_PATTERN"] = "zorb" "latt"
                             try:
                                 outcome = raised(lambda: check.judge_secret("COMMIT_CHECK_PRIVATE_PATTERN"))
-                            finally:
-                                del os.environ["COMMIT_CHECK_PRIVATE_PATTERN"]
+                            finally:  # the mapping's own pop: the one above may be the trouble
+                                type(os.environ).pop(os.environ, "COMMIT_CHECK_PRIVATE_PATTERN", None)
                     finally:
                         (check.parser.parse, check.re._compiler.compile, check.secret_meets_the_copy,
-                         check.os.environ.get) = saved
+                         check.os.environ.get, check.os.environ.pop) = saved
                     self.assertIsInstance(outcome, check.Problem)
                     self.assertTrue(str(outcome).startswith("the private pattern given in the secret "))
                     self.assertIsNone(outcome.__cause__)
@@ -3160,7 +3201,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(len(asked), 5)
         self.assertEqual(self.waits, [2, 5, 10, 20])
         answer, asked = self.ask([500, 503, PULL])
-        self.assertEqual(answer, PULL)
+        self.assertEqual(answer, PULL_VALUE)
         self.assertEqual(len(asked), 3)
         self.assertEqual(self.waits, [2, 5])
         answer, asked = self.ask([PULL])
@@ -3178,7 +3219,7 @@ class ApiTest(unittest.TestCase):
 
     def test_too_many_requests_is_no_answer_and_is_asked_again(self):
         answer, asked = self.ask([429, PULL])
-        self.assertEqual((answer, len(asked)), (PULL, 2))
+        self.assertEqual((answer, len(asked)), (PULL_VALUE, 2))
         answer, asked = self.ask([429])
         self.assertEqual((answer, len(asked)), ("GitHub's API did not answer", 5))
 
@@ -3202,26 +3243,48 @@ class ApiTest(unittest.TestCase):
         for code in (500, 502, 429):
             with self.subTest(code=code):
                 answer, asked = self.ask([code, PULL])
-                self.assertEqual(answer, PULL)
+                self.assertEqual(answer, PULL_VALUE)
                 self.assertEqual(len(asked), 2)
 
     def test_an_environment_is_believed_to_wait_only_for_a_named_reviewer(self):
-        check = load("check.py")
-        cases = [({"name": "private-check", "protection_rules": ["x"]}, False),
+        # GitHub's object, answered by a stand-in for GitHub: an answer the row cannot read is no answer, never a
+        # verdict either way.
+        rule = {"type": "required_reviewers", "reviewers": [{"type": "User", "reviewer": {"login": "made-up"}}]}
+        cases = [({"name": "private-check", "protection_rules": ["x"]}, SILENT[9:]),
                  ({"name": "private-check", "protection_rules": [{"type": "required_reviewers", "reviewers": "someone"}]},
-                  False),
+                  SILENT[9:]),
+                 ({"name": "private-check", "protection_rules": [rule, "junk"]}, SILENT[9:]),
+                 ({"name": "private-check", "protection_rules": [{"type": "required_reviewers", "reviewers": [None]}]},
+                  SILENT[9:]),
+                 ({"name": "private-check", "protection_rules": [
+                     {"type": "required_reviewers", "reviewers": [{"type": "User", "reviewer": {"login": ""}}]}]},
+                  SILENT[9:]),
                  ({"name": "private-check", "protection_rules": [{"type": "branch_policy", "reviewers": [{"type": "User"}]}]},
                   False),
-                 (None, False), (REVIEWED, True)]
+                 ({"name": "private-check", "protection_rules": [{"type": "required_reviewers", "reviewers": []}]}, False),
+                 (404, False), (REVIEWED, True)]
         for answer, expected in cases:
             with self.subTest(answer=answer):
-                real = check.api_get
-                check.api_get = lambda *args, **kwargs: answer
+                check = load("check.py")
+                fake = FakeGitHub({ENVIRONMENT_PATH: answer})
+                self.addCleanup(fake.close)
+                saved = {key: os.environ.get(key) for key in fake.env}
+                os.environ.update(fake.env)
+                sleep = check.time.sleep
+                check.time.sleep = lambda seconds: None
                 try:
-                    result = raised(lambda: self.assertEqual(check.environment_waits_for_a_named_reviewer(), expected))
+                    try:
+                        outcome = check.environment_waits_for_a_named_reviewer()
+                    except check.Problem as problem:
+                        outcome = str(problem)
                 finally:
-                    check.api_get = real
-                self.assertIsNone(result)
+                    check.time.sleep = sleep
+                    for key, value in saved.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
+                self.assertEqual(outcome, expected)
 
 
 class AnswerTest(unittest.TestCase):
@@ -3232,30 +3295,36 @@ class AnswerTest(unittest.TestCase):
     SHA = "a" * 40
     ROWS = {
         "commit": ((SHA,), {"sha": SHA, "commit": {"verification": {"verified": True}, "committer": {"email": GITHUB}}},
+                   (True, GITHUB),
                    [{"sha": "b" * 40, "commit": {"verification": {"verified": True}, "committer": {"email": GITHUB}}},
                     {"sha": SHA, "commit": {"verification": "x", "committer": {"email": GITHUB}}},
                     {"sha": SHA, "commit": {"verification": {"verified": True}, "committer": {"email": 5}}},
                     {"sha": SHA, "commit": "x"},
                     {"sha": SHA, "commit": {"verification": {"verified": "yes"}, "committer": {"email": GITHUB}}},
                     {"sha": SHA, "commit": {"verification": {"verified": True}}}, {"sha": SHA}, [], None]),
-        "user": (("someone",), {"login": "SomeOne", "id": 7, "name": None},
+        "user": (("someone",), {"login": "SomeOne", "id": 7, "name": None}, ("SomeOne", 7, None),
                  [{"login": "another", "id": 7, "name": None}, {"login": "someone", "id": True, "name": None},
                   {"login": "someone", "id": "7", "name": None}, {"login": 5, "id": 7, "name": None},
                   {"login": "someone", "id": 7, "name": 5}, {"id": 7}, []]),
-        "environment": (("private-check",), REVIEWED,
+        "environment": (("private-check",), REVIEWED, REVIEWED_VALUE,
                         [{"name": "another", "protection_rules": []}, {"name": "private-check", "protection_rules": "x"},
-                         {"name": "private-check"}, []]),
-        "pull": ((1,), PULL, [{**PULL, "number": 2}, {**PULL, "number": "1"}, {**PULL, "draft": None},
-                             {**PULL, "changed_files": True}, {**PULL, "base": {}},
-                             {**PULL, "base": {"ref": 5}}, {**PULL, "base": "main"}, {"number": 1}, []]),
+                         {"name": "private-check"}, [],
+                         {"name": "private-check", "protection_rules": REVIEWED["protection_rules"] + ["junk"]},
+                         {"name": "private-check", "protection_rules": [{"type": "required_reviewers",
+                                                                         "reviewers": [None]}]}]),
+        "pull": ((1,), PULL, PULL_VALUE, [{**PULL, "number": 2}, {**PULL, "number": "1"}, {**PULL, "draft": None},
+                                          {**PULL, "changed_files": True}, {**PULL, "base": {}},
+                                          {**PULL, "base": {"ref": 5}}, {**PULL, "base": "main"}, {"number": 1}, [],
+                                          {**PULL, "number": True}, {**PULL, "number": 1.0}]),
         "files": ((None,), [{"filename": "a", "status": "added"}, {"filename": "b", "status": "renamed",
                                                                     "previous_filename": "c"}],
+                  (("a", "added", None), ("b", "renamed", "c")),
                   [{}, None, "x", [{"filename": "a"}], [{"filename": "a", "status": "added"}, "junk"],
                    [{"filename": 5, "status": "added"}], [{"filename": "a", "status": 5}],
                    [{"filename": "a", "status": "renamed", "previous_filename": 5}]]),
-        "folder": ((None,), [{"name": "a", "type": "dir"}], [{}, None, [{"name": "a"}], [{"name": 5, "type": "dir"}],
-                                                             [{"name": "a", "type": 5}], ["junk"],
-                                                             [{"name": "a", "type": "dir"}, "junk"]]),
+        "folder": ((None,), [{"name": "a", "type": "dir"}], (("a", "dir"),),
+                   [{}, None, [{"name": "a"}], [{"name": 5, "type": "dir"}], [{"name": "a", "type": 5}], ["junk"],
+                    [{"name": "a", "type": "dir"}, "junk"]]),
     }
     NO_ANSWERS = [403, 410, 422, 401, 429, 500, ("html", 404), (404, {"Content-Type": "application/json"}, {"x": 1}),
                   (404, {"Content-Type": "text/plain"}, {"message": "Not Found"}), ("redirect", "/elsewhere"),
@@ -3265,12 +3334,18 @@ class AnswerTest(unittest.TestCase):
                   (404, {"Content-Type": "application/json", "X-RateLimit-Remaining": "0"}, {"message": "Not Found"}),
                   (404, {"Content-Type": "application/json"}, ["Not Found"]), ("raw", 404, "{not json"),
                   (203, {"Content-Type": "application/json"}, PULL), ("text", json.dumps(PULL)),
-                  (404, {"Content-Type": "application/json"}, {"message": 5})]
+                  (404, {"Content-Type": "application/json"}, {"message": 5}),
+                  # the content type is the media type itself, not the letters "json" anywhere in it
+                  (200, {"Content-Type": "text/x-json"}, PULL), (200, {"Content-Type": "application/jsonp"}, PULL),
+                  (200, {"Content-Type": "application/vnd.github+json"}, PULL),
+                  (200, {"Content-Type": "text/plain; note=application/json"}, PULL),
+                  (404, {"Content-Type": "text/x-json"}, {"message": "Not Found"}),
+                  (404, {"Content-Type": "application/problem+json"}, {"message": "Not Found"})]
 
     def test_each_question_takes_only_its_own_answer(self):
-        for question, (subject, good, bad) in self.ROWS.items():
+        for question, (subject, good, value, bad) in self.ROWS.items():
             with self.subTest(question=question, answer="good"):
-                self.assertEqual(self.ask([good], question=(question, "x", *subject))[0], good)
+                self.assertEqual(self.ask([good], question=(question, "x", *subject))[0], value)
             for answer in bad:
                 with self.subTest(question=question, answer=answer):
                     said, asked = self.ask([answer], question=(question, "x", *subject))
@@ -3284,9 +3359,16 @@ class AnswerTest(unittest.TestCase):
                 said, asked = self.ask([answer])
                 self.assertEqual((said, len(asked)), ("GitHub's API did not answer", 5))
 
+    def test_the_media_type_of_json_is_taken_with_or_without_parameters(self):
+        for value in ("application/json", "application/json; charset=utf-8", "application/json;charset=UTF-8"):
+            with self.subTest(value=value):
+                self.assertEqual(self.ask([(200, {"Content-Type": value}, PULL)])[0], PULL_VALUE)
+                said, asked = self.ask([(404, {"Content-Type": value}, {"message": "Not Found"})])
+                self.assertEqual((said, len(asked)), (None, 1))
+
     def test_a_redirect_is_not_followed(self):
         said, asked = self.ask([("redirect", "/elsewhere"), PULL])
-        self.assertEqual(said, PULL)
+        self.assertEqual(said, PULL_VALUE)
         self.assertEqual(len(asked), 2)  # asked again at the address it asked, never at the redirect's
 
     def test_the_budget_is_full_again_at_each_run_of_the_check_in_one_process(self):
@@ -3363,6 +3445,710 @@ class ForkPathsEdgeTest(ForkPathsCase):
         self.assertEqual(code, 1)
         self.assertIn("::error::the check of a fork's paths stopped on something it does not know", printed.getvalue())
         self.assertNotIn(MARKER, printed.getvalue())
+
+
+def judge_of(check, secret):
+    """The judge's outcome for one secret: the compiled pattern, or what it raised."""
+    os.environ["COMMIT_CHECK_PRIVATE_PATTERN"] = secret
+    try:
+        return check.judge_secret("COMMIT_CHECK_PRIVATE_PATTERN")
+    except Exception as error:  # noqa: BLE001
+        return error
+    finally:
+        os.environ.pop("COMMIT_CHECK_PRIVATE_PATTERN", None)
+
+
+def one_part(codes):
+    """The matcher of one part that holds exactly these code points, compiled by itself from a tree made here, with
+    the search's flags: a character written out, or a set of ranges."""
+    import re._compiler as compiler
+    import re._parser as parser
+    state = parser.State()
+    state.flags = re.IGNORECASE | re.UNICODE
+    if len(codes) == 1:
+        node = (parser.LITERAL, codes[0])
+    else:
+        items, first = [], codes[0]
+        for before, code in zip(codes, codes[1:] + [None]):
+            if code != before + 1:
+                items.append((parser.RANGE, (first, before)) if before > first else (parser.LITERAL, first))
+                first = code
+        node = (parser.IN, items)
+    return compiler.compile(parser.SubPattern(state, [node]), re.IGNORECASE)
+
+
+def matched_to(codes, every):
+    """For each of these code points, every other code point that the matcher of it written out matches, found by
+    halving: a set that holds half of them is tried only on what its whole matched, down to one code point, which is
+    tried by itself. No table of the language is read."""
+    found = {}
+    stack = [(codes, every)]
+    while stack:
+        part, text = stack.pop()
+        hits = one_part(part).findall(text)
+        if len(part) == 1:
+            others = [ord(ch) for ch in hits if ord(ch) != part[0]]
+            if others:
+                found[part[0]] = others
+            continue
+        inner = "".join(hits)
+        stack.append((part[:len(part) // 2], inner))
+        stack.append((part[len(part) // 2:], inner))
+    return found
+
+
+class SweepTest(unittest.TestCase):
+    """The judge asks the matcher: a part of the secret that matches one character is taken only when every code
+    point it matches has a copy of one character that the part matches, that keeps itself, and of one kind with it."""
+
+    FORM = "the private pattern given in the secret is written in a way the copy can never meet"
+
+    def setUp(self):
+        self.check = load("check.py")
+
+    def refused(self, secret):
+        outcome = judge_of(self.check, secret)
+        return isinstance(outcome, self.check.Problem) and str(outcome).startswith(self.FORM)
+
+    def test_a_character_the_search_matches_to_a_mark_the_copy_takes_out_stops_the_run(self):
+        # GREEK SMALL LETTER IOTA and its capital: when case is ignored they match COMBINING GREEK YPOGEGRAMMENI,
+        # which the copy takes out.
+        for secret in ("\u03b9", "\u0399", "zorb\u03b9", "[a\u03b9]", "[\u03b8-\u03ba]", "\\u03b9", "\\U00000399",
+                       "\\N{GREEK SMALL LETTER IOTA}", "(?:\u03b9|x)latt", "[\\s\u0399]"):
+            with self.subTest(secret=secret.encode("unicode_escape").decode()):
+                self.assertTrue(self.refused(secret))
+        for secret in ("\u03b8\u03ba", "[\u03b8\u03ba]", "zorb[\\s.-]?latt", "[a-z]\\d"):  # what must still be taken
+            with self.subTest(secret=secret.encode("unicode_escape").decode()):
+                self.assertTrue(hasattr(judge_of(self.check, secret), "search"))
+
+    def test_each_condition_on_a_matched_code_point_refuses_by_itself(self):
+        check = self.check
+        kelvin = chr(0x212A)
+        real = check.normalise
+        for secret, copy, refuses in (
+                ("k", "K", "its copy is not its own copy"),
+                ("k", "z", "the part does not match its copy"),
+                ("[k-]", "-", "its copy is of another kind than it"),
+                ("k", None, "it is of a kind the part does not hold")):
+            with self.subTest(refuses=refuses):
+                check.normalise = lambda text, words=False: copy if text == kelvin and copy else real(text, words)
+                saved = getattr(check, "WORD_ASKED", None)
+                if copy is None:  # the matcher's kinds told otherwise than the judge counts the character written out
+                    check.WORD_ASKED = re.compile("[^k" + kelvin + "K]")
+                try:
+                    self.assertTrue(self.refused(secret))
+                finally:
+                    check.normalise = real
+                    if saved is None:
+                        vars(check).pop("WORD_ASKED", None)
+                    else:
+                        check.WORD_ASKED = saved
+        self.assertTrue(hasattr(judge_of(check, "k"), "search"))
+
+    def test_a_range_whose_last_member_alone_is_refused_stops_the_run(self):
+        self.assertTrue(self.refused("[\u00fe-\u00ff]x"))
+        self.assertTrue(hasattr(judge_of(self.check, "[\u00de\u00fe]x"), "search"))  # THORN, by itself, is taken
+
+    def test_every_character_written_out_is_judged_as_the_matcher_takes_it(self):
+        import unicodedata
+        check = self.check
+        every = "".join(map(chr, range(0x110000)))
+        taken = [code for code in range(0x110000) if check.accepted(chr(code))]  # what the character itself allows
+        partners = matched_to(taken, every)
+        self.assertIn(0x212A, partners[ord("k")])  # KELVIN SIGN: the halving finds what case alone does not show
+        seconds = {ch for code in range(0x110000) for ch in unicodedata.normalize("NFD", chr(code))[1:]}
+        space, word = re.compile(r"\s"), re.compile(r"\w")
+
+        def kind(ch):
+            return "space" if space.fullmatch(ch) else "word" if word.fullmatch(ch) else "other"
+
+        def keeps_itself(ch):
+            parts = unicodedata.normalize("NFD", ch)
+            return len(ch) == 1 and check.normalise(ch) == ch and all(unicodedata.combining(p) == 0 for p in parts) \
+                and parts[0] not in seconds
+
+        def holds(code):
+            if code not in partners:  # the matcher matches it to itself alone: its copy must be itself
+                return check.normalise(chr(code)) == chr(code) and keeps_itself(chr(code))
+            part = one_part([code])
+            for other in [code] + partners[code]:
+                copy = check.normalise(chr(other))
+                if not (keeps_itself(copy) and part.fullmatch(copy) and kind(chr(other)) == kind(copy) == kind(chr(code))):
+                    return False
+            return True
+        refused = [code for code in taken if not holds(code)]
+        self.assertTrue({0x03B9, 0x0399} <= set(refused), refused[:10])
+        wrong = []
+        for code in sorted(set(partners) | set(refused)):  # each by itself
+            if self.refused(re.escape(chr(code))) != (code in refused):
+                wrong.append(f"U+{code:04X}")
+        self.assertEqual(wrong, [])
+        rest = sorted(set(taken) - set(partners) - set(refused))  # matched to themselves only: one set of all of them
+        runs, first = [], rest[0]
+        for before, code in zip(rest, rest[1:] + [None]):
+            if code != before + 1:
+                runs.append(f"\\U{first:08x}" + (f"-\\U{before:08x}" if before > first else ""))
+                first = code
+        self.assertTrue(hasattr(judge_of(check, "[" + "".join(runs) + "]"), "search"))
+
+
+class VersionsTest(RepoTestCase):
+    """The second form asks git by the two versions of an entry, and in both forms the reader holds what it read
+    against git's store: every held line is the result's line there, every line the new version holds more often than
+    the old is held at least that often, and no path and number is held twice."""
+
+    def plumb(self, parent, entries, message="A change"):
+        """A commit made through git's index alone, on a parent: each path set to a content, or taken out (None)."""
+        env = {**clean_env(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_INDEX_FILE":
+               str(self.dir / "versions.index"), "GIT_AUTHOR_NAME": OWN_LOGIN, "GIT_AUTHOR_EMAIL": OWN,
+               "GIT_COMMITTER_NAME": OWN_LOGIN, "GIT_COMMITTER_EMAIL": OWN}
+
+        def git(*args, data=None):
+            done = subprocess.run(["git", *args], cwd=self.repo.root, input=data, capture_output=True, env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.decode().strip()
+        git("read-tree", parent)
+        for path, content in entries.items():
+            if content is None:
+                git("update-index", "-z", "--index-info", data=b"0 " + b"0" * 40 + b"\t" + path + b"\0")
+            else:
+                blob = git("hash-object", "-w", "--stdin", data=content.encode())
+                git("update-index", "-z", "--index-info", data=b"100644 " + blob.encode() + b"\t" + path + b"\0")
+        return git("commit-tree", git("write-tree"), "-p", parent, "-m", message)
+
+    def in_process(self, start, head, by_versions):
+        check = load("check.py")
+        check.BY_ENTRY[0] = by_versions
+        args = ["--repo", str(self.repo.root), "--from", start, "--head", head, "--settings", str(self.settings()),
+                "--context", "own", "--compare-settings", start, "--verified-shas", os.devnull]
+        return in_process(check.main, args, {}, check)
+
+    def findings(self, out, head, prop="tracker code"):
+        """The commit's own findings of one property (the range's are read by the same reader)."""
+        return [line for line in out.splitlines() if line.startswith(f"commit {head[:12]}: {prop} (")]
+
+    def every_form(self, start, head):
+        """The check's outcome through a run as the workflows run it and in this process through each form."""
+        yield "run", self.run_check(start, head)
+        for by_versions in (False, True):
+            yield f"by versions: {by_versions}", self.in_process(start, head, by_versions)
+
+    def test_a_file_renamed_where_its_old_path_becomes_a_folder_is_read_whole(self):
+        body = "".join(f"line {n}\n" for n in range(1, 9))
+        start = self.plumb(self.base, {b"aaa": body}, "Before")
+        for marker in (b"qx", b'q"x'):  # a path git writes quoted in a header takes the second form
+            head = self.plumb(start, {marker: "plain\n", b"aaa": None, b"aa0": body + TRACKER_CODE + "\n",
+                                      b"aaa/x": "".join(f"x{n}\n" for n in range(1, 12))})
+            listed = self.repo.git("diff-tree", "-r", "--no-commit-id", "--name-status", "-M", head)
+            self.assertEqual(listed.splitlines()[0].split("\t")[0][:1], "R", listed)
+            for form, (code, out) in self.every_form(start, head):
+                with self.subTest(marker=marker, form=form):
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(self.findings(out, head), [f"commit {head[:12]}: tracker code (file 1, line 9)"])
+
+    def test_a_deleted_file_whose_path_becomes_a_folder_has_each_line_judged_once(self):
+        start = self.plumb(self.base, {b"ddd": "old\n"}, "Before")
+        for marker in (b"qx", b'q"x'):
+            head = self.plumb(start, {marker: "plain\n", b"ddd": None, b"ddd/y": TRACKER_CODE + "\n"})
+            for form, (code, out) in self.every_form(start, head):
+                with self.subTest(marker=marker, form=form):
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(self.findings(out, head), [f"commit {head[:12]}: tracker code (file 2, line 1)"])
+
+    def test_a_reader_broken_on_purpose_stops_on_each_of_the_three_identities(self):
+        start = self.repo.commit("Before", files={"a.txt": "a1\na2\na3\n", "b.txt": "b1\nb2\nb3\n"})
+        head = self.repo.commit("A change", files={"a.txt": "a1\nalpha\na3\n", "b.txt": "b1\nbeta\nb3\n"})
+        swap = {"alpha": "beta", "beta": "alpha"}
+        breaks = {
+            "a hunk under another path": lambda real: lambda section: (
+                (number, swap.get(content, content)) for number, content in real(section)),
+            "a section left out": lambda real: lambda section: iter(
+                [] if any(content == "alpha" for _, content in real(section)) else list(real(section))),
+            "a line held twice": lambda real: lambda section: (
+                pair for pair in real(section) for _ in range(2)),
+        }
+        for name, broken in breaks.items():
+            for by_versions in (False, True):
+                with self.subTest(identity=name, by_versions=by_versions):
+                    check = load("check.py")
+                    check.BY_ENTRY[0] = by_versions
+                    check.added_lines = broken(check.added_lines)
+                    outcome = raised(lambda: check.check_commit(str(self.repo.root), head,
+                                                                check.Checker(None, lambda sha: True)))
+                    self.assertIsInstance(outcome, check.Problem)
+                    self.assertEqual(str(outcome), "a difference cannot be read")
+        self.assertTrue(start)
+
+    def test_the_second_form_asks_by_the_two_versions_and_only_where_they_differ(self):
+        check = load("check.py")
+        check.BY_ENTRY[0] = True
+        start = self.repo.commit("Before", files={"keep.txt": "k1\nk2\n", "same.txt": "s\n", "mode.txt": "m\n"})
+        self.repo.git("mv", "same.txt", "moved.txt")
+        (self.repo.root / "mode.txt").chmod(0o755)
+        self.repo.git("add", "mode.txt")
+        head = self.repo.commit("A change", files={"keep.txt": f"k1\n{TRACKER_CODE}\nk2\n", "new.txt": "n\n"})
+        real, asked = check.git_bytes, []
+
+        def counting(repo, *args):
+            asked.append(args)
+            return real(repo, *args)
+        check.git_bytes = counting
+        checker = check.Checker(None, lambda sha: True)
+        self.assertIsNone(raised(lambda: check.check_commit(str(self.repo.root), head, checker)))
+        differences = [args for args in asked if args[0] == "diff" and "--raw" not in args
+                       and "--name-status" not in args]
+        # one question, for the changed file, by its two versions; none for the added, the moved or the mode
+        self.assertEqual(len(differences), 1, differences)
+        self.assertEqual(differences[0][-1], "--", differences)  # no path is given: before it stand two versions
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{40}", part) for part in differences[0][-3:-1]), differences)
+        self.assertEqual([finding for finding in checker.findings if "tracker" in finding],
+                         [f"commit {head[:12]}: tracker code (file 1, line 2)"])
+        check.git_bytes = lambda repo, *args: b"" if args in differences else real(repo, *args)
+        outcome = raised(lambda: check.check_commit(str(self.repo.root), head, check.Checker(None, lambda s: True)))
+        self.assertIsInstance(outcome, check.Problem)
+        self.assertEqual(str(outcome), "a difference cannot be read")
+        self.assertTrue(start)
+
+
+class PlacesTest(unittest.TestCase):
+    """The row is the only reader of GitHub's object: for each question a valid answer written out by hand, and every
+    place in it replaced by every kind of JSON value. The places the row reads, and what each must be, are written
+    here from GitHub's documentation (for an environment:
+    https://docs.github.com/en/rest/deployments/environments#get-an-environment), not taken from the row."""
+
+    SHA = "a" * 40
+    KINDS = [None, True, False, 7, 1.5, "made-up text", "", [], {}]
+    # question: (what was asked, a valid answer, the row's plain value for it, the places the row reads). A place is a
+    # path of keys and list positions ("*": every position); "names" is a field that names what was asked, "list" a
+    # list the row reads, "object" an object it reads in, "kind" a field of a closed set of texts; otherwise the type
+    # of a field that names nothing. Every other place is not read.
+    VALID = {
+        "commit": ((SHA,), {"sha": SHA, "url": "https://example.org/x",
+                            "commit": {"verification": {"verified": True, "reason": "valid"},
+                                       "committer": {"email": GITHUB, "name": "GitHub"}}},
+                   (True, GITHUB),
+                   {(): "object", ("sha",): "names", ("commit",): "object", ("commit", "verification"): "object",
+                    ("commit", "verification", "verified"): "bool", ("commit", "committer"): "object",
+                    ("commit", "committer", "email"): "text"}),
+        "user": (("someone",), {"login": "SomeOne", "id": 42, "name": None, "type": "User"}, ("SomeOne", 42, None),
+                 {(): "object", ("login",): "names", ("id",): "whole", ("name",): "text or null"}),
+        "environment": (("private-check",),
+                        {"id": 5, "name": "private-check", "protection_rules": [
+                            {"id": 1, "type": "required_reviewers", "prevent_self_review": False, "reviewers": [
+                                {"type": "User", "reviewer": {"login": "made-up", "id": 3}},
+                                {"type": "Team", "reviewer": {"slug": "made-up-team", "id": 4}}]},
+                            {"id": 2, "type": "branch_policy", "reviewers": "not read for this type"}]},
+                        (("required_reviewers", (("User", "made-up"), ("Team", "made-up-team"))), ("branch_policy", ())),
+                        {(): "object", ("name",): "names", ("protection_rules",): "list",
+                         ("protection_rules", "*"): "object", ("protection_rules", "*", "type"): "text",
+                         ("protection_rules", 0, "reviewers"): "list", ("protection_rules", 0, "reviewers", "*"): "object",
+                         ("protection_rules", 0, "reviewers", "*", "type"): "kind",
+                         ("protection_rules", 0, "reviewers", "*", "reviewer"): "object",
+                         ("protection_rules", 0, "reviewers", 0, "reviewer", "login"): "text not empty",
+                         ("protection_rules", 0, "reviewers", 1, "reviewer", "slug"): "text not empty"}),
+        "pull": ((1,), {"number": 1, "changed_files": 0, "draft": False, "title": "x",
+                        "base": {"ref": "main", "sha": SHA}, "labels": [{"name": "x"}]},
+                 (1, 0, False, "main"),
+                 {(): "object", ("number",): "names", ("changed_files",): "whole", ("draft",): "bool",
+                  ("base",): "object", ("base", "ref"): "text"}),
+        "files": ((None,), [{"filename": "a", "status": "added", "sha": SHA, "previous_filename": None},
+                            {"filename": "b", "status": "renamed", "previous_filename": "c"}],
+                  (("a", "added", None), ("b", "renamed", "c")),
+                  {(): "list", ("*",): "object", ("*", "filename"): "text", ("*", "status"): "text",
+                   ("*", "previous_filename"): "text or null"}),
+        "folder": ((None,), [{"name": "a", "type": "dir", "path": "x/a"}], (("a", "dir"),),
+                   {(): "list", ("*",): "object", ("*", "name"): "text", ("*", "type"): "text"}),
+    }
+
+    @staticmethod
+    def fits(kind, value):
+        if kind == "bool":
+            return isinstance(value, bool)
+        if kind == "whole":
+            return type(value) is int
+        if kind == "text":
+            return isinstance(value, str)
+        if kind == "text not empty":
+            return isinstance(value, str) and value != ""
+        if kind == "text or null":
+            return value is None or isinstance(value, str)
+        return False
+
+    @staticmethod
+    def plain(value):
+        return type(value) in (str, int, bool, type(None)) or (type(value) is tuple and all(map(PlacesTest.plain, value)))
+
+    @staticmethod
+    def role(read, path):
+        for place, kind in read.items():
+            if len(place) == len(path) and all(want == "*" or want == got for want, got in zip(place, path)):
+                return kind
+        return None  # not read
+
+    def places(self, value, path=()):
+        """Every place of an answer: its path and its value, the answer itself the first."""
+        yield path, value
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                yield from self.places(inner, path + (key,))
+        elif isinstance(value, list):
+            for index, inner in enumerate(value):
+                yield from self.places(inner, path + (index,))
+
+    @staticmethod
+    def replaced(answer, path, value, append=False):
+        answer = json.loads(json.dumps(answer))
+        if not path and not append:
+            return value
+        holder = answer
+        for step in path[:-1] if not append else path:
+            holder = holder[step]
+        if append:
+            holder.append(value)
+        else:
+            holder[path[-1]] = value
+        return answer
+
+    def setUp(self):
+        self.check = load("check.py")
+
+    def outcome(self, question, subject, answer):
+        """What the asking function gives for one answer of 200 in JSON, through a stand-in for the opener and with no
+        wait between the tries."""
+        import io
+        check = self.check
+        body = json.dumps(answer).encode()
+
+        class Answer(io.BytesIO):
+            status = 200
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+        saved = check.OPENER, check.time.sleep, os.environ.get("GITHUB_REPOSITORY")
+        check.OPENER = type("Opener", (), {"open": staticmethod(lambda request, timeout: Answer(body))})
+        check.time.sleep = lambda seconds: None
+        os.environ["GITHUB_REPOSITORY"] = "made-up/repo"
+        check.API_SPENT["deadline"] = None
+        try:
+            return check.api_get(question, "x", *subject)
+        except check.Problem as problem:
+            return str(problem)
+        finally:
+            check.OPENER, check.time.sleep = saved[0], saved[1]
+            if saved[2] is None:
+                os.environ.pop("GITHUB_REPOSITORY", None)
+            else:
+                os.environ["GITHUB_REPOSITORY"] = saved[2]
+
+    def test_every_place_of_every_answer_by_every_kind_of_value(self):
+        for question, (subject, answer, value, read) in self.VALID.items():
+            with self.subTest(question=question, answer="valid"):
+                self.assertEqual(self.outcome(question, subject, answer), value)
+            current = dict(self.places(answer))
+            trials = [(path, kind, False) for path, _ in self.places(answer) for kind in self.KINDS]
+            trials += [(path, kind, True) for path, inner in self.places(answer) if isinstance(inner, list)
+                       for kind in self.KINDS]
+            for path, kind, append in trials:
+                role = self.role(read, path)
+                if append:  # one more element: in a list the row reads, it must be read too
+                    expected = SILENT[9:] if role == "list" else value
+                elif role is None:
+                    expected = value  # the place is not read
+                elif role in ("object", "names", "kind"):
+                    expected = SILENT[9:]  # what was asked, a closed set, or an object holding fields the row reads
+                elif role == "list":
+                    expected = "another value" if kind == [] else SILENT[9:]
+                else:
+                    expected = "another value" if self.fits(role, kind) else SILENT[9:]
+                with self.subTest(question=question, path=path, kind=kind, append=append):
+                    got = self.outcome(question, subject, self.replaced(answer, path, kind, append))
+                    if expected == "another value":
+                        self.assertTrue(self.plain(got), got)  # plain values the row built, never GitHub's object
+                        if (type(kind), kind) != (type(current[path]), current[path]):  # true == 1 in Python
+                            self.assertNotEqual(got, value)  # a read place: another valid value changes the answer
+                    else:
+                        self.assertEqual(got, expected)
+
+    def test_what_was_asked_is_held_after_its_type(self):
+        for question, path, other in (("commit", ("sha",), "b" * 40), ("user", ("login",), "someone-else"),
+                                      ("environment", ("name",), "another"), ("pull", ("number",), 2),
+                                      ("pull", ("number",), True), ("pull", ("number",), 1.0),
+                                      ("environment", ("protection_rules", 0, "reviewers", 0, "reviewer", "login"), ""),
+                                      ("environment", ("protection_rules", 0, "reviewers", 1, "reviewer", "slug"), ""),
+                                      ("environment", ("protection_rules", 0, "reviewers", 0, "type"), "Organization")):
+            subject, answer, _, _ = self.VALID[question]
+            with self.subTest(question=question, path=path, other=other):
+                self.assertEqual(self.outcome(question, subject, self.replaced(answer, path, other)), SILENT[9:])
+
+    def test_nothing_outside_the_table_reads_github_s_object(self):
+        import ast
+        found = []
+        for name in ("check.py", "fork_paths.py"):
+            tree = ast.parse((HERE / name).read_text())
+            for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+                def asks(node):
+                    return isinstance(node, ast.Call) \
+                        and getattr(node.func, "attr", getattr(node.func, "id", "")) == "api_get"
+
+                def root(node):
+                    while isinstance(node, (ast.Subscript, ast.Attribute)):
+                        node = node.value
+                    return node
+                answers = set()
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Assign) and asks(node.value):
+                        for target in node.targets:
+                            answers |= {one.id for one in ast.walk(target) if isinstance(one, ast.Name)}
+
+                def answered(node):
+                    base = root(node)
+                    return asks(base) or (isinstance(base, ast.Name) and base.id in answers)
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Subscript) and answered(node.value) and isinstance(node.slice, ast.Constant) \
+                            and isinstance(node.slice.value, str):
+                        found.append(f"{name}: {function.name} reads a field of GitHub's object")
+                    if isinstance(node, ast.Attribute) and answered(node.value) \
+                            and node.attr in ("get", "keys", "values", "items"):
+                        found.append(f"{name}: {function.name} reads GitHub's object by {node.attr}")
+                if function.name == "api_get":
+                    for node in ast.walk(function):
+                        if isinstance(node, ast.Return) and isinstance(node.value, ast.Name) \
+                                and node.value.id == "data":
+                            found.append("check.py: api_get hands GitHub's object to its caller")
+        self.assertEqual(found, [])
+
+
+# A stand-in secret whose characters stand nowhere else in a fresh process, held here as numbers only, each above
+# U+00FF (the interpreter keeps every text of one character up to there for ever). Taken as it is: a named group of
+# two syllables, a third, and a range of syllables.
+RARE = (0xC00D, 0xBDC1, 0xC27B, 0xD4DB, 0xB06D, 0xB06F)
+WALK = r'''
+import gc, json, os, sys, warnings
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import check
+RARE = frozenset(json.loads(sys.argv[2]))
+NAME = "COMMIT_CHECK_PRIVATE_PATTERN"
+
+
+def holds(value):
+    if isinstance(value, str):
+        return not value.isascii() and any(ord(ch) in RARE for ch in value)
+    if isinstance(value, (bytes, bytearray)):
+        data = bytes(value)
+        return not data.isascii() and any(ord(ch) in RARE for ch in data.decode("utf-8", "ignore"))
+    return False
+
+
+def alive():
+    """Every holder of a text that holds one of the characters: each object is looked at itself, then what it holds
+    (the keys of a dictionary too, which the collector does not visit), from every object the collector knows."""
+    passed = {id(text) for text in getattr(check, "EVERY", ())}  # the one text of every code point
+    found, seen, stack = [], set(), gc.get_objects() + [os.environ._data]
+    while stack:
+        thing = stack.pop()
+        if id(thing) in seen or id(thing) in passed:
+            continue
+        seen.add(id(thing))
+        if holds(thing):
+            found.append(type(thing).__name__)
+            continue
+        if isinstance(thing, (str, bytes, bytearray)):
+            continue
+        try:
+            inner = list(gc.get_referents(thing))
+        except Exception:
+            continue
+        if isinstance(thing, dict):
+            inner += list(thing.keys())
+        for value in inner:
+            if id(value) not in passed and holds(value):
+                found.append(type(thing).__name__ + ("" if type(thing).__name__ != "frame" else " of " + thing.f_code.co_name))
+        stack.extend(inner)
+    return sorted(set(found))
+
+
+def put(end):
+    g, a, b, c, d, e = map(chr, json.loads(sys.argv[3]))
+    os.environ[NAME] = "(?P<" + g + ">" + a + b + ")" + c + "[" + d + "-" + e + "]" + end
+    os.environ["FORK_CHECK_PRIVATE_PATTERN"] = c + "-the other name"  # read by no call here, taken out all the same
+
+
+def planted():
+    return chr(json.loads(sys.argv[3])[1]) + "-control"
+
+
+report = {"before": alive()}
+
+
+class Thing:
+    pass
+
+
+def kept_frame():
+    text = planted()
+    try:
+        raise ValueError("made")
+    except ValueError as error:
+        return error.__traceback__, len(text)
+
+
+for control in ("key", "value", "tuple", "set", "attribute", "frame", "environment"):
+    held = None
+    if control == "key":
+        held = {planted(): 1}
+    elif control == "value":
+        held = {"k": planted()}
+    elif control == "tuple":
+        held = (planted(),)
+    elif control == "set":
+        held = {planted()}
+    elif control == "attribute":
+        held = Thing()
+        held.attribute = planted()
+    elif control == "frame":
+        held = kept_frame()
+    else:
+        os.environ["CONTROL_PLANTED"] = planted()
+    report["control " + control] = alive()
+    held = None
+    os.environ.pop("CONTROL_PLANTED", None)
+report["after the controls"] = alive()
+
+
+def trouble_in_the_compiler(*args, **kwargs):
+    raise ValueError("made")
+
+
+real_parse = check.parser.parse
+
+
+def warning_in_the_parser(*args, **kwargs):
+    warnings.warn("made", FutureWarning)
+    return real_parse(*args, **kwargs)
+
+
+for way, end in (("taken", ""), ("not a pattern", "("), ("refused by the form", "."),
+                 ("refused by the sweep", chr(0x3B9)), ("an error inside the compiler", ""),
+                 ("a warning inside the parser", "")):
+    real_compile = check.re._compiler.compile
+    if way == "an error inside the compiler":
+        check.re._compiler.compile = trouble_in_the_compiler
+    if way == "a warning inside the parser":
+        check.parser.parse = warning_in_the_parser
+    put(end)
+    try:
+        kept = check.judge_secret(NAME)
+        outcome = "a compiled pattern"
+    except check.Problem as problem:
+        kept = problem
+        outcome = str(problem)
+    check.re._compiler.compile, check.parser.parse = real_compile, real_parse
+    report[way] = [outcome[:40]] + alive()
+    kept = None
+    os.environ.pop(NAME, None)
+    os.environ.pop("FORK_CHECK_PRIVATE_PATTERN", None)
+    check.ACCEPTED.clear()
+print(json.dumps(report))
+'''
+
+
+class AliveTest(unittest.TestCase):
+    """After the secret's function has returned or raised, nothing alive in the process holds the secret's text or a
+    character of it, and no process the check starts is given it."""
+
+    def test_after_the_function_nothing_alive_holds_a_character_of_the_secret(self):
+        done = subprocess.run([sys.executable, "-I", "-c", WALK, str(HERE), json.dumps(sorted(RARE)), json.dumps(RARE)],
+                              capture_output=True, text=True, env=clean_env(), timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        report = json.loads(done.stdout)
+        self.assertEqual(report["before"], [])
+        for control in ("key", "value", "tuple", "set", "attribute", "frame", "environment"):
+            with self.subTest(control=control):
+                self.assertNotEqual(report["control " + control], [])  # the walk finds what is planted
+        self.assertIn("frame of kept_frame", report["control frame"])
+        self.assertEqual(report["after the controls"], [])
+        fixed = "the private pattern given in the secret is"
+        for way, outcome in (("taken", "a compiled pattern"), ("not a pattern", fixed), ("refused by the form", fixed),
+                             ("refused by the sweep", fixed), ("an error inside the compiler", fixed),
+                             ("a warning inside the parser", fixed)):
+            with self.subTest(way=way):
+                self.assertEqual(report[way], [outcome[:40]])
+
+    def test_no_process_the_check_starts_is_given_the_secret(self):
+        import shutil
+        real = shutil.which("git")
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        names = folder / "names.txt"
+        stand_in = folder / "git"
+        stand_in.write_text(f"#!{sys.executable}\nimport os, sys\nwith open({str(names)!r}, 'a') as handle:\n"
+                            f"    handle.write(''.join(name + chr(10) for name in os.environ))\n"
+                            f"os.execv({real!r}, [{real!r}] + sys.argv[1:])\n")
+        stand_in.chmod(0o755)
+        repo = Repo(folder / "repo")
+        base = repo.commit("The base commit")
+        repo.commit("A change")
+        settings = folder / "settings.json"
+        settings.write_text(json.dumps({"exempt_through": base, "private_pattern_expected": True, "fork_way_open": False,
+                                        "outside_runs_held_since": None}))
+        env = {**clean_env(), "PATH": f"{folder}{os.pathsep}{os.environ.get('PATH', '')}",
+               "COMMIT_CHECK_PRIVATE_PATTERN": "zorb" "latt", "FORK_CHECK_PRIVATE_PATTERN": "quix" "otl"}
+        done = subprocess.run([sys.executable, "-I", str(CHECK), "--repo", str(repo.root), "--from", base, "--head", "HEAD",
+                               "--settings", str(settings), "--context", "own", "--compare-settings", base,
+                               "--verified-shas", os.devnull], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        seen = set(names.read_text().split())
+        self.assertIn("PATH", seen)  # the stand-in was asked
+        self.assertEqual(sorted(seen & {"COMMIT_CHECK_PRIVATE_PATTERN", "FORK_CHECK_PRIVATE_PATTERN"}), [])
+
+    def test_git_s_environment_leaves_out_the_secrets_whoever_calls_it(self):
+        check = load("check.py")
+        names = ("COMMIT_CHECK_PRIVATE_PATTERN", "FORK_CHECK_PRIVATE_PATTERN", "COMMIT_CHECK_ANOTHER", "FORK_CHECK_X")
+        saved = {name: os.environ.get(name) for name in names}
+        os.environ.update({name: "zorb" "latt" for name in names})
+        try:
+            given = check.git_env()
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(sorted(set(given) & set(names)), [])
+        self.assertIn("PATH", given)
+
+    def test_every_reader_of_the_environment_reads_a_name_of_its_own(self):
+        import ast
+        found = []
+        for name in ("check.py", "fork_paths.py"):
+            tree = ast.parse((HERE / name).read_text())
+            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+            readers = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "environ"]
+            inside = set()
+            for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+                for node in ast.walk(function):
+                    if not (isinstance(node, ast.Attribute) and node.attr == "environ"):
+                        continue
+                    inside.add(node)
+                    use = parents.get(node)
+                    call = parents.get(use)
+                    by_name = isinstance(use, ast.Attribute) and use.attr == "get" and isinstance(call, ast.Call) \
+                        and call.args and isinstance(call.args[0], ast.Constant) \
+                        and not call.args[0].value.startswith(("COMMIT_CHECK_", "FORK_CHECK_"))
+                    if not by_name and function.name not in ("judge_secret", "git_env"):
+                        found.append(f"{name}: {function.name}")
+            found += [f"{name}: outside every function" for node in readers if node not in inside]
+        self.assertEqual(found, [])
+
+    def test_the_check_imports_nothing_whose_buffers_a_walk_cannot_see(self):
+        import ast
+        for name in ("check.py", "fork_paths.py"):
+            tree = ast.parse((HERE / name).read_text())
+            imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
+                        for alias in node.names}
+            imported |= {node.module.split(".")[0] for node in ast.walk(tree)
+                         if isinstance(node, ast.ImportFrom) and node.module}
+            with self.subTest(name=name):
+                self.assertEqual(sorted(imported & {"io", "ctypes", "array", "mmap"}), [])
 
 
 class RunTestsTest(unittest.TestCase):
