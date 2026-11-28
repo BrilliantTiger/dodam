@@ -14,7 +14,7 @@
 # check's fixed messages: the way for forks not open or its environment without a reviewer; GitHub's API did not
 # answer; git could not read the history; a difference, a list of paths, a commit, the event, the settings or the list
 # of signed commits cannot be read; the exempt commit missing; the merge not clean with main's tip; no commit to check;
-# the secret expected and missing, in a form the copy can never meet, or no regular expression; the settings loosened;
+# the secret expected and missing, not in the form the check takes, or no regular expression; the settings loosened;
 # the fork's secret at the repository's level; the way open without its date or reviewer; a change of the check
 # without main among its ancestors; the check's own tests failing; outputs that cannot be written; a call not as the
 # workflows make it; or something the check does not know. The way back after a text is mended is a new head:
@@ -26,8 +26,8 @@
 # not prevent, and a red main stops the next merge at the owner's gate.
 #
 # Reading whether the environment of forks waits for a reviewer needs no permission beyond contents in this public
-# repository (measured on the side branch: the token of contents only reads an environment). It needs no package; in
-# the records its job takes under two minutes of its limit of five.
+# repository (measured on the side branch: the token of contents only reads an environment). It needs no package. Its
+# job's limit is ten minutes, so that it runs at no more than 0.42 of it.
 name: commits
 
 on:
@@ -42,7 +42,7 @@ permissions:
 jobs:
   commits:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

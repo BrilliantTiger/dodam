@@ -1026,7 +1026,7 @@ def main(argv=None):
 
 
 class Unmet(Exception):
-    """The secret names something a copy can never hold."""
+    """The secret is not in the form the check takes."""
 
 
 SECONDS = []  # every character that stands after the first in a canonical decomposition, made in the run
@@ -1227,34 +1227,90 @@ def single_parts(items):
             yield from single_parts(value[2])
 
 
+CLASS_CODES = {}  # what each class by itself matches, kept for the run as numbers of code points, never as text
+
+
+def class_codes(state, category):
+    """The code points a class (\\s, \\d) matches by itself, compiled by itself with the search's flags."""
+    if category not in CLASS_CODES:
+        alone = re._compiler.compile(parser.SubPattern(state, [(parser.IN, [(parser.CATEGORY, category)])]),
+                                     re.IGNORECASE)
+        CLASS_CODES[category] = frozenset(ord(found.group()) for found in alone.finditer(every_code_point()))
+    return CLASS_CODES[category]
+
+
+def classes_hold(state):
+    """Once in a run: \\s by itself matches the space and \\d by itself the ten digits 0 to 9."""
+    return ord(" ") in class_codes(state, parser.CATEGORY_SPACE) \
+        and set(map(ord, "0123456789")) <= class_codes(state, parser.CATEGORY_DIGIT)
+
+
+def named(op, value):
+    """Every code point a part names: a character by itself; every member a set names by itself and every code point
+    of every range it holds."""
+    if op == parser.LITERAL:
+        return {value}
+    return {code for member, inner in value if member in (parser.LITERAL, parser.RANGE)
+            for code in ((inner,) if member == parser.LITERAL else range(inner[0], inner[1] + 1))}
+
+
+def cases(code):
+    """A character, its small letter and its capital, by the language's own letter case; none when either is more
+    than one character."""
+    small, capital = chr(code).lower(), chr(code).upper()
+    return {code, ord(small), ord(capital)} if len(small) == 1 and len(capital) == 1 else None
+
+
 def sweep(parsed):
-    """The judge asks the matcher. A character written out is matched, when case is ignored, to every code point of
-    its class of letter case, which the character itself does not tell: so every part that matches one character is
-    compiled by itself, from the tree, with the search's flags, and searched over one text of every code point. Every
-    code point it matches must have a copy that is one character, that the same part matches and that keeps itself;
-    and the code point and its copy are of one kind, a kind the part holds as the judge counts it (a set may hold
-    more than one), the kind being asked of the matcher too. Within one call a part is swept once; nothing of it outlives the call."""
+    """The judge asks the matcher, for both bounds of what a part matches. Every part that matches one character is
+    compiled by itself, from the tree, with the search's flags, and searched once over one text of every code point;
+    everything below is read from what that one search found. What it matches must be good: every code point it
+    matches has a copy that is one character, that keeps itself and that is among what the part matches; and the code
+    point and its copy are of one kind, a kind the part holds as the judge counts it (a set may hold more than one),
+    the kind being asked of the matcher too. And it must match what it names: every character it names (by itself, as
+    a member of a set, as a code point of a range), with its small letter and its capital, and every code point that
+    \\s or \\d in it matches by itself; and \\s by itself matches the space and \\d by itself the ten digits. A
+    character written out is matched, when case is ignored, to every code point of its class of letter case, which the
+    character itself does not tell, and on some Python a part matches less than it names. Within one call a part is
+    swept once; nothing of it outlives the call, and of a class only the numbers of its code points are kept."""
     parts = {(op, value if op == parser.LITERAL else tuple(value)): (op, value) for op, value in single_parts(parsed)}
     for op, value in parts.values():
         kinds = {kind(value)} if op == parser.LITERAL else set_kinds(value)
         matcher = re._compiler.compile(parser.SubPattern(parsed.state, [(op, value)]), re.IGNORECASE)
-        for found in matcher.finditer(every_code_point()):
-            ch = found.group()
+        # each match whole: the part is compiled with the secret's state, whose groups findall would give instead
+        matched = {ord(found.group()) for found in matcher.finditer(every_code_point())}
+        for code in matched:
+            ch = chr(code)
             copy = normalise(ch)
-            if not (keeps_itself(copy) and matcher.fullmatch(copy) and kind_asked(ch) == kind_asked(copy)
+            if not (keeps_itself(copy) and ord(copy) in matched and kind_asked(ch) == kind_asked(copy)
                     and kind_asked(copy) in kinds):
+                raise Unmet()
+        for code in named(op, value):
+            letters = cases(code)
+            if letters is None or not letters <= matched:
+                raise Unmet()  # a character it names, or its other letter case, that the part does not match
+        classes = [inner for member, inner in value if member == parser.CATEGORY] if op == parser.IN else []
+        if classes and not classes_hold(parsed.state):
+            raise Unmet()
+        for inner in classes:
+            if not class_codes(parsed.state, inner) <= matched:
                 raise Unmet()
 
 
 def secret_meets_the_copy(parsed):
-    """The judge, on the parser's tree and the flags beside it, and nothing else. It holds: where the secret matches a
-    line as written, between neighbours the copy leaves as they are, it matches the copy of that line between the same
-    neighbours; and it matches some line that is its own copy. A line is a text without any break that the language's
-    line splitting knows, which is all the check ever hands to the search. It does not hold what stands outside a
-    match: the copy also takes characters out there and joins white space, and a boundary at the secret's edge may
-    then differ. The proof's steps: every way through the secret stands (stands()), every character written out is
-    one a copy holds beside any neighbour (accepted()), and a part matches more than the character written out, so
-    the matcher is asked what it matches (sweep())."""
+    """The judge, on the parser's tree and the flags beside it, and nothing else. What it takes as given: that the
+    matcher puts single parts together as the pattern language says (one after another, a choice, a repeat, a group, a
+    back reference, a position); each part is asked by itself, and whole secrets are tried by the family test on the
+    check's own Python in every run. On that, it holds: where the secret matches a line as written, between neighbours
+    the copy leaves as they are, it matches the copy of that line between the same neighbours; and it matches some
+    line that is its own copy. Of each part it holds: every part that matches one character matches every character
+    it names (by itself, as a member of a set, as a code point of a range) in both letter cases, and every code point
+    that \\s or \\d in it matches by itself. A line is a text without any break that the language's line splitting
+    knows, which is all the check ever hands to the search. It does not hold what stands outside a match: the copy
+    also takes characters out there and joins white space, and a boundary at the secret's edge may then differ. The
+    proof's steps: every way through the secret stands (stands()), every character written out is one a copy holds
+    beside any neighbour (accepted()), and a part matches more than the character written out, and on some Python
+    less, so the matcher is asked what it matches (sweep())."""
     if parsed.state.flags & (re.ASCII | re.LOCALE):
         raise Unmet()
     ways = secret_ways(parsed)
@@ -1263,8 +1319,9 @@ def secret_meets_the_copy(parsed):
     sweep(parsed)
 
 
-FORM = ("the private pattern given in the secret is written in a way the copy can never meet: it names a character "
-        "the copy takes out or replaces, two white spaces side by side, or what nothing in a copy can be")
+FORM = ("the private pattern given in the secret is not in the form the check takes: a part of it is outside the "
+        "closed list, it has more ways than the check counts or a way that cannot match a copy, or a part of it "
+        "matches what a copy cannot hold or does not match all it names")
 NOT_A_PATTERN = "the private pattern given in the secret is not a regular expression"
 
 

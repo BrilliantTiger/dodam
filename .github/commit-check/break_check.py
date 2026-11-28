@@ -8,11 +8,14 @@ The rule, fixed before any run: in check.py and fork_paths.py
 - every operand of an "or" is made False and every operand of an "and" is made True, one at a time;
 - every element of a list, a set or a tuple at the module's level, and of a literal that a loop or a comprehension runs
   over (the waits between the tries among them), is taken out, one at a time.
-A break is caught only when a test fails on an assertion. Each run of the tests is bounded: 300 seconds, 2 GB of address
-space for each of its processes, and a process group of its own that is ended whole. A break ends in one of three
-classes: caught; not settled (the tests met their time limit, and again on a second try, or ended in an error with no
-test failing on an assertion, or did not load);
-not caught (every test passed). A break that does not settle is listed; one that is not caught fails the run.
+A break is caught only when a test fails on an assertion. Each run of the tests has 2 GB of address space for each of
+its processes and a process group of its own that is ended whole, and a time bound. The tests with nothing broken run
+first, with no other run of the tests beside them, within UNBROKEN_LIMIT, and their seconds are measured. Each break is
+then run within twice those seconds; a break that meets that bound beside other runs is run once more, with no other
+run of the tests beside it, within twice those seconds again. A break ends in one of three classes: caught; not
+settled, by its cause (time: it met the bound when run alone; an error, with no test failing on an assertion; or it did
+not load); not caught (every test passed). A break that does not settle is listed; one that is not caught fails the
+run. The report keeps the unbroken seconds and every break's.
 
 It runs in the automatic check on a side branch, never on the project's computer. It first runs the tests once with
 nothing broken and stops when they do not all pass or when no test runs.
@@ -37,7 +40,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TARGETS = ("check.py", "fork_paths.py")
-TIME_LIMIT = 300
+UNBROKEN_LIMIT = 900  # at least twice the four shares' sum on the slowest job in the records (337 s at 009e2a0)
+LIMIT = [UNBROKEN_LIMIT]  # the bound of a break's run: twice the unbroken seconds, set in each process of the pool
 WORKFLOWS = HERE.parent / "workflows"
 
 
@@ -268,7 +272,7 @@ def run_tests(folder, limit, failfast=True):
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.communicate()
-        return "not settled", 0, ["time limit"]
+        return "not settled", 0, ["time"]
     finally:
         try:
             os.killpg(process.pid, signal.SIGKILL)  # whatever the tests left running
@@ -285,7 +289,7 @@ def run_tests(folder, limit, failfast=True):
         return "caught", count, failed  # a test failed on an assertion
     if errors and failfast:
         return run_tests(folder, limit, failfast=False)  # an error stopped the run first: look for an assertion
-    return "not settled", count, errors  # an error, or nothing ran: no test failed on an assertion
+    return "not settled", count, (["an error"] if count else ["did not load"]) + errors  # no test failed on an assertion
 
 
 def prepare(base, sources, target, broken, workflows):
@@ -320,16 +324,19 @@ def one(job):
         compile(broken, target, "exec")
     except SyntaxError:
         return {"file": target, "line": brk["line"], "column": brk["column"], "kind": brk["kind"], "part": brk["extra"],
-                "result": "caught at loading", "tests": 0, "first failed": [], "seconds": 0}
+                "result": "caught at loading", "cause": None, "tests": 0, "first failed": [], "seconds": 0}
     folder = prepare(base, sources, target, broken, workflow_folder)
     started = time.monotonic()
-    result, count, failed = run_tests(folder, TIME_LIMIT)
-    if result == "not settled":
-        result, count, failed = run_tests(folder, TIME_LIMIT)  # once more, in case the machine was slow
+    result, count, failed = run_tests(folder, LIMIT[0])
     shutil.rmtree(folder.parents[1], ignore_errors=True)
     return {"file": target, "line": brk["line"], "column": brk["column"], "kind": brk["kind"], "part": brk["extra"],
-            "result": result,
-            "tests": count, "first failed": failed[:1], "seconds": round(time.monotonic() - started, 1)}
+            "result": result, "cause": failed[0] if result == "not settled" else None, "tests": count,
+            "first failed": failed[1:2] if result == "not settled" else failed[:1],
+            "seconds": round(time.monotonic() - started, 1)}
+
+
+def bound(limit):
+    LIMIT[0] = limit
 
 
 def main(argv=None):
@@ -359,17 +366,26 @@ def main(argv=None):
     jobs = [(base, *job[1:]) for job in jobs]
     total = len(jobs)
     mine = jobs[part - 1::parts]
-    # Nothing broken first: every test passes, and there are tests.
-    result, count, failed = run_tests(prepare(base, sources, TARGETS[0], None, workflow_folder), TIME_LIMIT)
+    # Nothing broken first, with no other run of the tests beside it: every test passes, and there are tests.
+    began = time.monotonic()
+    result, count, failed = run_tests(prepare(base, sources, TARGETS[0], None, workflow_folder), UNBROKEN_LIMIT)
+    unbroken = round(time.monotonic() - began, 1)
     if result != "not caught" or count == 0:
-        print(f"::error::with nothing broken the tests did not all pass ({result}, {count} tests)")
+        print(f"::error::with nothing broken the tests did not all pass ({result}, {count} tests, {unbroken} s)")
         return 1
-    print(f"{count} tests pass with nothing broken; {total} breaks in all, {len(mine)} in this share")
+    print(f"{count} tests pass with nothing broken in {unbroken} s; {total} breaks in all, {len(mine)} in this share")
     started = time.monotonic()
-    with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:
+    with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers, initializer=bound,
+                                                initargs=(2 * unbroken,)) as pool:
         results = list(pool.map(one, mine))
+    bound(2 * unbroken)
+    for index, entry in enumerate(results):
+        if entry["cause"] == "time":  # met its bound beside other runs: once more, alone
+            again = one(mine[index])
+            results[index] = {**again, "seconds beside others": entry["seconds"]}
     shutil.rmtree(base, ignore_errors=True)
     Path(args.report).write_text(json.dumps({"share": args.shard, "breaks in all": total, "tests": count,
+                                             "unbroken seconds": unbroken,
                                              "seconds": round(time.monotonic() - started), "reach": reached,
                                              "results": results}, indent=1))
     counts = {}
@@ -379,7 +395,8 @@ def main(argv=None):
     for entry in results:
         if entry["result"] in ("not caught", "not settled"):
             print(f"{entry['result']}: {entry['file']} line {entry['line']} column {entry['column']}, {entry['kind']}"
-                  + (f", part {entry['part']}" if entry["part"] is not None else ""))
+                  + (f", part {entry['part']}" if entry["part"] is not None else "")
+                  + (f", by {entry['cause']}" if entry.get("cause") else ""))
     # A break that no test catches fails the run; one that does not settle (an error, a time limit) is listed.
     return 1 if any(entry["result"] == "not caught" for entry in results) else 0
 

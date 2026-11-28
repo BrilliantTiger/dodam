@@ -137,11 +137,11 @@ fixed messages: the way for forks is not open yet; the environment does not wait
 did not answer; git could not read the history; a difference, a list of paths, a commit's author or committer line,
 the event, settings.json or the list of signed commits cannot be read; the exempt commit is not in the history; the
 pull request does not merge cleanly with main's tip; there is no commit to check; the secret is expected and
-missing, is written in a way the copy can never meet, or is not a regular expression; the settings are loosened;
+missing, is not in the form the check takes, or is not a regular expression; the settings are loosened;
 the fork's secret stands at the repository's level; the way for forks is open without its date or its reviewer; a
 branch that changes the check does not have main's newest commit among its ancestors; the check's own tests fail; the
 job's outputs cannot be written; the check was not called as its workflows call it; or it stopped on something it
-does not know. In the records the job takes under two minutes of its limit of five.
+does not know. The job's limit is ten minutes, so that it runs at no more than 0.42 of it.
 
 - **Pushes to a branch and the project's own pull requests** are judged in the workflow `commits`. A branch or a pull
   request that does not change the check or its two workflows is judged by main's copy of the check, as main is
@@ -209,7 +209,10 @@ compiled from that same reading. What is taken, and nothing else:
 - and for each of these parts, what the search matches it to when case is ignored, which is more than the
   character written out: the matcher is asked, over every code point, and every code point the part matches must
   have a copy that is one character, that the same part matches, that a copy holds beside any neighbour, and whose
-  kind is the code point's and one the part holds (a space, a letter of a word, another character);
+  kind is the code point's and one the part holds (a space, a letter of a word, another character); and the part
+  matches every character it names (by itself, as a member of a set, as a code point of a range), with its small
+  letter and its capital, and every code point that `\s` or `\d` in it matches by itself, and once in a run `\s` by
+  itself matches the space and `\d` by itself the ten digits;
 - a group (plain, capturing or named), alternatives, a repeat (greedy or lazy) of any part, a back reference;
 - the start, the end, a word boundary and its opposite;
 - of the flags set inside the secret, ignoring case, white space ignored, the two about lines and the dot, and
@@ -220,10 +223,17 @@ other class, a look-around, a conditional branch, an atomic group, a possessive 
 ignoring case turned off. And every way through the secret must be able to match a copy: it takes a character, no
 two spaces stand side by side, a start has nothing before it and an end nothing after it, the positions at one place
 can all be true together, a back reference points to a group that stands closed before it, a repeat can run at least
-once, and it is one of at most 3,000 ways; one way that cannot stand stops the run. What this holds: where the secret
-matches a line as written, between neighbours the copy leaves as they are, it matches the copy of that line between
-the same neighbours, and it matches some line that is its own copy. A line is a text without any break that
-Python's line splitting knows, which is all the check ever hands to the search. What it does not hold: the copy also changes what stands outside a match, and a word boundary at the
+once, and it is one of at most 3,000 ways; one way that cannot stand stops the run.
+
+What the judge takes as given: that the matcher puts single parts together as the pattern language says (one after
+another, a choice, a repeat, a group, a back reference, a position). Each part is asked by itself; whole secrets are
+tried by a fixed family of secrets in the check's own tests, on the check's own Python, in every run. On that,
+what this holds: where the secret matches a line as written, between neighbours the copy leaves as they are, it
+matches the copy of that line between the same neighbours; and it matches some line that is its own copy. Of each
+part it holds: every part that matches one character matches every character it names (by itself, as a member of a
+set, as a code point of a range) in both letter cases, and every code point that `\s` or `\d` in it matches by
+itself. A line is a text without any break that Python's line splitting knows, which is all the check ever hands to
+the search. What it does not hold: the copy also changes what stands outside a match, and a word boundary at the
 secret's edge can then be true as written and false in the copy; such a line is hit as written.
 
 What it must not match, beyond what the rule for names spares: the account's displayed name, which GitHub writes
@@ -256,7 +266,7 @@ one of three holds:
 | GitHub's API did not answer (each thing asked up to five times, waits of 2, 5, 10 and 20 seconds, each try at most 10 seconds, and 90 seconds in all for every try of the run, so the job ends well inside its limit with the check's own message) | (ii) | the coordinating session, once |
 | git could not fetch or read the history | (ii) | the coordinating session, once |
 | main moved on between the pull request's last run and its merge, and the merge then differs from the one the run built | (iii) | the owner's hand; the working rules merge only on a run newer than main's last change of the check |
-| the project's secret missing while `settings.json` expects it, a secret written in a form the copy can never meet, the secrets or the displayed name changed after the last green run, or a setting of the way changed after it opened | (iii) | a change the owner made; the owner puts it back, then the coordinating session runs the job once |
+| the project's secret missing while `settings.json` expects it, a secret not in the form the check takes, the secrets or the displayed name changed after the last green run, or a setting of the way changed after it opened | (iii) | a change the owner made; the owner puts it back, then the coordinating session runs the job once |
 | a merge commit with another address than the merging account's no-reply one, or a merge message written by hand | (iii) | the owner's hand |
 | a squash or rebase merge (the repository is asked to allow merge commits only): such a commit has another author, message and shape than the merge the run built | (iii) | the owner's hand |
 | a pull request merged after main's check changed since its green run, without taking main in | (iii) | the owner's hand; the working rules say it is not done |

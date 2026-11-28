@@ -1,4 +1,4 @@
-"""Runs the tests of the commit check in four processes at once, so that its job stays under a minute.
+"""Runs the tests of the commit check in four processes at once.
 
 It finds every test the way unittest's discovery does, splits them by class into four shares, runs each share in a
 process of its own and fails when a share fails, or when the tests that ran are not exactly the tests that were found
