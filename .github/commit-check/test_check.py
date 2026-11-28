@@ -2302,6 +2302,7 @@ class ReaderTest(RepoTestCase):
                      lambda: check.entries_of(b"\0a\0"), lambda: check.sections_of(b"not a patch\n")):
             with self.subTest(call=call):
                 self.assertIsInstance(raised(call), check.Problem)
+        self.assertIsNone(raised(lambda: check.entries_of(b"")))
         self.assertEqual(check.entries_of(b""), [])
         self.assertEqual(check.entries_of(b"R100\0a\0b\0M\0c\0"), [("R100", [b"a", b"b"]), ("M", [b"c"])])
 
@@ -2322,6 +2323,25 @@ class ReaderTest(RepoTestCase):
         checker = check.Checker(None, lambda sha: True)
         self.assertIsNone(raised(lambda: check.check_commit(str(repo.root), sha, checker)))
         self.assertIn(f"commit {sha[:12]}: tracker code (file 1, line 1)", checker.findings)
+
+    def test_a_raw_list_that_does_not_keep_git_s_shape_is_refused(self):
+        check = self.check
+        sha = self.repo.commit("A change", files={"a.txt": "a\n"})
+        real = check.git_bytes
+        for shape, listing in (("no NUL at its end", b":100644 100644 aaa bbb M\0a.txt"),
+                               ("a header of four fields", b":100644 100644 aaa M\0a.txt\0"),
+                               ("a header that does not begin with a colon", b"!100644 100644 aaa bbb M\0a.txt\0"),
+                               ("a header with no status", b":100644 100644 aaa bbb \0a.txt\0"),
+                               ("a header with no path after it", b":100644 100644 aaa bbb M\0")):
+            with self.subTest(shape=shape):
+                check.git_bytes = lambda repo, *args, listing=listing: listing if "--raw" in args and "diff" in args \
+                    else real(repo, *args)
+                try:
+                    outcome = raised(lambda: check.lines_against(str(self.repo.root), self.base, sha))
+                finally:
+                    check.git_bytes = real
+                self.assertIsInstance(outcome, check.Problem)
+                self.assertEqual(str(outcome), "a list of paths cannot be read")
 
     def test_an_error_of_the_library_is_closed_after_it_is_read(self):
         import email.message
@@ -2704,7 +2724,7 @@ class SecretJudgeTest(unittest.TestCase):
         accepted = [chr(code) for code in range(0x110000) if check.accepted(chr(code))]
         self.assertGreater(len(accepted), 100000)
         self.assertIn("\uac00", accepted)
-        for left_out in ("\u1161", "\u302e", "\u09be", "\u0301", "\u00e9", "\uff3a"):
+        for left_out in ("\u1161", "\u302e", "\u09be", "\u0301", "\u00e9", "\uff3a", "\u017f", "\u03c2"):
             self.assertNotIn(left_out, accepted)
         failures = []
         for ch in accepted:
@@ -2743,11 +2763,33 @@ class SecretJudgeTest(unittest.TestCase):
                 self.assertTrue(compiled.search(self.check.normalise(text)), text)
         self.assertTrue(z)
 
+    def test_a_character_whose_small_letter_or_capital_is_more_than_one_character_has_no_cases(self):
+        check = self.check
+        for code in (0x00DF, 0x0130):  # SHARP S, whose capital is two; CAPITAL I WITH DOT ABOVE, whose small letter is two
+            with self.subTest(code=f"U+{code:04X}"):
+                self.assertIsNone(raised(lambda: check.cases(code)))
+                self.assertIsNone(check.cases(code))
+        self.assertEqual(check.cases(ord("k")), {ord("k"), ord("K")})
+
+    def test_a_character_named_without_cases_of_one_character_stops_the_run_by_the_form(self):
+        check = load("check.py")
+
+        def refused(secret):
+            outcome = judge_of(check, secret)
+            return isinstance(outcome, check.Problem) and str(outcome) == check.FORM
+        real = check.cases
+        check.cases = lambda code: None if code == ord("k") else real(code)
+        try:
+            self.assertTrue(refused("kz"))
+        finally:
+            check.cases = real
+        self.assertFalse(refused("kz"))
+
     def test_ways_that_cannot_stand_stop_with_the_form_s_message(self):
         check = self.check
         many = "".join("(?:a|-)" for _ in range(12))  # 4,096 ways: more than the judge counts
         for secret in ("zorb[ -!][ -!]latt", "[\\x00-a]zorb", "\\b[\\d]\\b[\\d]", many, "(?:(zorb)|x)\\1latt", "zorb{0}",
-                       "(?a:x)zorb", "\\d\\B\\s"):
+                       "(?a:x)zorb", "\\d\\B\\s", "(?:a\\b)+"):
             with self.subTest(secret=secret):
                 os.environ["COMMIT_CHECK_PRIVATE_PATTERN"] = secret
                 try:
@@ -3345,6 +3387,18 @@ class ApiTest(unittest.TestCase):
                             os.environ[key] = value
                 self.assertEqual(outcome, expected)
 
+    def test_reviewers_of_a_rule_of_another_type_are_not_counted(self):
+        # A stand-in for the row: the verdict counts reviewers only of a rule of the type that names them, whatever
+        # the row gives beside them.
+        check = load("check.py")
+        real = check.api_get
+        check.api_get = lambda *args, **kwargs: (("branch_policy", (("User", "made-up"),)),)
+        try:
+            outcome = raised(lambda: self.assertFalse(check.environment_waits_for_a_named_reviewer()))
+        finally:
+            check.api_get = real
+        self.assertIsNone(outcome)
+
 
 class AnswerTest(unittest.TestCase):
     """A verdict about GitHub comes only from a 200 of the expected type that names what was asked, or from a 404 in
@@ -3633,6 +3687,8 @@ class SweepTest(unittest.TestCase):
             code point it matches with a copy that keeps itself, that it matches, of the code point's kind and of a
             kind it names."""
             matched = {ord(hit) for hit in re.compile(secret, re.IGNORECASE).findall(every)}
+            if any(len(chr(one).lower()) != 1 or len(chr(one).upper()) != 1 for one in named):
+                return True
             letters = {code for one in named for code in (one, ord(chr(one).lower()), ord(chr(one).upper()))}
             kinds = {kind(chr(one)) for one in named}
             return not letters <= matched or not all(
@@ -3673,6 +3729,8 @@ class SweepTest(unittest.TestCase):
             """Whether a character by itself must be refused, from what a matcher of that character by itself matches
             over every code point, made once here (not what a set or a range matched)."""
             matched = {ord(hit) for hit in re.compile(re.escape(chr(code)), re.IGNORECASE).findall(every)}
+            if len(chr(code).lower()) != 1 or len(chr(code).upper()) != 1:
+                return True
             letters = {code, ord(chr(code).lower()), ord(chr(code).upper())}
             return not letters <= matched or not all(
                 keeps_itself(copy) and ord(copy) in matched and kind(chr(one)) == kind(copy) == kind(chr(code))
@@ -3734,10 +3792,17 @@ class SweepTest(unittest.TestCase):
                 ("a code point of a class of digits inside a set", "[\\dk]z",
                  [(node("[\\dk]"), "(?!" + arabic_zero + ")[\\dk]", re.IGNORECASE)]),
                 ("the space, by \\s by itself", "[\\sk]z", [(node("\\s"), "(?! )\\s", re.IGNORECASE)]),
-                ("a digit, by \\d by itself", "[\\sk]z", [(node("\\d"), "[1-9]", re.IGNORECASE)])):
+                ("a digit, by \\d by itself", "[\\sk]z", [(node("\\d"), "[1-9]", re.IGNORECASE)]),
+                ("nothing it names, but a code point that is a second", "z-",
+                 [(node("-"), "[-" + re.escape(chr(0x09BE)) + "]", re.IGNORECASE)]),
+                ("nothing: a negated set, refused by the list before the matcher is asked", "[^k]z",
+                 [(node("[^k]"), "k", re.IGNORECASE)])):
             with self.subTest(lacks=lacks):
-                self.assertFalse(refused_with(secret, []))
+                if not lacks.startswith("nothing: "):  # a negated set is refused by itself, with any matcher
+                    self.assertFalse(refused_with(secret, []))
                 self.assertTrue(refused_with(secret, stand_ins))
+        # a secret that holds no class is not asked about the classes
+        self.assertFalse(refused_with("kz", [(node("\\d"), "[1-9]", re.IGNORECASE), (node("\\s"), "(?! )\\s", re.IGNORECASE)]))
 
     def test_a_secret_is_refused_exactly_when_the_matcher_does_not_match_all_it_names(self):
         every = "".join(map(chr, range(0x110000)))
@@ -3813,8 +3878,9 @@ class VersionsTest(RepoTestCase):
                     self.assertEqual(self.findings(out, head), [f"commit {head[:12]}: tracker code (file 2, line 1)"])
 
     def test_a_reader_broken_on_purpose_stops_on_each_of_the_three_identities(self):
-        start = self.repo.commit("Before", files={"a.txt": "a1\na2\na3\n", "b.txt": "b1\nb2\nb3\n"})
-        head = self.repo.commit("A change", files={"a.txt": "a1\nalpha\na3\n", "b.txt": "b1\nbeta\nb3\n"})
+        start = self.repo.commit("Before", files={"a.txt": "a1\na2\na3\n", "b.txt": "b1\nb2\nb3\n", "c.txt": "c1\n"})
+        head = self.repo.commit("A change", files={"a.txt": "a1\nalpha\na3\n", "b.txt": "b1\nbeta\nb3\n"},
+                                remove=("c.txt",))
         swap = {"alpha": "beta", "beta": "alpha"}
         breaks = {
             "a hunk under another path": lambda real: lambda section: (
@@ -3823,9 +3889,15 @@ class VersionsTest(RepoTestCase):
                 [] if any(content == "alpha" for _, content in real(section)) else list(real(section))),
             "a line held twice": lambda real: lambda section: (
                 pair for pair in real(section) for _ in range(2)),
+            "a line held at the next number of its file": lambda real: lambda section: (
+                (number + 1 if content == "alpha" else number, content) for number, content in real(section)),
+            "a line held past its file's end": lambda real: lambda section: (
+                (number + 1000 if content == "alpha" else number, content) for number, content in real(section)),
+            "a line held under a deleted path": lambda real: lambda section: (
+                iter([(1, "c1")]) if "deleted file mode" in section else real(section)),
         }
         for name, broken in breaks.items():
-            for by_versions in (False, True):
+            for by_versions in ((False,) if name == "a line held under a deleted path" else (False, True)):
                 with self.subTest(identity=name, by_versions=by_versions):
                     check = load("check.py")
                     check.BY_ENTRY[0] = by_versions
@@ -3839,11 +3911,13 @@ class VersionsTest(RepoTestCase):
     def test_the_second_form_asks_by_the_two_versions_and_only_where_they_differ(self):
         check = load("check.py")
         check.BY_ENTRY[0] = True
-        start = self.repo.commit("Before", files={"keep.txt": "k1\nk2\n", "same.txt": "s\n", "mode.txt": "m\n"})
+        start = self.repo.commit("Before", files={"keep.txt": "k1\nk2\n", "same.txt": "s\n", "mode.txt": "m\n",
+                                                  "gone.txt": "g\n"})
         self.repo.git("mv", "same.txt", "moved.txt")
         (self.repo.root / "mode.txt").chmod(0o755)
         self.repo.git("add", "mode.txt")
-        head = self.repo.commit("A change", files={"keep.txt": f"k1\n{TRACKER_CODE}\nk2\n", "new.txt": "n\n"})
+        head = self.repo.commit("A change", files={"keep.txt": f"k1\n{TRACKER_CODE}\nk2\n", "new.txt": "n\n"},
+                                remove=("gone.txt",))
         real, asked = check.git_bytes, []
 
         def counting(repo, *args):
@@ -3854,12 +3928,12 @@ class VersionsTest(RepoTestCase):
         self.assertIsNone(raised(lambda: check.check_commit(str(self.repo.root), head, checker)))
         differences = [args for args in asked if args[0] == "diff" and "--raw" not in args
                        and "--name-status" not in args]
-        # one question, for the changed file, by its two versions; none for the added, the moved or the mode
+        # one question, for the changed file, by its two versions; none for the added, the moved, the mode or the deleted
         self.assertEqual(len(differences), 1, differences)
         self.assertEqual(differences[0][-1], "--", differences)  # no path is given: before it stand two versions
         self.assertTrue(all(re.fullmatch(r"[0-9a-f]{40}", part) for part in differences[0][-3:-1]), differences)
         self.assertEqual([finding for finding in checker.findings if "tracker" in finding],
-                         [f"commit {head[:12]}: tracker code (file 1, line 2)"])
+                         [f"commit {head[:12]}: tracker code (file 2, line 2)"])
         check.git_bytes = lambda repo, *args: b"" if args in differences else real(repo, *args)
         outcome = raised(lambda: check.check_commit(str(self.repo.root), head, check.Checker(None, lambda s: True)))
         self.assertIsInstance(outcome, check.Problem)
