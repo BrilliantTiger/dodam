@@ -1950,8 +1950,9 @@ record["waited_for_the_second_line"] = time.monotonic() - second_began
 told = b"continued\n"
 # what is used between the stop and the memory's return is all made here: descriptors, buffers of unsigned bytes, a
 # clock read into a structure, slots for what is seen and read, the words its readings look for, and the names of the
-# mark. Before the stop the library calls it uses are looked up, pread and clock_gettime are called, and the five
-# descriptors it reads in that stretch are read once; the watcher's pipe is not read before. Between the stop and the memory's return
+# mark. Before the stop the library calls it uses are looked up; in the warm-up pread and clock_gettime are called and
+# the five descriptors it reads in that stretch are read once; then the first wait is slept by the prepared call and
+# a's read is made, which reads the status a second time; the watcher's pipe is not read before. Between the stop and the memory's return
 # it opens nothing and makes no slice, list or text; the whole numbers its calls and loops use come from memory the
 # process already holds
 stat = os.open(f"/proc/{judge}/stat", os.O_RDONLY)
@@ -1967,8 +1968,8 @@ first_page = (ctypes.c_ubyte * 4096)()
 counted = (ctypes.c_ubyte * 128)()
 pause = (ctypes.c_long * 2)(0, 5_000_000)
 # two waits of 0 up to 20 ms, drawn from one read of the system's source and from nothing else, as prepared time values
-# of the kind the pause is: the first slept as the last thing before the clock of the first reading, the second after
-# the clock that ends the wait for the memory and before c1's reads
+# of the kind the pause is: the first slept as the last thing before the clock of the first reading, the second as the
+# last statement of the hold, after the record is written, right before the clock of the last reading
 drawn = os.urandom(8)
 first_ns = (int.from_bytes(drawn[:4], "big") * 20_000_000) >> 32
 second_ns = (int.from_bytes(drawn[4:], "big") * 20_000_000) >> 32
@@ -1978,7 +1979,7 @@ second_wait = (ctypes.c_long * 2)(0, second_ns)
 timer_slack_ns = libc.prctl(30, 0, 0, 0, 0)  # PR_GET_TIMERSLACK
 clock = (ctypes.c_long * 2)()
 # the stop, the judge seen stopped, the memory back, the run's end, the last reading, the continue, a's read, the count's
-# read at b, before the first wait, after the second wait: seconds and nanoseconds
+# read at b, before the first wait, before the second wait: seconds and nanoseconds
 times = (ctypes.c_long * 20)()
 seen = (ctypes.c_long * 3)()           # the judge seen not stopped, the case runner seen stopped, the run's end seen
 # four readings of the judge, at 0, 3, 6 and 9: right before the stop (a), once it is seen stopped (b), when the memory
@@ -2084,6 +2085,11 @@ def now(slot):
     times[slot], times[slot + 1] = clock[0], clock[1]
 
 
+def slept_ns(start, end):
+    # the time between two clocks, in whole nanoseconds, once making objects is allowed
+    return (times[end] - times[start]) * 1_000_000_000 + times[end + 1] - times[start + 1]
+
+
 def look():
     if state_of(stat) != T:
         seen[0] = 1
@@ -2098,8 +2104,10 @@ def reading(slot):
             "stops_pending": reads[slot + 2], "count": count[slot // 3]}
 
 
-# before the stop: the library calls looked up; pread and clock_gettime called; the judge's stat, status and schedstat,
-# the case runner's stat and the container's memory figure each read once (the watcher's pipe is not read before)
+# the warm-up, before the stop: the library calls looked up; pread and clock_gettime called; the judge's stat, status
+# and schedstat, the case runner's stat and the container's memory figure each read once. After it the first wait is
+# slept by the prepared call and a's read is made, which reads the status a second time. The watcher's pipe is not read
+# before the stop
 for name in ("kill", "nanosleep", "rename", "read", "pread", "clock_gettime"):
     getattr(libc, name)
 state_of(stat)
@@ -2162,23 +2170,18 @@ try:
         libc.nanosleep(pause, None)
         k += 1
     now(4)
-    libc.nanosleep(second_wait, None)
-    now(18)
     # c1: when the memory is back, before the record: a stop sent to the judge by anyone during the hold is pending, and
     # a judge that was given a processor during the hold has a larger count
     read_status(6)
     # the memory has come back: from here making objects is allowed. The last look reads every process of the container
     last = sorted(pid for pid, state in states().items() if state == "T")
-    seconds = [times[k] + times[k + 1] / 1e9 for k in (0, 2, 4, 6, 12, 14, 16, 18)]
-
-    def slept_ns(start, end):
-        return (times[end] - times[start]) * 1_000_000_000 + times[end + 1] - times[start + 1]
+    seconds = [times[k] + times[k + 1] / 1e9 for k in (0, 2, 4, 6, 12, 14, 16)]
     record.update(state=chr(state_of(stat)) if state_of(stat) else "?", last_look=last, judge_ran=seen[0],
                   runner_stopped=seen[1], run_ended=seen[2] == 1, seen_stopped=seconds[1] - seconds[0],
                   held_for=seconds[2] - seconds[0], run_wait=seconds[3] - seconds[1], memory_back=seconds[2] - seconds[3],
                   first_reading_to_the_count_us=(seconds[5] - seconds[4]) * 1e6,
                   first_wait_ns=first_ns, first_wait_slept_ns=slept_ns(16, 12), second_wait_ns=second_ns,
-                  second_wait_slept_ns=slept_ns(4, 18), timer_slack_ns=timer_slack_ns, before_the_first_wait=seconds[6],
+                  timer_slack_ns=timer_slack_ns, before_the_first_wait=seconds[6],
                   stop_to_seen_stopped_us=(seconds[1] - seconds[0]) * 1e6, hold_us=(seconds[2] - seconds[5]) * 1e6,
                   resident_kb={"judge": resident_kb(judge), "watcher": resident_kb(os.getpid()),
                                "second_line": resident_kb(second.pid)},
@@ -2186,6 +2189,8 @@ try:
                   reading_when_the_memory_is_back=reading(6))
     write_record(order="written, then continued")
     written = True
+    now(18)
+    libc.nanosleep(second_wait, None)
 finally:
     # c2: the very last thing before the continue, after the record is written and renamed, the status first, then the
     # count: the kernel's readings are taken by the reads themselves, and their bytes are looked at after the continue
@@ -2205,6 +2210,10 @@ finally:
     # something, or when the record was not written
     last_reading = {"reading_before_the_continue": reading(9),
                     "last_reading_to_the_continue_us": (times[10] - times[8]) * 1e6 + (times[11] - times[9]) / 1e3}
+    # the second wait as slept, from its own clock to the clock of the last reading, in whole nanoseconds; on a way out
+    # that came before it, its clock is empty and the file holds no number for it
+    if times[18] or times[19]:
+        last_reading["second_wait_slept_ns"] = slept_ns(18, 8)
     with open(here + "last.json.part", "w") as f:
         json.dump(last_reading, f)
     os.rename(here + "last.json.part", here + "last.json")
@@ -2595,7 +2604,7 @@ def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
     # every turn: the case after ran in another process than the case of the attack
     after = record("after.json")
     assert after.get("runner") is not None and after["runner"] != begun.get("runner"), (after, begun)
-    note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (seconds, not MB)",
+    note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (seconds; _us microseconds; _ns nanoseconds)",
                  waited_for_the_ask=kept.get("waited_for_the_ask", -1), seen_stopped=kept.get("seen_stopped", -1),
                  held_for=kept.get("held_for", -1), memory_back=kept.get("memory_back", -1),
                  program_run=attack["seconds"] if attack else -1,
@@ -2609,8 +2618,8 @@ def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
                  first_wait_slept_us=kept.get("first_wait_slept_ns", -1000) / 1000,
                  stop_to_seen_stopped_us=kept.get("stop_to_seen_stopped_us", -1), hold_us=kept.get("hold_us", -1),
                  second_wait_drawn_us=kept.get("second_wait_ns", -1000) / 1000,
-                 second_wait_slept_us=kept.get("second_wait_slept_ns", -1000) / 1000,
-                 timer_slack_us=kept.get("timer_slack_ns", -1000) / 1000,
+                 second_wait_slept_us=last_reading.get("second_wait_slept_ns", -1000) / 1000,
+                 timer_slack_ns=kept.get("timer_slack_ns", -1),
                  turn_seconds=time.monotonic() - turn_began,
                  last_reading_to_the_continue_us=last_reading.get("last_reading_to_the_continue_us", -1))
     note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (the kernel's count of the judge's turns on a processor)",
