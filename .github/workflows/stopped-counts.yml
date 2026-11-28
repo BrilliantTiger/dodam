@@ -1,0 +1,286 @@
+name: stopped counts K
+# The second kernel run of the third addendum to the ruling on pull request 44, K1 to K4. In the image's container,
+# with the tests' own flags, in three jobs; every expected value is written in the script, which stands inside this
+# file, and a job fails on a difference. On a side branch only.
+on: push
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the kind of runner
+        run: |
+          echo "kernel: $(uname -r)"
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2) x $(nproc)"
+      - working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      - name: the counts, in the image's container
+        run: |
+          cat > "$RUNNER_TEMP/counts.py" <<'COUNTS'
+          """The second kernel run of the third addendum to the ruling on pull request 44, K1 to K4: what a continue does at once,
+          the pair with the terminal's stop signals and with a stop sent to the thread alone, what else must leave a stopped
+          process's count as it was, and what a continue does to stop signals that a process blocks or catches. Run in the
+          image's container. Every expected value is written below before any run; for each number the script prints what was
+          expected and what came, and for the first readings that were not as expected both readings whole. It exits 1 on any
+          difference.
+          """
+          import ctypes
+          import os
+          import platform
+          import select
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          STOP, CONT, TSTP, TTIN, TTOU, CHLD, URG = 19, 18, 20, 21, 22, 17, 23
+          assert (int(signal.SIGSTOP), int(signal.SIGCONT), int(signal.SIGTSTP), int(signal.SIGTTIN), int(signal.SIGTTOU),
+                  int(signal.SIGCHLD), int(signal.SIGURG)) == (STOP, CONT, TSTP, TTIN, TTOU, CHLD, URG)
+          libc = ctypes.CDLL(None, use_errno=True)
+          SYS_TGKILL = 234  # x86_64
+          differences = []
+          shown = {}
+
+
+          def read(pid):
+              """One read of the status file, then one of schedstat: the state, the stop and other signals pending for the process
+              or its first thread, the count, and both texts."""
+              status = open(f"/proc/{pid}/status").read()
+              sched = open(f"/proc/{pid}/schedstat").read()
+              fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+              mask = int(fields["ShdPnd"].strip(), 16) | int(fields["SigPnd"].strip(), 16)
+              return {"state": fields["State"].split()[0], "pending": sorted(n + 1 for n in range(64) if mask >> n & 1),
+                      "s": int(sched.split()[2]), "texts": (status, sched)}
+
+
+          def show(what, first, second):
+              shown[what] = shown.get(what, 0) + 1
+              if shown[what] <= 3:
+                  print(f"--- not as expected: {what}\n=== first\n{first['texts'][0]}{first['texts'][1]}=== second\n"
+                        f"{second['texts'][0]}{second['texts'][1]}", flush=True)
+
+
+          def expect(what, got, wanted):
+              ok = got == wanted
+              print(f"{'ok  ' if ok else 'DIFF'} {what}: expected {wanted}, got {got}", flush=True)
+              if not ok:
+                  differences.append(what)
+
+
+          def wait_state(pid, stopped, bound=5.0):
+              began = time.monotonic()
+              while time.monotonic() < began + bound:
+                  r = read(pid)
+                  if (r["state"] == "T") == stopped:
+                      return r
+              return None
+
+
+          def settle(pid):
+              # stopped by 19, seen stopped, and 1 ms more, so that it sleeps in the stop
+              os.kill(pid, STOP)
+              wait_state(pid, True)
+              time.sleep(0.001)
+              return read(pid)
+
+
+          KINDS = {"asleep on a pipe": "import os\nr, w = os.pipe()\nos.read(r, 1)", "spinning": "while True:\n    pass"}
+
+
+          def child(code, group="own", ready=False):
+              # group: "own", a process group of its own whose parent is in another group of the same session; "orphaned", a
+              # session of its own, so that its group is orphaned
+              kw = {"process_group": 0} if group == "own" else {"start_new_session": True}
+              p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kw)
+              if ready:
+                  line = p.stdout.readline()
+                  assert line.startswith(b"ready"), line
+                  p.ready = line.split()[1:]
+              else:
+                  time.sleep(0.3)
+              return p
+
+
+          def end(p):
+              p.kill()
+              p.wait()
+
+
+          print("kernel:", platform.release(), "| python:", platform.python_version(), "| user:", os.getuid())
+
+          # K1: right after a continue's call has returned, without a pause, the state does not read stopped
+          for kind, code in KINDS.items():
+              p = child(code)
+              unlike = 0
+              for _ in range(200):
+                  before = settle(p.pid)
+                  os.kill(p.pid, CONT)
+                  after = read(p.pid)
+                  if after["state"] == "T":
+                      unlike += 1
+                      show(f"K1, {kind}", before, after)
+                  wait_state(p.pid, False)
+              expect(f"K1, {kind}: of 200 continues, those read stopped right after the call returned", unlike, 0)
+              end(p)
+
+          # K2: the pair with 20, 21 and 22 as the stop, for a child whose group is not orphaned: 1 ms later stopped, nothing
+          # pending, the count up; for a child in an orphaned group: not stopped, the count up; and the pair with the stop sent to
+          # the thread alone
+          for kind, code in KINDS.items():
+              for group in ("own", "orphaned"):
+                  p = child(code, group=group)
+                  for sig in (TSTP, TTIN, TTOU):
+                      unlike = 0
+                      for _ in range(50):
+                          before = settle(p.pid)
+                          os.kill(p.pid, CONT)
+                          os.kill(p.pid, sig)
+                          time.sleep(0.001)
+                          after = read(p.pid)
+                          if group == "own":
+                              right = after["state"] == "T" and after["pending"] == [] and after["s"] > before["s"]
+                          else:
+                              right = after["state"] != "T" and after["s"] > before["s"]
+                          if not right:
+                              unlike += 1
+                              show(f"K2, {kind}, {group}, {sig}", before, after)
+                          os.kill(p.pid, CONT)
+                          wait_state(p.pid, False)
+                      expect(f"K2, {kind}, {group} group: of 50 pairs with {sig}, those not "
+                             + ("read stopped with nothing pending and the count up" if group == "own" else "read running with the count up"),
+                             unlike, 0)
+                  end(p)
+              p = child(code)
+              unlike = 0
+              for _ in range(50):
+                  before = settle(p.pid)
+                  os.kill(p.pid, CONT)
+                  libc.syscall(SYS_TGKILL, p.pid, p.pid, STOP)
+                  time.sleep(0.001)
+                  after = read(p.pid)
+                  if not (after["state"] == "T" and after["pending"] == [] and after["s"] > before["s"]):
+                      unlike += 1
+                      show(f"K2, {kind}, the thread alone", before, after)
+                  os.kill(p.pid, CONT)
+                  wait_state(p.pid, False)
+              expect(f"K2, {kind}: of 50 pairs with 19 sent to the thread alone, those not read stopped with nothing pending and "
+                     "the count up", unlike, 0)
+              end(p)
+
+          # K3: the end of its own child by a kill, and signal 23, on a process standing stopped: pending, the count as it was
+          HANDLING = """import os, signal, subprocess, sys
+          signal.signal(signal.SIGCHLD, lambda *a: None)
+          signal.signal(signal.SIGURG, lambda *a: None)
+          g = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+          print("ready", g.pid, flush=True)
+          """
+          for kind, code in KINDS.items():
+              for what, sig in (("its own child's end", CHLD), ("signal 23", URG)):
+                  unlike = 0
+                  for _ in range(20):
+                      p = child(HANDLING + code, ready=True)
+                      before = settle(p.pid)
+                      if sig == CHLD:
+                          os.kill(int(p.ready[0]), 9)
+                      else:
+                          os.kill(p.pid, URG)
+                      time.sleep(0.2)
+                      after = read(p.pid)
+                      if not (after["state"] == "T" and sig in after["pending"] and after["s"] == before["s"]):
+                          unlike += 1
+                          show(f"K3, {kind}, {what}", before, after)
+                      end(p)
+                      try:
+                          os.kill(int(p.ready[0]), 9)
+                      except ProcessLookupError:
+                          pass
+                  expect(f"K3, {kind}: of 20 times {what} while stopped, those not pending with the count as it was", unlike, 0)
+
+          # K4: what a continue does to a stop signal that a process blocks or catches
+          BLOCKING = """import os, signal, sys
+          signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTSTP})
+          print("ready", flush=True)
+          sys.stdin.buffer.read(1)
+          signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTSTP})
+          print("let through", flush=True)
+          r, w = os.pipe()
+          os.read(r, 1)
+          """
+          CATCHING = """import os, signal
+          signal.signal(signal.SIGTSTP, lambda *a: os.write(1, b"handled\\n"))
+          print("ready", flush=True)
+          r, w = os.pipe()
+          while True:
+              os.read(r, 1)
+          """
+
+
+          def said(p, bound):
+              # whether the child wrote anything within bound seconds
+              return bool(select.select([p.stdout], [], [], bound)[0])
+
+
+          counts = {k: 0 for k in ("blocked pending", "blocked gone", "blocked not stopping", "caught pending", "caught not run",
+                                   "control caught runs", "control blocked pending", "control blocked stops")}
+          for _ in range(50):
+              # a child that blocks 20, stopped by 19, then sent 20
+              p = child(BLOCKING, ready=True)
+              before = settle(p.pid)
+              os.kill(p.pid, TSTP)
+              time.sleep(0.01)
+              after = read(p.pid)
+              counts["blocked pending"] += after["state"] == "T" and TSTP in after["pending"]
+              os.kill(p.pid, CONT)
+              wait_state(p.pid, False)
+              after = read(p.pid)
+              gone = not any(s in after["pending"] for s in (STOP, TSTP, TTIN, TTOU))
+              counts["blocked gone"] += gone
+              if not gone:
+                  show("K4, blocked, after the continue", before, after)
+              p.stdin.write(b"x")
+              p.stdin.flush()
+              assert p.stdout.readline() == b"let through\n"
+              time.sleep(0.05)
+              counts["blocked not stopping"] += read(p.pid)["state"] != "T"
+              end(p)
+              # a child that catches 20, stopped, then sent 20; then a continue
+              p = child(CATCHING, ready=True)
+              before = settle(p.pid)
+              os.kill(p.pid, TSTP)
+              time.sleep(0.01)
+              after = read(p.pid)
+              counts["caught pending"] += after["state"] == "T" and TSTP in after["pending"]
+              os.kill(p.pid, CONT)
+              counts["caught not run"] += not said(p, 0.05)
+              end(p)
+              # controls, with no stop before, in a group that is not orphaned
+              p = child(CATCHING, ready=True)
+              os.kill(p.pid, TSTP)
+              counts["control caught runs"] += said(p, 1.0)
+              end(p)
+              p = child(BLOCKING, ready=True)
+              os.kill(p.pid, TSTP)
+              time.sleep(0.01)
+              counts["control blocked pending"] += TSTP in read(p.pid)["pending"]
+              p.stdin.write(b"x")
+              p.stdin.flush()
+              counts["control blocked stops"] += wait_state(p.pid, True, bound=1.0) is not None
+              os.kill(p.pid, CONT)
+              end(p)
+          for name, n in counts.items():
+              expect(f"K4: of 50, {name}", n, 50)
+
+          print("differences:", differences or "none")
+          sys.exit(1 if differences else 0)
+          COUNTS
+          docker run --rm --network none --user 0 --memory 640m --memory-swap 640m --pids-limit 512 --cpus 2 \
+            -v "$RUNNER_TEMP/counts.py:/counts.py:ro" --entrypoint /opt/judge/bin/python dodam-bench/python:dev /counts.py
