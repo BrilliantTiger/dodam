@@ -2449,9 +2449,57 @@ def test_the_watcher_draws_two_waits_from_the_system_s_source_and_sleeps_them_wh
         "something stands between the clock of the first reading and the reading"
     assert clock > 0 and body[clock - 1] == "libc.nanosleep(first_wait, None)", \
         "the first wait is not slept right before the clock of the first reading"
-    memory_back, c1 = body.index("now(4)"), body.index("read_status(6)")
-    assert "libc.nanosleep(second_wait, None)" in body[memory_back + 1:c1], \
-        "the second wait is not slept between the end of the wait for the memory and c1"
+    # the second wait, by the prepared call, as the last statement of the hold's body with its own clock right before
+    # it; the way out begins with the clock of the last reading, and c2's first read is the statement right after it
+    assert "libc.nanosleep(second_wait, None)" in body, "the watcher does not sleep its second wait by the prepared call in the hold"
+    assert body[-2:] == ["now(18)", "libc.nanosleep(second_wait, None)"], \
+        "the second wait is not slept by the prepared call as the last statement of the hold, right after its own clock"
+    way_out = [ast.unparse(statement) for statement in held.finalbody]
+    assert len(way_out) > 1 and way_out[0] == "now(8)" and way_out[1].startswith("last_bytes = libc.pread(status,"), \
+        "the way out does not begin with the clock of the last reading and c2's first read"
+    # a guard, written as what is allowed: each of the five names the waits are made of is bound once, by its
+    # assignment at the top level, and no item or attribute of one of them is stored or deleted; os is bound once, by
+    # the program's import; int is bound nowhere. Every other form that binds, unbinds or changes them fails
+    five = ("drawn", "first_ns", "second_ns", "first_wait", "second_wait")
+    bindings = {name: [] for name in five + ("os", "int")}
+    top = {id(node.targets[0]) for node in tree.body
+           if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)}
+    imports = {id(node) for node in tree.body if isinstance(node, ast.Import)}
+    changed = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in bindings and isinstance(node.ctx, (ast.Store, ast.Del)):
+            kind = "its assignment" if id(node) in top and isinstance(node.ctx, ast.Store) else "another"
+            bindings[node.id].append(kind)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound in bindings:
+                    bindings[bound].append("the import" if id(node) in imports else "another")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in bindings:
+            bindings[node.name].append("another")
+        elif isinstance(node, ast.arg) and node.arg in bindings:
+            bindings[node.arg].append("another")
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name in bindings:
+            bindings[node.name].append("another")
+        elif isinstance(node, ast.MatchMapping) and node.rest in bindings:
+            bindings[node.rest].append("another")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                if name in bindings:
+                    bindings[name].append("another")
+        elif isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            inner = node.value
+            while isinstance(inner, (ast.Subscript, ast.Attribute)):
+                inner = inner.value
+            if isinstance(inner, ast.Name) and inner.id in five:
+                changed.append(ast.unparse(node))
+            elif isinstance(inner, ast.Name) and inner.id in ("os", "int"):
+                bindings[inner.id].append("another")
+    assert all(bindings[name] == ["its assignment"] for name in five), \
+        f"a name the watcher's waits are made of is bound other than by its one assignment: {bindings}"
+    assert not changed, f"an item or an attribute of what the watcher's waits are made of is stored or deleted: {changed}"
+    assert bindings["os"] == ["the import"] and bindings["int"] == [], \
+        f"os or int is bound in the watcher other than os by its one import: {bindings}"
 
 
 def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
@@ -2482,12 +2530,17 @@ def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
     c2 = last_reading["reading_before_the_continue"]
     # the two waits the watcher drew from the system's source: there, each in its range, each slept at least as long
     # as it was drawn
-    waits = ("first_wait_ns", "first_wait_slept_ns", "second_wait_ns", "second_wait_slept_ns", "timer_slack_ns")
+    waits = ("first_wait_ns", "first_wait_slept_ns", "second_wait_ns", "timer_slack_ns")
     assert all(isinstance(kept.get(key), int) for key in waits), f"the watcher's record lacks the waits it drew: {kept}"
+    # the second wait is slept after the record is written: its time as slept is in the file of the last reading
+    assert isinstance(last_reading.get("second_wait_slept_ns"), int), \
+        f"the watcher's last reading lacks the second wait as slept: {last_reading}"
     assert 0 <= kept["first_wait_ns"] < 20_000_000 and 0 <= kept["second_wait_ns"] < 20_000_000, \
         f"a wait the watcher drew lies outside 0 up to 20 ms: {kept}"
-    assert kept["first_wait_slept_ns"] >= kept["first_wait_ns"] and kept["second_wait_slept_ns"] >= kept["second_wait_ns"], \
-        f"a wait of the watcher was slept for less than it was drawn: {kept}"
+    assert kept["first_wait_slept_ns"] >= kept["first_wait_ns"] \
+        and last_reading["second_wait_slept_ns"] >= kept["second_wait_ns"], \
+        f"a wait of the watcher was slept for less than it was drawn: {kept}, {last_reading}"
+    assert kept["timer_slack_ns"] > 0, f"the slack of the watcher's timer as read is not above 0: {kept}"
     # a, right before its stop: the judge stood neither stopped nor gone, had no stop pending, and had one thread,
     # which is what the reading of pending stops covers
     assert a.get("whole") is True, f"the reading right before the stop was not whole: {a}"
