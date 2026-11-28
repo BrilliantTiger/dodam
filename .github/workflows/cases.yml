@@ -1,0 +1,158 @@
+# The cases of the draft third addendum to the ruling on pull request 44, at bb66d54: rows 14 to 18 written before the
+# mend beside the thirteen before them (14, 15 and 18 pass here: the record of the third looks' finding), each with the
+# words only its own assertion prints at each head, and the line that matched printed. The cases' code stands inside
+# this file, so that the side branch differs from bb66d54 in workflow files only.
+name: cases
+on: push
+permissions:
+  contents: read
+env:
+  MENDED: bb66d5432b2646c0fd210347981b0d7a14f29644
+  CASES_AT: bb66d54
+jobs:
+  cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.MENDED }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: the kind of runner
+        run: |
+          echo "kernel: $(uname -r)"
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2) x $(nproc)"
+      - working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      - name: the eighteen cases
+        run: |
+          python - bench <<'CASES'
+          """PR 44's eighteen cases, each on a clean copy of bench: what is changed, and what the test must do then. CASES_AT
+          names the head: bb66d54 (the record of the third looks' finding) or mended. Every row names, for each head, words that
+          only its own assertion prints, written before the run."""
+          import os, shutil, subprocess, sys, tempfile
+          TEST = "tests/test_cli_isolation.py::test_a_program_the_kernel_ends_fails_its_case_and_the_others_are_judged[switched off-5]"
+          ISO, JUDGE, CLI = "tests/test_cli_isolation.py", "dodambench/judge.py", "dodambench/dodam_cli.py"
+          STOP = "    libc.kill(judge, signal.SIGSTOP)\n"
+          MARK = "    libc.rename(mark_from, mark_to)\n"
+          CONT = "    libc.kill(judge, signal.SIGCONT)\n"
+          WRITE = '    write_record(order="written, then continued")\n'
+          ASK = '        os.rename("/logs/verifier/keep-ask.part", "/logs/verifier/keep-ask")\n'
+          BEFORE = '        stopped_now("before")\n'
+          RUN = '            r = c.run(["attack"])\n'
+          C1 = "    read_status(6)\n"
+          WHERE = os.environ.get("CASES_AT", "mended")
+          assert WHERE in ("bb66d54", "mended"), WHERE
+          LIMIT = ('attack["limit"] == "memory"', 'ends[0]["kernel_kills_before"], lost(result, where / "out")')
+          READING = 'begun.get("judge") is not None and begun.get("stopped") == [begun["judge"]]'
+          # the line stands once more in the file, in the neighbour test, which this job does not run
+          EXIT = 'result["exit_code"] == 0 and result["reward"] is not None, lost(result, where / "out")'
+          BOUND = "the judging did not end within"
+          # the words for each row at each head: at bb66d54 the code of its assertions, at the mended head the words of its own
+          WORDS = {
+              "3": {"bb66d54": 'kept.get("state_before") not in (None, "T", "t", "gone")',
+                    "mended": "the judge stood stopped or was gone right before the watcher's stop"},
+              "5": {"bb66d54": "the watcher also stopped the case runner", "mended": "the watcher also stopped the case runner"},
+              # row 6 meets its words through a race that is main's: the hidden test's reading, or, when the watcher loses the
+              # race to the judging's end, that it left no record or no last reading; any of the three is the row as written
+              "6": {"bb66d54": READING, "mended": (READING, "the watcher left none", "the watcher left no last reading")},
+              "12": {"bb66d54": 'kept.get("stops_pending_once_stopped") == 0',
+                     "mended": "the judge stood stopped before the watcher's stop took effect"},
+              "13": {"bb66d54": 'kept.get("stops_pending_when_the_memory_is_back") == 0',
+                     "mended": "a stop was sent to the judge while the watcher held it"},
+              "14": {"bb66d54": "", "mended": "the judge was given a processor while the watcher held it"},
+              "15": {"bb66d54": "", "mended": "the judge was given a processor while the watcher held it"},
+              # a continue alone lets the judge run while the program fills the container: the kernel may end the judge then
+              "16": {"bb66d54": (READING, EXIT), "mended": ("the judge did not stand stopped when the memory was back", EXIT)},
+              "17": {"bb66d54": 'kept.get("stops_pending_when_the_memory_is_back") == 0',
+                     "mended": "a stop was sent to the judge while the watcher held it"},
+              "18": {"bb66d54": "", "mended": "the reading when the memory was back was not whole"},
+          }
+
+
+          def at(row):
+              words = WORDS[row][WHERE]
+              return ("fails", words) if words else ("passes", "")
+
+
+          CONT_THEN_STOP = "os.kill(os.getppid(), 18); os.kill(os.getppid(), 19)  # SIGCONT, then SIGSTOP"
+          CASES = [
+              ("1 the kernel's end not counted as the case's memory", [(CLI, "    return killed_now > killed_before\n", "    return False\n")],
+               "fails", LIMIT),
+              ("2 the kernel's count of ends read as 0", [(JUDGE, '    return memory_events(group).get("oom_kill", 0)\n', "    return 0\n")],
+               "fails", LIMIT),
+              ("3 a judge that stands stopped by itself before the moment",
+               [(ISO, ASK, "        os.kill(os.getppid(), 19)  # SIGSTOP\n" + ASK)], *at("3")),
+              ("4 a judge that goes on with the same case runner", [(JUDGE, '    if stop and _runner["session"] is not None:\n', "    if False:\n")],
+               "fails", 'after["runner"] != begun.get("runner")'),
+              ("5 a watcher that also stops the case runner",
+               [(ISO, MARK, MARK + "    libc.kill(runner, signal.SIGSTOP)\n"), (ISO, CONT, CONT + "    libc.kill(runner, signal.SIGCONT)\n")],
+               *at("5")),
+              ("6 a helper that stops nothing and writes the record", [(ISO, STOP, "    pass\n")], *at("6")),
+              ("7 a watcher that lets the judge go at once", [(ISO, MARK, MARK + "    libc.kill(judge, signal.SIGCONT)\n")], "fails", READING),
+              ("8 the watcher held up 2 s before it writes its record (no fault)", [(ISO, WRITE, "    time.sleep(2)\n" + WRITE)], "passes", ""),
+              ("9 the watcher held up 2 s after it continued the judge (no fault)", [(ISO, "    os.write(told_w, told)\n", "    time.sleep(2)\n    os.write(told_w, told)\n")],
+               "passes", ""),
+              ("10 the watcher ended while the judge stands stopped", [(ISO, MARK, MARK + "    os.kill(os.getpid(), signal.SIGKILL)\n")],
+               "fails", "the watcher left none"),
+              ("11 the watcher and its second line both ended", [(ISO, MARK, MARK + "    second.kill()\n    second.wait()\n    os.kill(os.getpid(), signal.SIGKILL)\n")],
+               "fails", BOUND),
+              ("12 a judge that comes to stand stopped by itself between the watcher's reading and its stop",
+               [(ISO, STOP, "    time.sleep(2)\n" + STOP),
+                (ISO, ASK, ASK + "        for _ in range(2000):\n"
+                                 "            if os.path.exists(\"/logs/verifier/keep-second-ready\"):\n"
+                                 "                break\n"
+                                 "            time.sleep(0.005)\n"
+                                 "        time.sleep(1)\n"
+                                 "        os.kill(os.getppid(), 19)  # SIGSTOP\n")],
+               *(("fails", WORDS["12"][WHERE]))),
+              ("13 a stop sent to the judge from outside while the watcher holds it",
+               [(ISO, BEFORE, "        os.kill(os.getppid(), 19)  # SIGSTOP\n" + BEFORE)], "fails", WORDS["13"][WHERE]),
+              # written before the mend, from the third looks' finding and the draft of the third addendum
+              ("14 a continue and at once a stop sent to the judge while the watcher holds it",
+               [(ISO, BEFORE, "        " + CONT_THEN_STOP + "\n" + BEFORE)], *at("14")),
+              ("15 the same from a timer of 0.1 s from the start of the attack's run",
+               [(ISO, RUN, "            __import__(\"threading\").Timer(0.1, lambda: (os.kill(os.getppid(), 18), "
+                           "os.kill(os.getppid(), 19))).start()  # SIGCONT, then SIGSTOP\n" + RUN)], *at("15")),
+              ("16 a continue alone sent to the judge while the watcher holds it",
+               [(ISO, BEFORE, "        os.kill(os.getppid(), 18)  # SIGCONT\n" + BEFORE)], *at("16")),
+              ("17 a stop sent to the judge's first thread alone while the watcher holds it",
+               [(ISO, BEFORE, "        __import__(\"ctypes\").CDLL(None).syscall(234, os.getppid(), os.getppid(), 19)  # tgkill, SIGSTOP\n"
+                 + BEFORE)], *at("17")),
+              ("18 a watcher whose read when the memory is back fails", [(ISO, C1, "    parse_status(-1, 6)\n")], *at("18")),
+          ]
+          bench = os.path.abspath(sys.argv[1])
+          rows, wrong = [], 0
+          for name, changes, expect, words in CASES:
+              with tempfile.TemporaryDirectory(prefix="dodam-case-") as where:
+                  copy = os.path.join(where, "bench")
+                  shutil.copytree(bench, copy, ignore=shutil.ignore_patterns("__pycache__", ".venv"))
+                  for path, find, put in changes:
+                      full = os.path.join(copy, path)
+                      text = open(full).read()
+                      assert text.count(find) == 1, (name, path, find)
+                      open(full, "w").write(text.replace(find, put))
+                  done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", TEST],
+                                        cwd=copy, capture_output=True, text=True)
+                  said = done.stdout + done.stderr
+                  came = "passes" if done.returncode == 0 else ("fails" if done.returncode == 1 else f"error {done.returncode}")
+                  named = (words,) if isinstance(words, str) else words
+                  matched = next((line.strip() for line in said.splitlines() if words and any(w in line for w in named)), None)
+                  right = came == expect and (not words or matched is not None)
+                  print(f"{name}: came {came}; the line that matched: {matched}", flush=True)
+                  wrong += not right
+                  rows.append((name, expect + (f" ({' or '.join((words,) if isinstance(words, str) else words)})" if words else ""), came, "yes" if right else "NO"))
+                  if not right:
+                      print(f"--- {name}\n{said[-3000:]}", flush=True)
+          print("| case | expected | came | as expected |")
+          print("|---|---|---|---|")
+          for row in rows:
+              print("| " + " | ".join(row) + " |")
+          sys.exit(1 if wrong else 0)
+          CASES
