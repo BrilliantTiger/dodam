@@ -2399,11 +2399,15 @@ def test_the_watcher_reads_the_status_before_the_count_and_nothing_else_before_i
 
 
 def test_the_watcher_draws_two_waits_from_the_system_s_source_and_sleeps_them_where_written():
-    """The watcher's program, read as a syntax tree: its two waits come from one read of the system's source made before
-    the stop and from nothing else (no other generator, no clock, no number written in the program); the first is
-    slept by the prepared call as the last thing before the clock of the first reading, and nothing but that clock
-    stands between it and the first reading; the second is slept by the prepared call after the clock that ends the
-    wait for the memory and before c1's reads."""
+    """The watcher's program, read as a syntax tree: its two waits come from two halves of one read of the system's
+    source made before the stop, which share no byte, and from nothing else (no other generator, no clock, no number
+    written in the program), into two time values, and their scaling, run on fixed bytes, gives 0 up to 20 ms; the
+    first is slept by the prepared call as the last thing before the clock of the first reading, and nothing but that
+    clock stands between it and the first reading; the second is slept by the prepared call as the last statement of
+    the hold, right after a clock of its own, and the way out begins with the clock of the last reading and c2's first
+    read. A guard: each of the five names the waits are made of is bound once, by its assignment at the top level; no
+    item and no attribute of them is stored or deleted; os is bound once, by the import, and nothing of it is stored or
+    deleted; int is bound nowhere."""
     import ast
     tree = ast.parse(KEEP_ASIDE)
     assigned = {}
