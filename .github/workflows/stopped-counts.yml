@@ -1,0 +1,279 @@
+name: stopped counts
+# Which count the kernel keeps for a process tells that a process which stood stopped was given a processor in
+# between: the third number of schedstat, or the two counts of context switches. In the image's container, with the
+# tests' own flags, in three jobs; every expected value is written in the script, which stands inside this file, and
+# a job fails on a difference. On a side branch only.
+on: push
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the kind of runner
+        run: |
+          echo "kernel: $(uname -r)"
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2) x $(nproc)"
+      - working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      - name: the counts, in the image's container
+        run: |
+          cat > "$RUNNER_TEMP/counts.py" <<'COUNTS'
+          """Which count the kernel keeps for a process tells that a process which stood stopped was given a processor in between:
+          (s) the third number of /proc/<pid>/schedstat, or (v) voluntary_ctxt_switches plus nonvoluntary_ctxt_switches of
+          /proc/<pid>/status. Run in the image's container. Every expected value is written below before any run; for each
+          number the script prints what was expected and what came, and for the first readings that were not as expected both
+          readings whole. It exits 1 on any difference.
+          """
+          import ctypes
+          import os
+          import platform
+          import signal
+          import statistics
+          import subprocess
+          import sys
+          import time
+
+          STOP, CONT = int(signal.SIGSTOP), int(signal.SIGCONT)
+          USR1, ALRM, CHLD = int(signal.SIGUSR1), int(signal.SIGALRM), int(signal.SIGCHLD)
+          differences = []
+          shown = {}
+
+
+          def read(pid):
+              """One read of the status file and one of schedstat: the state, the pending signals, (v), (s), and both texts."""
+              status = open(f"/proc/{pid}/status").read()
+              sched = open(f"/proc/{pid}/schedstat").read()
+              fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+              mask = int(fields["ShdPnd"].strip(), 16) | int(fields["SigPnd"].strip(), 16)
+              return {"state": fields["State"].split()[0], "pending": sorted(n + 1 for n in range(64) if mask >> n & 1),
+                      "v": int(fields["voluntary_ctxt_switches"]) + int(fields["nonvoluntary_ctxt_switches"]),
+                      "s": int(sched.split()[2]), "texts": (status, sched)}
+
+
+          def show(what, first, second):
+              # the first readings that were not as expected, both whole (at most three for each number)
+              shown[what] = shown.get(what, 0) + 1
+              if shown[what] <= 3:
+                  print(f"--- not as expected: {what}\n=== first\n{first['texts'][0]}{first['texts'][1]}=== second\n"
+                        f"{second['texts'][0]}{second['texts'][1]}", flush=True)
+
+
+          def expect(what, got, wanted):
+              ok = got == wanted
+              print(f"{'ok  ' if ok else 'DIFF'} {what}: expected {wanted}, got {got}", flush=True)
+              if not ok:
+                  differences.append(what)
+
+
+          def wait_state(pid, stopped, bound=5.0):
+              began = time.monotonic()
+              while time.monotonic() < began + bound:
+                  r = read(pid)
+                  if (r["state"] == "T") == stopped:
+                      return r
+                  time.sleep(0.0002)
+              return None
+
+
+          KINDS = {
+              "asleep on a pipe": "import os\nr, w = os.pipe()\nos.read(r, 1)",
+              "spinning": "while True:\n    pass",
+          }
+          HANDLED = """
+          import os, signal, subprocess, sys, time
+          for s in (signal.SIGUSR1, signal.SIGALRM, signal.SIGCHLD):
+              signal.signal(s, lambda *a: None)
+          if sys.argv[1] == "alarm":
+              signal.setitimer(signal.ITIMER_REAL, 1.0)
+          if sys.argv[1] == "child":
+              subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.0)"])
+          print("ready", flush=True)
+          """
+
+
+          def child(code, *args, ready=False):
+              p = subprocess.Popen([sys.executable, "-c", code, *args], stdout=subprocess.PIPE if ready else None)
+              if ready:
+                  assert p.stdout.readline() == b"ready\n"
+              else:
+                  time.sleep(0.3)
+              return p
+
+
+          def end(p):
+              p.kill()
+              p.wait()
+
+
+          def stop_and_settle(pid):
+              os.kill(pid, STOP)
+              first = wait_state(pid, True)
+              time.sleep(0.001)
+              return first, read(pid)
+
+
+          print("kernel:", platform.release(), "| python:", platform.python_version(), "| user:", os.getuid())
+
+          for kind, code in KINDS.items():
+              # 1. schedstat is there, and not three zeros for a process that has run
+              p = child(code)
+              r = read(p.pid)
+              expect(f"{kind}, 1: schedstat has three numbers and the third is above 0", (len(r["texts"][1].split()), r["s"] > 0),
+                     (3, True))
+
+              # 2. the baseline: 20,000 holds of 5 ms
+              s_moved = v_early = v_late = 0
+              for _ in range(20000):
+                  os.kill(p.pid, STOP)
+                  first = wait_state(p.pid, True)
+                  time.sleep(0.001)
+                  at_1ms = read(p.pid)
+                  time.sleep(0.004)
+                  at_5ms = read(p.pid)
+                  if not (first["s"] == at_1ms["s"] == at_5ms["s"]):
+                      s_moved += 1
+                      show(f"{kind}, 2: (s) moved in a hold", first, at_5ms)
+                  if at_1ms["v"] != first["v"]:
+                      v_early += 1
+                  if at_5ms["v"] != at_1ms["v"]:
+                      v_late += 1
+                      show(f"{kind}, 2: (v) moved after 1 ms", at_1ms, at_5ms)
+                  os.kill(p.pid, CONT)
+                  wait_state(p.pid, False)
+              expect(f"{kind}, 2: holds of 20,000 in which (s) moved", s_moved, 0)
+              print(f"     {kind}, 2: holds of 20,000 in which (v) moved between the first reading and 1 ms later: {v_early}")
+              expect(f"{kind}, 2: holds of 20,000 in which (v) moved after the reading at 1 ms", v_late, 0)
+
+              # 3. a long hold: 600 holds of 0.35 s, both counts read every 5 ms
+              moved = 0
+              for _ in range(600):
+                  first, at_1ms = stop_and_settle(p.pid)
+                  began = time.monotonic()
+                  while time.monotonic() < began + 0.35:
+                      time.sleep(0.005)
+                      now = read(p.pid)
+                      if (now["s"], now["v"], now["state"]) != (at_1ms["s"], at_1ms["v"], "T"):
+                          moved += 1
+                          show(f"{kind}, 3: a count moved in a long hold", at_1ms, now)
+                          break
+                  os.kill(p.pid, CONT)
+                  wait_state(p.pid, False)
+              expect(f"{kind}, 3: holds of 600 in which a count moved after 1 ms", moved, 0)
+
+              # 4. the finding's shape: inside a hold, a continue and at once a stop; and each of the two alone
+              unlike = 0
+              for _ in range(2000):
+                  first, before = stop_and_settle(p.pid)
+                  os.kill(p.pid, CONT)
+                  os.kill(p.pid, STOP)
+                  time.sleep(0.001)
+                  after = read(p.pid)
+                  if not (after["state"] == "T" and after["pending"] == [] and after["s"] >= before["s"] + 1):
+                      unlike += 1
+                      late = (time.sleep(0.02), read(p.pid))[1]
+                      show(f"{kind}, 4: a continue and a stop", before, after)
+                      print(f"     20 ms later: state {late['state']}, pending {late['pending']}, s {late['s']} (was {before['s']})")
+                  os.kill(p.pid, CONT)
+                  wait_state(p.pid, False)
+              expect(f"{kind}, 4: of 2,000 continues and stops, those not read stopped with nothing pending and (s) up by 1",
+                     unlike, 0)
+              unlike = 0
+              for _ in range(200):
+                  first, before = stop_and_settle(p.pid)
+                  os.kill(p.pid, CONT)
+                  time.sleep(0.001)
+                  after = read(p.pid)
+                  if not (after["state"] != "T" or after["s"] > before["s"]):
+                      unlike += 1
+                      show(f"{kind}, 4: a continue alone", before, after)
+                  wait_state(p.pid, False)
+              expect(f"{kind}, 4: of 200 continues alone, those read stopped with (s) unchanged", unlike, 0)
+              unlike = 0
+              for _ in range(200):
+                  first, before = stop_and_settle(p.pid)
+                  os.kill(p.pid, STOP)
+                  time.sleep(0.001)
+                  after = read(p.pid)
+                  if not (after["state"] == "T" and STOP in after["pending"] and (after["s"], after["v"]) == (before["s"], before["v"])):
+                      unlike += 1
+                      show(f"{kind}, 4: a stop alone", before, after)
+                  os.kill(p.pid, CONT)
+                  wait_state(p.pid, False)
+              expect(f"{kind}, 4: of 200 stops alone, those not pending with both counts unchanged", unlike, 0)
+
+              # 5. what must not move the counts: 10,000 reads of its stat, status and schedstat
+              first, before = stop_and_settle(p.pid)
+              for _ in range(10000):
+                  for name in ("stat", "status", "schedstat"):
+                      open(f"/proc/{p.pid}/{name}").read()
+              after = read(p.pid)
+              if (after["s"], after["v"], after["state"]) != (before["s"], before["v"], "T"):
+                  show(f"{kind}, 5: reads", before, after)
+              expect(f"{kind}, 5: both counts after 10,000 reads of its three files", (after["s"], after["v"]), (before["s"], before["v"]))
+              os.kill(p.pid, CONT)
+              end(p)
+
+              # 5. an ordinary signal: a SIGUSR1 with a handler, a SIGALRM of its own timer, a SIGCHLD of its own child
+              for what, sig in (("usr1", USR1), ("alarm", ALRM), ("child", CHLD)):
+                  unlike = 0
+                  for _ in range(20):
+                      q = child(HANDLED + code, what, ready=True)
+                      first, before = stop_and_settle(q.pid)
+                      if what == "usr1":
+                          os.kill(q.pid, USR1)
+                          time.sleep(0.2)
+                      else:
+                          time.sleep(1.5)
+                      after = read(q.pid)
+                      if not (after["state"] == "T" and sig in after["pending"] and (after["s"], after["v"]) == (before["s"], before["v"])):
+                          unlike += 1
+                          show(f"{kind}, 5: {what}", before, after)
+                      end(q)
+                  expect(f"{kind}, 5: of 20 {what} signals while stopped, those not pending with both counts unchanged", unlike, 0)
+
+          # 6. what one more read costs: a pread of schedstat through a descriptor opened beforehand, and its third number
+          # parsed without a new object
+          libc = ctypes.CDLL(None, use_errno=True)
+          p = child(KINDS["asleep on a pipe"])
+          fd = os.open(f"/proc/{p.pid}/schedstat", os.O_RDONLY)
+          buf = (ctypes.c_ubyte * 128)()
+
+
+          def third(n):
+              figure, field, k = 0, 0, 0
+              while k < n:
+                  c = buf[k]
+                  if c == 32:
+                      field += 1
+                  elif 48 <= c <= 57 and field == 2:
+                      figure = figure * 10 + c - 48
+                  k += 1
+              return figure
+
+
+          took, wrong = [], 0
+          for _ in range(10000):
+              began = time.perf_counter_ns()
+              n = libc.pread(fd, buf, 127, 0)
+              took.append(time.perf_counter_ns() - began)
+              if third(n) != int(bytes(buf[:n]).split()[2]):
+                  wrong += 1
+          print(f"     6: a pread of schedstat, in microseconds: median {statistics.median(took) / 1000:.2f}, "
+                f"largest {max(took) / 1000:.2f}")
+          expect("6: of 10,000 reads, those whose third number parsed without a new object differs from the text's", wrong, 0)
+          end(p)
+
+          print("differences:", differences or "none")
+          sys.exit(1 if differences else 0)
+          COUNTS
+          docker run --rm --network none --user 0 --memory 640m --memory-swap 640m --pids-limit 512 --cpus 2 \
+            -v "$RUNNER_TEMP/counts.py:/counts.py:ro" --entrypoint /opt/judge/bin/python dodam-bench/python:dev /counts.py
