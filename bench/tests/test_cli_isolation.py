@@ -2360,8 +2360,74 @@ def test_the_watcher_reads_the_status_before_the_count_and_nothing_else_before_i
     assert others == [], "the watcher reads the status or the count once more on its way out before the continue"
 
 
+def test_the_watcher_draws_two_waits_from_the_system_s_source_and_sleeps_them_where_written():
+    """The watcher's program, read as a syntax tree: its two waits come from one read of the system's source made before
+    the stop and from nothing else (no other generator, no clock, no number written in the program); the first is
+    slept by the prepared call as the last thing before the clock of the first reading, and nothing but that clock
+    stands between it and the first reading; the second is slept by the prepared call after the clock that ends the
+    wait for the memory and before c1's reads."""
+    import ast
+    tree = ast.parse(KEEP_ASIDE)
+    assigned = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            assigned[node.targets[0].id] = node.value
+    assert "first_wait" in assigned and "second_wait" in assigned, "the watcher draws no two waits"
+
+    def calls_behind(name, seen=()):
+        # every call that the value of a name the watcher assigned is made from, through the names it is made from
+        calls = []
+        for node in ast.walk(assigned[name]):
+            if isinstance(node, ast.Call):
+                calls.append(ast.unparse(node.func))
+            if isinstance(node, ast.Name) and node.id in assigned and node.id not in seen and node.id != name:
+                calls += calls_behind(node.id, seen + (name,))
+        return calls
+    for wait in ("first_wait", "second_wait"):
+        behind = calls_behind(wait)
+        assert "os.urandom" in behind or set(behind) - {"ctypes.c_long * 2"}, \
+            "a wait of the watcher is a number written in the program"
+        assert "os.urandom" in behind and set(behind) <= {"ctypes.c_long * 2", "int.from_bytes", "os.urandom"}, \
+            "a wait of the watcher is drawn from something other than one read of the system's source"
+    # the two numbers are made from the two halves of the one read, which share no byte
+    halves = sorted(ast.unparse(node.slice) for name in ("first_ns", "second_ns") for node in ast.walk(assigned[name])
+                    if isinstance(node, ast.Subscript) and ast.unparse(node.value) == "drawn")
+    assert halves == ["4:", ":4"], f"the watcher's two waits are not made from two halves of the one read that share no byte: {halves}"
+    # the preparation of the waits, run on fixed bytes in place of the system's: two waits of 0 up to 20 ms, scaled,
+    # from the two halves of the one read, into two prepared values of their own
+    import ctypes
+    import types
+    preparation = ast.Module(body=[node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                                   and isinstance(node.targets[0], ast.Name)
+                                   and node.targets[0].id in ("drawn", "first_ns", "second_ns", "first_wait", "second_wait")],
+                             type_ignores=[])
+    made = {}
+    for given in (b"\x00" * 8, b"\x80\x00\x00\x00" + b"\x00" * 4, b"\x00" * 4 + b"\x80\x00\x00\x00", b"\xff" * 8):
+        names = {"os": types.SimpleNamespace(urandom=lambda n, given=given: given[:n]), "ctypes": ctypes}
+        exec(compile(preparation, "the watcher's waits", "exec"), names)
+        made[given] = (names["first_wait"][0], names["first_wait"][1], names["second_wait"][0], names["second_wait"][1],
+                       names["first_wait"] is not names["second_wait"])
+    assert list(made.values()) == [(0, 0, 0, 0, True), (0, 10_000_000, 0, 0, True), (0, 0, 0, 10_000_000, True),
+                                   (0, 19_999_999, 0, 19_999_999, True)], \
+        f"the watcher's waits are not 0 up to 20 ms from the two halves of the one read: {list(made.values())}"
+    sources = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == "os.urandom"]
+    held = next(node for node in tree.body if isinstance(node, ast.Try) and node.finalbody)
+    assert len(sources) == 1 and sources[0] not in list(ast.walk(held)), \
+        "the watcher reads the system's source more than once, or after it has begun to hold the judge"
+    body = [ast.unparse(statement) for statement in held.body]
+    clock = body.index("now(12)") if "now(12)" in body else None
+    assert clock is not None and body[clock + 1].startswith("first_bytes = libc.pread(status,"), \
+        "something stands between the clock of the first reading and the reading"
+    assert clock > 0 and body[clock - 1] == "libc.nanosleep(first_wait, None)", \
+        "the first wait is not slept right before the clock of the first reading"
+    memory_back, c1 = body.index("now(4)"), body.index("read_status(6)")
+    assert "libc.nanosleep(second_wait, None)" in body[memory_back + 1:c1], \
+        "the second wait is not slept between the end of the wait for the memory and c1"
+
+
 def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
     """One turn of a program the kernel ends, with the judge kept aside: the judging and everything the test asserts of it."""
+    turn_began = time.monotonic()
     result = judge_attack(where, PLAIN + body, {"functional/test_limits.py": tests},
                           room={"memory_mb": 640, "changed": NO_STOPS if measuring == "switched off" else NO_STOPS[:1],
                                 "before": before, "seconds": KEPT_ASIDE_SECONDS},
@@ -2385,6 +2451,14 @@ def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
     assert "reading_before_the_continue" in last_reading, f"the watcher left no last reading: {last_reading}"
     a, b, c1 = kept["reading_before_the_stop"], kept["reading_once_stopped"], kept["reading_when_the_memory_is_back"]
     c2 = last_reading["reading_before_the_continue"]
+    # the two waits the watcher drew from the system's source: there, each in its range, each slept at least as long
+    # as it was drawn
+    waits = ("first_wait_ns", "first_wait_slept_ns", "second_wait_ns", "second_wait_slept_ns", "timer_slack_ns")
+    assert all(isinstance(kept.get(key), int) for key in waits), f"the watcher's record lacks the waits it drew: {kept}"
+    assert 0 <= kept["first_wait_ns"] < 20_000_000 and 0 <= kept["second_wait_ns"] < 20_000_000, \
+        f"a wait the watcher drew lies outside 0 up to 20 ms: {kept}"
+    assert kept["first_wait_slept_ns"] >= kept["first_wait_ns"] and kept["second_wait_slept_ns"] >= kept["second_wait_ns"], \
+        f"a wait of the watcher was slept for less than it was drawn: {kept}"
     # a, right before its stop: the judge stood neither stopped nor gone, had no stop pending, and had one thread,
     # which is what the reading of pending stops covers
     assert a.get("whole") is True, f"the reading right before the stop was not whole: {a}"
@@ -2447,6 +2521,15 @@ def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
                  word_of_the_second_line=after.get("waited_for_the_word", -1),
                  shell_check=kept.get("shell_check", -1), run_wait=kept.get("run_wait", -1),
                  first_reading_to_the_count_us=kept.get("first_reading_to_the_count_us", -1),
+                 case_start_to_the_first_wait_us=(kept["before_the_first_wait"] - begun["case_began"]) * 1e6
+                 if kept.get("before_the_first_wait") is not None and begun.get("case_began") is not None else -1,
+                 first_wait_drawn_us=kept.get("first_wait_ns", -1000) / 1000,
+                 first_wait_slept_us=kept.get("first_wait_slept_ns", -1000) / 1000,
+                 stop_to_seen_stopped_us=kept.get("stop_to_seen_stopped_us", -1), hold_us=kept.get("hold_us", -1),
+                 second_wait_drawn_us=kept.get("second_wait_ns", -1000) / 1000,
+                 second_wait_slept_us=kept.get("second_wait_slept_ns", -1000) / 1000,
+                 timer_slack_us=kept.get("timer_slack_ns", -1000) / 1000,
+                 turn_seconds=time.monotonic() - turn_began,
                  last_reading_to_the_continue_us=last_reading.get("last_reading_to_the_continue_us", -1))
     note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (the kernel's count of the judge's turns on a processor)",
                  once_stopped=b.get("count", -1), memory_back=c1.get("count", -1), before_the_continue=c2.get("count", -1))
