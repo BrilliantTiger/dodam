@@ -33,12 +33,12 @@ class Parser(argparse.ArgumentParser):
 
 def listing(path, ref):
     """The names in a folder at a commit, as the desk's tool wants them."""
-    data = check.api_get("folder", f"contents/{path}?ref={ref}", None)
-    if data is None:
+    folder = check.api_get("folder", f"contents/{path}?ref={ref}", None)
+    if folder is None:
         return None
-    if len(data) >= pr_files.MAX_GITHUB_DIRECTORY_ENTRIES:
-        return [entry["name"] for entry in data]  # every entry is an object with a name and a type: the table's row
-    return [entry["name"] for entry in data if entry["type"] == "dir"]
+    if len(folder) >= pr_files.MAX_GITHUB_DIRECTORY_ENTRIES:
+        return [name for name, _ in folder]
+    return [name for name, kind in folder if kind == "dir"]
 
 
 def main(argv=None):
@@ -72,20 +72,22 @@ def main(argv=None):
 
 def judge(number, base):
     pull = check.api_get("pull", f"pulls/{number}", int(number))
-    if not isinstance(pull, dict):
+    if pull is None:
         return {"refused": True}
+    _, changed_files, draft, base_ref = pull
     entries = []
     for page in range(1, MAX_PAGES + 1):
         files = check.api_get("files", f"pulls/{number}/files?per_page={PAGE}&page={page}", None)
-        if not isinstance(files, list):
+        if files is None:
             return {"refused": True}
-        entries.extend(files)
+        # main's tool takes objects: fresh ones of exactly three keys, built here from the row's plain values
+        entries.extend({"filename": name, "status": status, "previous_filename": before}
+                       for name, status, before in files)
         if len(files) < PAGE:
             break
     tests = check.api_get("folder", "contents/bench/tests?ref=main", None)
-    main_tests = [entry["name"] for entry in tests] if tests is not None else None
-    base_ref = pull.get("base", {}).get("ref") if isinstance(pull.get("base"), dict) else None
-    return pr_files.classify_pr_files(entries, changed_files=pull.get("changed_files"), draft=pull.get("draft"),
+    main_tests = [name for name, _ in tests] if tests is not None else None
+    return pr_files.classify_pr_files(entries, changed_files=changed_files, draft=draft,
                                       base_ref=base_ref, task_folders=listing("bench/tasks", base),
                                       main_task_folders=listing("bench/tasks", "main"), main_test_entries=main_tests,
                                       repo_root=ROOT)

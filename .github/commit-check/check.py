@@ -158,8 +158,15 @@ def git(repo, *args):
     return done.stdout.decode("utf-8", "replace")
 
 
+SECRET_NAMES = ("COMMIT_CHECK_PRIVATE_PATTERN", "FORK_CHECK_PRIVATE_PATTERN")
+SECRET_BEGINNINGS = ("COMMIT_CHECK_", "FORK_CHECK_")
+
+
 def git_env():
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    """The environment of every process the check starts: none of git's own variables of the calling process, and no
+    name that begins as the secret's two names begin, because not every way through the check reads the secret first
+    (the gate for forks ends before it, and the tests call git's helpers directly)."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_",) + SECRET_BEGINNINGS)}
     env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"})
     return env
 
@@ -341,34 +348,107 @@ def sections_of(patch):
     return [patch[start:end] for start, end in zip(starts, starts[1:] + [len(patch)])]
 
 
+def raw_entries(repo, base, sha):
+    """git's own list of one difference, separated by NUL bytes, with full ids: for each entry its status, its paths
+    (bytes), its old and new mode, and the ids of its old and new version."""
+    listing = git_bytes(repo, "diff", "--raw", "-z", "--no-abbrev", "-M", base, sha)
+    if listing and not listing.endswith(b"\0"):
+        raise Problem("a list of paths cannot be read")
+    fields = listing.split(b"\0")[:-1]
+    entries = []
+    index = 0
+    while index < len(fields):
+        header = fields[index].decode("ascii", "replace").split(" ")
+        if len(header) != 5 or not header[0].startswith(":") or not header[4]:
+            raise Problem("a list of paths cannot be read")
+        status = header[4]
+        names = 2 if status[:1] in ("R", "C") else 1
+        if index + names >= len(fields):
+            raise Problem("a list of paths cannot be read")
+        entries.append((status, fields[index + 1:index + 1 + names], header[0][1:], header[1], header[2], header[3]))
+        index = index + 1 + names
+    return entries
+
+
+def version_lines(data):
+    """The lines of one version as the reader of a difference reads them: split at every line feed alone."""
+    if not data:
+        return []
+    lines = data.decode("utf-8", "replace").split("\n")
+    if data.endswith(b"\n"):
+        lines.pop()
+    return lines
+
+
+def held_against_the_store(repo, entries, held):
+    """The reader holds what it read against git's store, whatever its pairing: (a) every line held as added, at a path
+    and a number, is that line of the result's version of that path; (b) every line that an entry's new version holds
+    more often than its old version is held as added at least that many times (an added file and a change of kind
+    are held against nothing); (c) no path and number is held twice. What (b) does not see is a line the old version
+    already held as often elsewhere, such as a moved line; it is read at its new number by the form's own structure."""
+    places = [(path, number) for path, number, _ in held]
+    if len(set(places)) != len(places):
+        raise Problem("a difference cannot be read")
+    versions = {paths[-1]: (new, None if status[:1] in ("A", "T") else old)
+                for status, paths, _, _, old, new in entries if status[:1] != "D"}
+    contents = blob_contents(repo, sorted({one for pair in versions.values() for one in pair if one is not None}))
+    lines = {sha: version_lines(data) for sha, data in contents.items()}
+    counted = {}
+    for path, number, content in held:
+        if path not in versions:
+            raise Problem("a difference cannot be read")
+        result = lines[versions[path][0]]
+        if not 1 <= number <= len(result) or result[number - 1] != content:
+            raise Problem("a difference cannot be read")
+        counted.setdefault(path, {})
+        counted[path][content] = counted[path].get(content, 0) + 1
+    for path, (new, old) in versions.items():
+        more = {}
+        for line in lines[new]:
+            more[line] = more.get(line, 0) + 1
+        for line in lines[old] if old is not None else ():
+            more[line] = more.get(line, 0) - 1
+        if any(count > counted.get(path, {}).get(line, 0) for line, count in more.items()):
+            raise Problem("a difference cannot be read")
+
+
 def lines_against(repo, base, sha):
-    """The lines one ordinary difference adds, by the path of the result (bytes) and the line number. A hunk belongs to
-    the entry of the list separated by NUL bytes it is paired with: by their order, a change of kind being two
-    sections and every other entry one, each pairing held against the section's own header; or, when a path holds a
-    byte git writes quoted in a header, by one difference for each entry, asked by its own paths as literal paths."""
-    entries = entries_of(git_bytes(repo, "diff", "--name-status", "-z", "-M", base, sha))
-    pairs = []
-    if BY_ENTRY[0] or any(byte in QUOTED for _, paths in entries for path in paths for byte in path):
-        for _, paths in entries:
-            sections = sections_of(git_bytes(repo, "diff", *DIFF_OPTIONS, base, sha, "--",
-                                             *[b":(literal)" + path for path in paths]))
-            if not sections:
+    """The lines one ordinary difference adds, by the path of the result (bytes) and the line number, read in one of
+    two forms. The usual form: one patch, a hunk belonging to the entry of git's list it is paired with by their
+    order, a change of kind being two sections and every other entry one, each pairing held against the section's own
+    header. The second form, when a path holds a byte git writes quoted in a header: each entry asked by the ids of its
+    two versions, so that no path is given, and there is no pattern of paths, no header to read and no attribute; an
+    added file and a change of kind add every line of the new version, read from the store; two versions that are the
+    same add nothing and nothing is asked; a deleted file adds nothing. In both forms the reader holds what it read
+    against git's store (held_against_the_store)."""
+    entries = raw_entries(repo, base, sha)
+    held = []
+    if BY_ENTRY[0] or any(byte in QUOTED for entry in entries for path in entry[1] for byte in path):
+        added = sorted({new for status, _, _, _, _, new in entries if status[:1] in ("A", "T")})
+        contents = blob_contents(repo, added)
+        for status, paths, _, _, old, new in entries:
+            if status[:1] == "D" or (status[:1] not in ("A", "T") and old == new):
+                continue
+            if status[:1] in ("A", "T"):
+                held += [(paths[-1], number, line) for number, line in enumerate(version_lines(contents[new]), 1)]
+                continue
+            sections = sections_of(git_bytes(repo, "diff", *DIFF_OPTIONS, old, new, "--"))  # versions, never paths
+            if len(sections) != 1:
                 raise Problem("a difference cannot be read")
-            pairs += [(section, paths[-1]) for section in sections]
+            held += [(paths[-1], number, content)
+                     for number, content in added_lines(sections[0].decode("utf-8", "replace"))]
     else:
         sections = sections_of(git_bytes(repo, "diff", *DIFF_OPTIONS, base, sha))
-        expected = [paths for status, paths in entries for _ in range(2 if status[:1] == "T" else 1)]
+        expected = [paths for status, paths, *_ in entries for _ in range(2 if status[:1] == "T" else 1)]
         if len(sections) != len(expected):
             raise Problem("a difference cannot be read")
         for section, paths in zip(sections, expected):
             if section.split(b"\n", 1)[0] != b"diff --git a/" + paths[0] + b" b/" + paths[-1]:
                 raise Problem("a difference cannot be read")
-            pairs.append((section, paths[-1]))
-    added = {}
-    for section, path in pairs:
-        for number, content in added_lines(section.decode("utf-8", "replace")):
-            added[(path, number)] = content
-    return added
+            held += [(paths[-1], number, content)
+                     for number, content in added_lines(section.decode("utf-8", "replace"))]
+    held_against_the_store(repo, entries, held)
+    return {(path, number): content for path, number, content in held}
 
 
 def check_lines(checker, who, repo, bases, sha, numbering):
@@ -564,29 +644,110 @@ def is_number(value):
     return type(value) is int
 
 
-# The questions the check asks GitHub, and what an answer to each must be: JSON of the type the question expects,
-# naming what was asked, with the fields the verdict reads in their types. One row each.
-ANSWERS = {
-    "commit": lambda data, sha: (isinstance(data, dict) and data.get("sha") == sha
-                                 and isinstance(data.get("commit"), dict)
-                                 and isinstance(data["commit"].get("verification"), dict)
-                                 and isinstance(data["commit"]["verification"].get("verified"), bool)
-                                 and isinstance(data["commit"].get("committer"), dict)
-                                 and is_text(data["commit"]["committer"].get("email"))),
-    "user": lambda data, login: (isinstance(data, dict) and is_text(data.get("login"))
-                                 and data["login"].casefold() == login.casefold() and is_number(data.get("id"))
-                                 and (data.get("name") is None or is_text(data.get("name")))),
-    "environment": lambda data, name: (isinstance(data, dict) and data.get("name") == name
-                                       and isinstance(data.get("protection_rules"), list)),
-    "pull": lambda data, number: (isinstance(data, dict) and data.get("number") == number
-                                  and is_number(data.get("changed_files")) and isinstance(data.get("draft"), bool)
-                                  and isinstance(data.get("base"), dict) and is_text(data["base"].get("ref"))),
-    "files": lambda data, _: isinstance(data, list) and all(
-        isinstance(entry, dict) and is_text(entry.get("filename")) and is_text(entry.get("status"))
-        and (entry.get("previous_filename") is None or is_text(entry.get("previous_filename"))) for entry in data),
-    "folder": lambda data, _: isinstance(data, list) and all(
-        isinstance(entry, dict) and is_text(entry.get("name")) and is_text(entry.get("type")) for entry in data),
-}
+class NoAnswer:
+    """The table's own mark for an answer that is none: never None, which means GitHub's 404 alone."""
+
+
+NO_ANSWER = NoAnswer()
+
+
+def field(data, *keys):
+    """A field of GitHub's object by its keys, or the mark where an object or a key is missing."""
+    for key in keys:
+        if not isinstance(data, dict) or key not in data:
+            return NO_ANSWER
+        data = data[key]
+    return data
+
+
+def commit_row(data, sha):
+    named, verified, email = field(data, "sha"), field(data, "commit", "verification", "verified"), \
+        field(data, "commit", "committer", "email")
+    if not (is_text(named) and named == sha and isinstance(verified, bool) and is_text(email)):
+        return NO_ANSWER
+    return verified, email
+
+
+def user_row(data, login):
+    named, number, name = field(data, "login"), field(data, "id"), field(data, "name")
+    name = None if name is NO_ANSWER else name
+    if not (is_text(named) and named.casefold() == login.casefold() and is_number(number)
+            and (name is None or is_text(name))):
+        return NO_ANSWER
+    return named, number, name
+
+
+REVIEWER_KEYS = {"User": "login", "Team": "slug"}  # a user is named by its login, a team by its slug
+
+
+def environment_row(data, name):
+    named, rules = field(data, "name"), field(data, "protection_rules")
+    if not (is_text(named) and named == name and isinstance(rules, list)):
+        return NO_ANSWER
+    found = []
+    for rule in rules:
+        kind_of_rule = field(rule, "type")
+        if not is_text(kind_of_rule):
+            return NO_ANSWER
+        reviewers = []
+        if kind_of_rule == "required_reviewers":
+            listed = field(rule, "reviewers")
+            if not isinstance(listed, list):
+                return NO_ANSWER
+            for reviewer in listed:
+                who = field(reviewer, "type")
+                key = REVIEWER_KEYS.get(who) if is_text(who) else None
+                value = field(reviewer, "reviewer", key) if key else NO_ANSWER
+                if not (is_text(value) and value):
+                    return NO_ANSWER
+                reviewers.append((who, value))
+        found.append((kind_of_rule, tuple(reviewers)))
+    return tuple(found)
+
+
+def pull_row(data, number):
+    named, changed, draft, ref = field(data, "number"), field(data, "changed_files"), field(data, "draft"), \
+        field(data, "base", "ref")
+    if not (is_number(named) and named == number and is_number(changed) and isinstance(draft, bool) and is_text(ref)):
+        return NO_ANSWER
+    return named, changed, draft, ref
+
+
+def files_row(data, _):
+    if not isinstance(data, list):
+        return NO_ANSWER
+    found = []
+    for entry in data:
+        name, status, before = field(entry, "filename"), field(entry, "status"), field(entry, "previous_filename")
+        before = None if before is NO_ANSWER else before
+        if not (is_text(name) and is_text(status) and (before is None or is_text(before))):
+            return NO_ANSWER
+        found.append((name, status, before))
+    return tuple(found)
+
+
+def folder_row(data, _):
+    if not isinstance(data, list):
+        return NO_ANSWER
+    found = []
+    for entry in data:
+        name, kind_of_entry = field(entry, "name"), field(entry, "type")
+        if not (is_text(name) and is_text(kind_of_entry)):
+            return NO_ANSWER
+        found.append((name, kind_of_entry))
+    return tuple(found)
+
+
+# The questions the check asks GitHub. Each row is the only reader of GitHub's object for its question: it takes the
+# object and gives back what the verdict needs as plain values it built itself (texts, whole numbers, truth values,
+# None, and tuples of them), or NO_ANSWER. What was asked is compared after its type is held.
+ANSWERS = {"commit": commit_row, "user": user_row, "environment": environment_row, "pull": pull_row,
+           "files": files_row, "folder": folder_row}
+
+
+def is_json(headers):
+    """The media type of JSON itself, with or without parameters."""
+    return headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -601,7 +762,7 @@ def nothing_there(error):
     """A 404 with a JSON content type and a body that is an object with a text message: GitHub's word that what was
     asked is not there. Nothing else is."""
     try:
-        if error.code != 404 or "json" not in error.headers.get("Content-Type", "") \
+        if error.code != 404 or not is_json(error.headers) \
                 or error.headers.get("Retry-After") is not None or error.headers.get("X-RateLimit-Remaining") == "0":
             return False
         body = json.loads(error.read().decode("utf-8"))
@@ -613,10 +774,11 @@ def nothing_there(error):
 
 
 def api_get(question, path, subject, outside_repository=False):
-    """One answer of GitHub's API to one of the questions in ANSWERS. None only when GitHub answers that what was asked
-    for is not there. Anything else that is not an answer of the expected shape is asked again, up to five times in
-    all with waits of 2, 5, 10 and 20 seconds between the tries, all tries of the run within one budget; when they or
-    the budget run out, the check stops: GitHub's API did not answer."""
+    """One answer of GitHub's API to one of the questions in ANSWERS, as the plain values its row built; never GitHub's
+    object. None only when GitHub answers that what was asked for is not there. Anything else that is not an answer of
+    the expected shape is asked again, up to five times in all with waits of 2, 5, 10 and 20 seconds between the tries,
+    all tries of the run within one budget; when they or the budget run out, the check stops: GitHub's API did not
+    answer."""
     token = os.environ.get("GITHUB_TOKEN", "")
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
@@ -633,15 +795,16 @@ def api_get(question, path, subject, outside_repository=False):
         data = None  # no table's row takes None
         try:
             with OPENER.open(request, timeout=min(API_TRY, API_SPENT["deadline"] - time.monotonic())) as answer:
-                if answer.status == 200 and "json" in answer.headers.get("Content-Type", ""):
+                if answer.status == 200 and is_json(answer.headers):
                     data = json.load(answer)
         except urllib.error.HTTPError as error:
             if nothing_there(error):
                 return None
         except Exception:
             pass  # no answer: a time-out, a failed connection, a body that is no JSON
-        if ANSWERS[question](data, subject):  # judged outside: the judge's own faults are not "no answer"
-            return data
+        value = ANSWERS[question](data, subject)  # judged outside: the judge's own faults are not "no answer"
+        if value is not NO_ANSWER:
+            return value
         if wait is None or wait >= API_SPENT["deadline"] - time.monotonic():
             break
         time.sleep(wait)
@@ -649,20 +812,19 @@ def api_get(question, path, subject, outside_repository=False):
 
 
 def github_api_verifier(sha):
-    data = api_get("commit", f"commits/{sha}", sha)
-    if data is None:
+    answer = api_get("commit", f"commits/{sha}", sha)
+    if answer is None:
         return False  # GitHub says there is no such commit: it signed none
-    return data["commit"]["verification"]["verified"] is True and data["commit"]["committer"]["email"] == GITHUB_ADDRESS
+    verified, email = answer
+    return verified is True and email == GITHUB_ADDRESS
 
 
 def environment_waits_for_a_named_reviewer():
     """Whether the environment of a fork's job makes every run wait for a reviewer that it names."""
-    data = api_get("environment", f"environments/{ENVIRONMENT}", ENVIRONMENT)
-    if data is None:
+    rules = api_get("environment", f"environments/{ENVIRONMENT}", ENVIRONMENT)
+    if rules is None:
         return False
-    return any(isinstance(rule, dict) and rule.get("type") == "required_reviewers"
-               and isinstance(rule.get("reviewers"), list) and len(rule["reviewers"]) > 0
-               for rule in data["protection_rules"])
+    return any(kind_of_rule == "required_reviewers" and reviewers for kind_of_rule, reviewers in rules)
 
 
 def read_settings(path):
@@ -770,11 +932,12 @@ def build_merges(checker, repo, base, head, texts, context):
     authors = []
     logins = merging_logins(repo, base, context)
     for login in logins:
-        data = api_get("user", f"users/{login}", login, outside_repository=True)
-        if data is None:
+        answer = api_get("user", f"users/{login}", login, outside_repository=True)
+        if answer is None:
             checker.add("merge commit", "author name", "the displayed name of the account that merges cannot be read")
             continue
-        authors.append((data.get("name") or login, f"{data['id']}+{login}@users.noreply.github.com"))
+        _, number, name = answer
+        authors.append((name or login, f"{number}+{login}@users.noreply.github.com"))
     if not logins:
         authors.append(STAND_IN_AUTHOR)  # nobody known who merges: the merge's message, paths and lines still count
     merges = []
@@ -885,14 +1048,20 @@ def accepted(ch):
     composing; the first two act on one character, which the first fact rules out; NFC composes two characters only
     when the second is a second, or reorders them only when one has a combining class, and the other two facts rule
     both out for every character of every decomposition; so the only neighbours a copy cannot hold are two spaces,
-    which the copy makes one."""
+    which the copy makes one. This judges the character written out; a part of the secret matches more than that when
+    case is ignored, and what it matches is asked of the matcher (sweep()). The cache is emptied at the end of every
+    call of the secret's function."""
     if ch not in ACCEPTED:
-        decomposed = unicodedata.normalize("NFD", ch)
         ACCEPTED[ch] = (ch == unicodedata.normalize("NFKC", ch) and normalise(ch) == ch.casefold()
-                        and ch.casefold() == ch.lower() and ch.upper().casefold() == ch.casefold()
-                        and all(unicodedata.combining(part) == 0 for part in decomposed)
-                        and decomposed[0] not in seconds())
+                        and ch.casefold() == ch.lower() and ch.upper().casefold() == ch.casefold() and two_facts(ch))
     return ACCEPTED[ch]
+
+
+def two_facts(ch):
+    """Every character of its canonical decomposition has combining class 0, and the first of them is not among the
+    seconds."""
+    decomposed = unicodedata.normalize("NFD", ch)
+    return all(unicodedata.combining(part) == 0 for part in decomposed) and decomposed[0] not in seconds()
 
 
 # The judge of the secret: a small, closed part of the pattern language is taken, everything else stops the run, and
@@ -1020,16 +1189,78 @@ def secret_ways(tree):
     return [way for way, _ in sequence(list(tree), frozenset())]
 
 
+EVERY = []  # one text of every code point, made once in the run; it hangs on no secret
+SPACE_ASKED = re.compile(r"\s")
+WORD_ASKED = re.compile(r"\w")
+
+
+def every_code_point():
+    if not EVERY:
+        EVERY.append("".join(map(chr, range(0x110000))))
+    return EVERY[0]
+
+
+def kind_asked(ch):
+    """The kind of one character as the matcher tells it, by \\s and \\w."""
+    return SPACE if SPACE_ASKED.fullmatch(ch) else WORD if WORD_ASKED.fullmatch(ch) else OTHER
+
+
+def keeps_itself(text):
+    """One character that a copy holds as it is beside any neighbour: it is its own copy, and the two facts of the
+    character written out hold for it. Not accepted(): that asks more of letter case, and the dotless i, which the
+    search matches to i and to I, is its own copy but not accepted."""
+    return len(text) == 1 and normalise(text) == text and two_facts(text)
+
+
+def single_parts(items):
+    """Every part of the tree that matches one character: a character written out (by itself or by any escape), a set
+    or range, \\s and \\d."""
+    for op, value in items:
+        if op in (parser.LITERAL, parser.IN):
+            yield op, value
+        elif op == parser.SUBPATTERN:
+            yield from single_parts(value[3])
+        elif op == parser.BRANCH:
+            for branch in value[1]:
+                yield from single_parts(branch)
+        elif op in (parser.MAX_REPEAT, parser.MIN_REPEAT):
+            yield from single_parts(value[2])
+
+
+def sweep(parsed):
+    """The judge asks the matcher. A character written out is matched, when case is ignored, to every code point of
+    its class of letter case, which the character itself does not tell: so every part that matches one character is
+    compiled by itself, from the tree, with the search's flags, and searched over one text of every code point. Every
+    code point it matches must have a copy that is one character, that the same part matches and that keeps itself;
+    and the code point and its copy are of one kind, a kind the part holds as the judge counts it (a set may hold
+    more than one), the kind being asked of the matcher too. Within one call a part is swept once; nothing of it outlives the call."""
+    parts = {(op, value if op == parser.LITERAL else tuple(value)): (op, value) for op, value in single_parts(parsed)}
+    for op, value in parts.values():
+        kinds = {kind(value)} if op == parser.LITERAL else set_kinds(value)
+        matcher = re._compiler.compile(parser.SubPattern(parsed.state, [(op, value)]), re.IGNORECASE)
+        for found in matcher.finditer(every_code_point()):
+            ch = found.group()
+            copy = normalise(ch)
+            if not (keeps_itself(copy) and matcher.fullmatch(copy) and kind_asked(ch) == kind_asked(copy)
+                    and kind_asked(copy) in kinds):
+                raise Unmet()
+
+
 def secret_meets_the_copy(parsed):
     """The judge, on the parser's tree and the flags beside it, and nothing else. It holds: where the secret matches a
-    text as written, between neighbours the copy leaves as they are, it matches the copy of that text between the same
-    neighbours; and it matches some line that is its own copy. It does not hold what stands outside a match: the copy
-    also takes characters out there and joins white space, and a boundary at the secret's edge may then differ."""
+    line as written, between neighbours the copy leaves as they are, it matches the copy of that line between the same
+    neighbours; and it matches some line that is its own copy. A line is a text without any break that the language's
+    line splitting knows, which is all the check ever hands to the search. It does not hold what stands outside a
+    match: the copy also takes characters out there and joins white space, and a boundary at the secret's edge may
+    then differ. The proof's steps: every way through the secret stands (stands()), every character written out is
+    one a copy holds beside any neighbour (accepted()), and a part matches more than the character written out, so
+    the matcher is asked what it matches (sweep())."""
     if parsed.state.flags & (re.ASCII | re.LOCALE):
         raise Unmet()
     ways = secret_ways(parsed)
-    if not ways or not all(stands(way) for way in ways):
+    if not all(stands(way) for way in ways):
         raise Unmet()
+    sweep(parsed)
 
 
 FORM = ("the private pattern given in the secret is written in a way the copy can never meet: it names a character "
@@ -1038,30 +1269,42 @@ NOT_A_PATTERN = "the private pattern given in the secret is not a regular expres
 
 
 def judge_secret(name):
-    """The one function the secret's text is read in, from the environment, and bound to no name outside it: its
-    parse, its judge (whose helpers are given the tree, never the text) and the compiling from that same tree, so that
-    nothing is parsed twice and the compiled pattern does not carry the text. Inside it a warning is an error and
-    collecting of cycles is off, so that nothing Python could say about anything is printed while the secret is in
-    hand; every exception ends in one of the secret's fixed messages, raised without the error that caused it. None
-    when the secret is not set."""
+    """The one function the secret's text is read in: its parse, its judge (whose helpers are given the tree, never
+    the text) and the compiling from that same tree, so that nothing is parsed twice and the compiled pattern holds
+    the secret only in the matcher's own form, with no text and no name. The secret is taken out of the environment as
+    it is read, under both of its names, so that no later reader and no child can get it. After the function has
+    returned or raised, nothing alive holds the secret's text or a character of it: every name that held the text or
+    the tree is let go on every way out, the parser's own record of its input and of the groups' names is emptied
+    before the tree is handed on (the tree names groups by their numbers), and the cache of accepted characters does
+    not outlive the call. Inside it a warning is an error and collecting of cycles is off, so that nothing Python could
+    say about anything is printed while the secret is in hand; every exception ends in one of the secret's fixed
+    messages, raised without the error that caused it. None when the secret is not set."""
     collecting = gc.isenabled()
     gc.disable()
     message = None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            text = parsed = None
             try:
-                text = os.environ.get(name, "")
+                text = os.environ.pop(name, "")
+                for other in SECRET_NAMES:
+                    os.environ.pop(other, None)
                 if not text:
                     return None
                 parsed = parser.parse(text, re.IGNORECASE)
-                del text
+                text = None
+                parsed.state.str = None
+                parsed.state.groupdict = {}
                 secret_meets_the_copy(parsed)
                 return re._compiler.compile(parsed, re.IGNORECASE)
             except Unmet:
                 message = FORM
             except Exception:
                 message = NOT_A_PATTERN
+            finally:
+                text = parsed = None
+                ACCEPTED.clear()
     finally:
         if collecting:
             gc.enable()
@@ -1070,7 +1313,7 @@ def judge_secret(name):
 
 def private_pattern(args, settings, failures):
     """The private pattern of this run, or None."""
-    name = "COMMIT_CHECK_PRIVATE_PATTERN" if args.context == "own" else "FORK_CHECK_PRIVATE_PATTERN"
+    name = SECRET_NAMES[0] if args.context == "own" else SECRET_NAMES[1]
     compiled = judge_secret(name)
     if compiled is None:
         if settings["private_pattern_expected"]:

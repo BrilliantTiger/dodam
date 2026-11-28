@@ -114,7 +114,12 @@ of one parent: a line is the commit's own when it is added against every parent,
 the result. No combined patch is read. A hunk belongs to the entry of git's list of paths, separated by NUL bytes,
 that it is paired with: by their order (a change of a file's kind is two sections, every other entry one), each
 pairing held against the section's own header line; or, in a commit whose paths hold a byte git writes quoted in a
-header, by one difference for each entry, asked by its own paths. Paths are the bytes git gave. A finding names a
+header, by one difference for each entry, asked by the ids of its two versions and by no path (an added file and a
+change of kind add every line of the new version, read from git's store; two versions that are the same add
+nothing). In both forms the reader holds what it read against git's store: every line it holds as added is that
+line of the result's version of its path, every line a new version holds more often than the old one is held at
+least that often, and no path and number is held twice; one of them failing stops the run. Paths are the bytes git
+gave. A finding names a
 file by its entry's number in the commit's own list of paths, which for a merge is its combined list (one path for
 every entry, a renamed or copied one too). The difference and the paths of the whole range are checked as well, by
 the same reader, so that a merge cannot bring back a line or a path of the exempt history.
@@ -201,6 +206,10 @@ compiled from that same reading. What is taken, and nothing else:
 - a character written out (by itself or by any escape), which must be one a copy can hold beside any neighbour;
   a positive set or range of such characters, which may also hold `\s` and `\d`;
 - `\s` and `\d` by themselves;
+- and for each of these parts, what the search matches it to when case is ignored, which is more than the
+  character written out: the matcher is asked, over every code point, and every code point the part matches must
+  have a copy that is one character, that the same part matches, that a copy holds beside any neighbour, and whose
+  kind is the code point's and one the part holds (a space, a letter of a word, another character);
 - a group (plain, capturing or named), alternatives, a repeat (greedy or lazy) of any part, a back reference;
 - the start, the end, a word boundary and its opposite;
 - of the flags set inside the secret, ignoring case, white space ignored, the two about lines and the dot, and
@@ -210,10 +219,11 @@ Everything else stops the run with a fixed message that shows nothing of the sec
 other class, a look-around, a conditional branch, an atomic group, a possessive count, ASCII or locale matching, and
 ignoring case turned off. And every way through the secret must be able to match a copy: it takes a character, no
 two spaces stand side by side, a start has nothing before it and an end nothing after it, the positions at one place
-can all be true together, and a back reference points to a group that stands closed before it; one way that cannot
-stand stops the run. What this holds: where the secret matches a text as written, between neighbours the copy
-leaves as they are, it matches the copy of that text between the same neighbours, and it matches some line that is
-its own copy. What it does not hold: the copy also changes what stands outside a match, and a word boundary at the
+can all be true together, a back reference points to a group that stands closed before it, a repeat can run at least
+once, and it is one of at most 3,000 ways; one way that cannot stand stops the run. What this holds: where the secret
+matches a line as written, between neighbours the copy leaves as they are, it matches the copy of that line between
+the same neighbours, and it matches some line that is its own copy. A line is a text without any break that
+Python's line splitting knows, which is all the check ever hands to the search. What it does not hold: the copy also changes what stands outside a match, and a word boundary at the
 secret's edge can then be true as written and false in the copy; such a line is hit as written.
 
 What it must not match, beyond what the rule for names spares: the account's displayed name, which GitHub writes
