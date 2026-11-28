@@ -1821,6 +1821,15 @@ class TextsTest(unittest.TestCase):
                 self.assertIsInstance(judge_of(self.check, secret), self.check.Problem)
                 self.assertIn(phrase, text)
 
+    def test_the_readme_names_the_secret_s_one_message_and_what_a_part_must_match(self):
+        text = " ".join(self.readme.split())
+        self.assertIn("the secret is expected and missing, is not in the form the check takes, or is not a regular "
+                      "expression", text)
+        self.assertIn("a secret not in the form the check takes", text)
+        self.assertIn("matches every character it names (by itself, as a member of a set, as a code point of a range), "
+                      "with its small letter and its capital, and every code point that `\\s` or `\\d` in it matches "
+                      "by itself", text)
+
     def test_no_number_of_main_s_history_stands_in_the_readme(self):
         self.assertNotRegex(self.readme, r"\d+ (?:added )?lines? of \d+ commits")
 
@@ -1885,8 +1894,11 @@ class ThirdLookTest(RepoTestCase):
             with self.subTest(secret=secret.encode("unicode_escape").decode()):
                 code, out = self.run_check(self.base, pattern=secret)
                 self.assertEqual(code, 1, out)
-                self.assertRegex(out, r"^::error::the private pattern given in the secret (is written in a way the "
-                                      r"copy can never meet|is not a regular expression)")
+                self.assertRegex(out, r"^::error::the private pattern given in the secret (is not in the form the "
+                                      r"check takes: a part of it is outside the closed list, it has more ways than "
+                                      r"the check counts or a way that cannot match a copy, or a part of it matches "
+                                      r"what a copy cannot hold or does not match all it names|is not a regular "
+                                      r"expression)$")
                 self.assertNotIn(secret, out)
                 self.assertNotIn("Warning", out)  # nothing Python says about the secret reaches the log
                 self.assertNotIn("position", out)
@@ -2541,6 +2553,53 @@ class SurvivorsTest(RepoTestCase):
         code, out = self.run_check(self.base, event=OWN_EVENT, extra=["--build-merge"], verified=[])
         self.assert_fails((code, out), sha, "committer address")
         self.assertEqual(out.count("committer address"), 1)
+
+
+class BoundTest(unittest.TestCase):
+    """The breaking script's bounds, closed by construction: the tests with nothing broken run within at least twice
+    the slowest record of the commits job's four shares, and a break that meets its bound beside other runs is not
+    settled by time until it has met it again with no other run beside it (which main does after the pool)."""
+
+    SLOWEST = 337  # seconds: the four shares' sum on the commits job of 009e2a0, the slowest in the records
+
+    def setUp(self):
+        import types
+        self.breaking = load("break_check.py")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.breaking.tempfile = types.SimpleNamespace(mkdtemp=lambda **kwargs: tempfile.mkdtemp(dir=self.tmp.name))
+
+    def test_the_tests_with_nothing_broken_have_at_least_twice_the_slowest_record(self):
+        import contextlib
+        import io
+        limits = []
+
+        def standing_in(folder, limit, failfast=True):
+            limits.append(limit)
+            return "caught", 1, ["a test"]
+        self.breaking.run_tests = standing_in
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.breaking.main(["--report", str(Path(self.tmp.name) / "report.json")])
+        self.assertEqual(code, 1)  # with nothing broken a test failed: the run stops there
+        self.assertGreaterEqual(limits[0], 2 * self.SLOWEST)
+
+    def test_a_break_says_why_it_did_not_settle_and_is_run_once_in_its_share(self):
+        import ast
+        breaking = self.breaking
+        calls = []
+
+        def standing_in(folder, limit, failfast=True):
+            calls.append(limit)
+            return "not settled", 0, ["time"]
+        breaking.run_tests = standing_in
+        sources = {path.name: path.read_text() for path in HERE.iterdir() if path.suffix in (".py", ".json", ".md")}
+        tree = ast.parse(sources["check.py"])
+        collector = breaking.Breaks()
+        collector.visit(tree)
+        entry = breaking.one((self.tmp.name, sources, "check.py", collector.found[0], tree, str(HERE.parent / "workflows")))
+        self.assertEqual(entry["result"], "not settled")
+        self.assertEqual(entry.get("cause"), "time")  # by its cause; met beside other runs, it is run alone afterwards
+        self.assertEqual(len(calls), 1)
 
 
 class ReachTest(unittest.TestCase):
@@ -3460,7 +3519,8 @@ def judge_of(check, secret):
 
 def one_part(codes):
     """The matcher of one part that holds exactly these code points, compiled by itself from a tree made here, with
-    the search's flags: a character written out, or a set of ranges."""
+    the search's flags: a character written out, or a set of ranges, a code point standing alone in a set written as a
+    range of one (on some Python a set does not match its members written by themselves)."""
     import re._compiler as compiler
     import re._parser as parser
     state = parser.State()
@@ -3471,7 +3531,7 @@ def one_part(codes):
         items, first = [], codes[0]
         for before, code in zip(codes, codes[1:] + [None]):
             if code != before + 1:
-                items.append((parser.RANGE, (first, before)) if before > first else (parser.LITERAL, first))
+                items.append((parser.RANGE, (first, before)))
                 first = code
         node = (parser.IN, items)
     return compiler.compile(parser.SubPattern(state, [node]), re.IGNORECASE)
@@ -3501,14 +3561,13 @@ class SweepTest(unittest.TestCase):
     """The judge asks the matcher: a part of the secret that matches one character is taken only when every code
     point it matches has a copy of one character that the part matches, that keeps itself, and of one kind with it."""
 
-    FORM = "the private pattern given in the secret is written in a way the copy can never meet"
-
     def setUp(self):
         self.check = load("check.py")
 
-    def refused(self, secret):
-        outcome = judge_of(self.check, secret)
-        return isinstance(outcome, self.check.Problem) and str(outcome).startswith(self.FORM)
+    def refused(self, secret, check=None):
+        check = check or self.check
+        outcome = judge_of(check, secret)
+        return isinstance(outcome, check.Problem) and str(outcome) == check.FORM
 
     def test_a_character_the_search_matches_to_a_mark_the_copy_takes_out_stops_the_run(self):
         # GREEK SMALL LETTER IOTA and its capital: when case is ignored they match COMBINING GREEK YPOGEGRAMMENI,
@@ -3552,10 +3611,11 @@ class SweepTest(unittest.TestCase):
     def test_every_character_written_out_is_judged_as_the_matcher_takes_it(self):
         import unicodedata
         check = self.check
+        version = f"Python {sys.version.split()[0]}, Unicode {unicodedata.unidata_version}"
         every = "".join(map(chr, range(0x110000)))
         taken = [code for code in range(0x110000) if check.accepted(chr(code))]  # what the character itself allows
         partners = matched_to(taken, every)
-        self.assertIn(0x212A, partners[ord("k")])  # KELVIN SIGN: the halving finds what case alone does not show
+        self.assertIn(0x212A, partners[ord("k")], version)  # KELVIN SIGN: what case alone does not show
         seconds = {ch for code in range(0x110000) for ch in unicodedata.normalize("NFD", chr(code))[1:]}
         space, word = re.compile(r"\s"), re.compile(r"\w")
 
@@ -3567,29 +3627,126 @@ class SweepTest(unittest.TestCase):
             return len(ch) == 1 and check.normalise(ch) == ch and all(unicodedata.combining(p) == 0 for p in parts) \
                 and parts[0] not in seconds
 
-        def holds(code):
-            if code not in partners:  # the matcher matches it to itself alone: its copy must be itself
-                return check.normalise(chr(code)) == chr(code) and keeps_itself(chr(code))
-            part = one_part([code])
-            for other in [code] + partners[code]:
-                copy = check.normalise(chr(other))
-                if not (keeps_itself(copy) and part.fullmatch(copy) and kind(chr(other)) == kind(copy) == kind(chr(code))):
-                    return False
-            return True
-        refused = [code for code in taken if not holds(code)]
-        self.assertTrue({0x03B9, 0x0399} <= set(refused), refused[:10])
-        wrong = []
-        for code in sorted(set(partners) | set(refused)):  # each by itself
-            if self.refused(re.escape(chr(code))) != (code in refused):
-                wrong.append(f"U+{code:04X}")
-        self.assertEqual(wrong, [])
-        rest = sorted(set(taken) - set(partners) - set(refused))  # matched to themselves only: one set of all of them
-        runs, first = [], rest[0]
-        for before, code in zip(rest, rest[1:] + [None]):
-            if code != before + 1:
-                runs.append(f"\\U{first:08x}" + (f"-\\U{before:08x}" if before > first else ""))
-                first = code
-        self.assertTrue(hasattr(judge_of(check, "[" + "".join(runs) + "]"), "search"))
+        def refuses(secret, named):
+            """Whether a secret of one part must be refused, from what the matcher, asked with that same secret over
+            every code point, matches: every character it names, with its small letter and its capital; and every
+            code point it matches with a copy that keeps itself, that it matches, of the code point's kind and of a
+            kind it names."""
+            matched = {ord(hit) for hit in re.compile(secret, re.IGNORECASE).findall(every)}
+            letters = {code for one in named for code in (one, ord(chr(one).lower()), ord(chr(one).upper()))}
+            kinds = {kind(chr(one)) for one in named}
+            return not letters <= matched or not all(
+                keeps_itself(copy) and ord(copy) in matched and kind(chr(code)) == kind(copy) and kind(copy) in kinds
+                for code, copy in ((code, check.normalise(chr(code))) for code in matched))
+
+        def escaped(code):
+            return f"\\U{code:08x}"
+
+        def members(codes):
+            return "[" + "".join(map(escaped, codes)) + "]"
+
+        def ranges(codes):
+            runs, first = [], codes[0]
+            for before, code in zip(codes, codes[1:] + [None]):
+                if code != before + 1:
+                    runs.append(escaped(first) + "-" + escaped(before))
+                    first = code
+            return "[" + "".join(runs) + "]"
+        wrong, counts = [], {}
+
+        def judged(form, secret, named, name=None, split=None, expected=None, tried_here=None):
+            refused = self.refused(secret)
+            tried = counts.setdefault(form, [0, 0])
+            many = len(named) if tried_here is None else tried_here
+            tried[0], tried[1] = tried[0] + many, tried[1] + (many if refused else 0)
+            if refused == (refuses(secret, named) if expected is None else expected):
+                return
+            if split and len(named) > 1:  # split until the code point is named
+                for half in (named[:len(named) // 2], named[len(named) // 2:]):
+                    judged(form + " (split)", split(half), half, split=split)
+            else:
+                wrong.append(f"{name or ', '.join(f'U+{code:04X}' for code in named)}: {form}")
+        cased = sorted(partners)  # every taken character that has another letter case
+        other = 0x4E00  # neither any of them nor another letter case of one: matched to itself alone
+        self.assertNotIn(other, set(cased) | {code for codes in partners.values() for code in codes}, version)
+        def alone(code):
+            """Whether a character by itself must be refused, from what a matcher of that character by itself matches
+            over every code point, made once here (not what a set or a range matched)."""
+            matched = {ord(hit) for hit in re.compile(re.escape(chr(code)), re.IGNORECASE).findall(every)}
+            letters = {code, ord(chr(code).lower()), ord(chr(code).upper())}
+            return not letters <= matched or not all(
+                keeps_itself(copy) and ord(copy) in matched and kind(chr(one)) == kind(copy) == kind(chr(code))
+                for one, copy in ((one, check.normalise(chr(one))) for one in matched))
+        by_itself = {code: alone(code) for code in cased}
+        for code in cased:
+            judged("by itself", re.escape(chr(code)), [code], expected=by_itself[code])
+            judged("a member by itself beside another", members([code, other]), [code, other], tried_here=1)
+        kept = [code for code in cased if not by_itself[code]]
+        judged("inside a range, in one set of ranges", ranges(kept), kept, split=ranges)
+        for low, high in ((0x0398, 0x0399), (0x0399, 0x039A), (0x0399, 0x0399), (0x03B8, 0x03B9), (0x03B9, 0x03BA),
+                          (0x03B9, 0x03B9)):  # around the two characters of the fifth finding
+            judged("inside a range around the fifth finding", "[" + escaped(low) + "-" + escaped(high) + "]",
+                   list(range(low, high + 1)))
+        judged("all with another letter case, in one set of members", members(kept), kept,
+               name="all with another letter case")
+        rest = sorted(set(taken) - set(cased))  # matched to themselves alone
+        basic = [code for code in rest if code < 0x10000]  # outside the basic plane, as members: 96 s, not tried
+        judged("without another letter case, in the basic plane, in one set of members", members(basic), basic,
+               name="all without, in the basic plane")
+        judged("without another letter case, in one set of ranges", ranges(rest), rest, name="all without")
+        for form, (tried, refused) in counts.items():
+            print(f"{form}: {tried} characters tried, {refused} refused ({version})")
+        self.assertEqual(wrong, [], version)
+
+    def test_a_part_that_does_not_match_all_it_names_stops_the_run(self):
+        import re._compiler as compiler
+        import re._parser as parser
+        real = compiler.compile
+
+        def refused_with(secret, stand_ins):
+            """The judge of a fresh check (what it asks once in a run is asked again), each part named in stand_ins
+            compiled from another pattern in its place: a matcher that lacks what the part should match."""
+            check = load("check.py")
+
+            def compiling(pattern, flags=0):
+                if isinstance(pattern, parser.SubPattern) and len(pattern.data) == 1:
+                    for node, instead, its_flags in stand_ins:
+                        if pattern.data[0] == node:
+                            return re.compile(instead, its_flags)
+                return real(pattern, flags)
+            compiler.compile = compiling
+            try:
+                return self.refused(secret, check)
+            finally:
+                compiler.compile = real
+
+        def node(text):
+            return parser.parse(text, re.IGNORECASE).data[0]
+        ideographic_space = re.escape(chr(0x3000))
+        arabic_zero = re.escape(chr(0x0660))  # ARABIC-INDIC DIGIT ZERO
+        for lacks, secret, stand_ins in (
+                ("a character by itself", "kz", [(node("k"), "x", re.IGNORECASE)]),
+                ("the other letter case of a character by itself", "kz", [(node("k"), "k", 0)]),
+                ("a member of a set", "[kq]z", [(node("[kq]"), "k", re.IGNORECASE)]),
+                ("a code point of a range", "[a-c]z", [(node("[a-c]"), "[ac]", re.IGNORECASE)]),
+                ("a code point of a class inside a set", "[\\sk]z",
+                 [(node("[\\sk]"), "(?!" + ideographic_space + ")[\\sk]", re.IGNORECASE)]),
+                ("a code point of a class of digits inside a set", "[\\dk]z",
+                 [(node("[\\dk]"), "(?!" + arabic_zero + ")[\\dk]", re.IGNORECASE)]),
+                ("the space, by \\s by itself", "[\\sk]z", [(node("\\s"), "(?! )\\s", re.IGNORECASE)]),
+                ("a digit, by \\d by itself", "[\\sk]z", [(node("\\d"), "[1-9]", re.IGNORECASE)])):
+            with self.subTest(lacks=lacks):
+                self.assertFalse(refused_with(secret, []))
+                self.assertTrue(refused_with(secret, stand_ins))
+
+    def test_a_secret_is_refused_exactly_when_the_matcher_does_not_match_all_it_names(self):
+        every = "".join(map(chr, range(0x110000)))
+        for secret, named in (("[\\U00010400\\U00010401]", (0x10400, 0x10401)), ("[\\U00010400a]", (0x10400, ord("a"))),
+                              ("\\U00010400|\\U00010401", (0x10400, 0x10401))):
+            with self.subTest(secret=secret):
+                matched = {ord(hit) for hit in re.compile(secret, re.IGNORECASE).findall(every)}
+                letters = {code for one in named for code in (one, ord(chr(one).lower()), ord(chr(one).upper()))}
+                self.assertEqual(self.refused(secret), not letters <= matched, sys.version)
 
 
 class VersionsTest(RepoTestCase):
