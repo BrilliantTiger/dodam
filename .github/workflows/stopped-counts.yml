@@ -74,14 +74,26 @@ jobs:
                   differences.append(what)
 
 
-          def wait_state(pid, stopped, bound=5.0):
+          def wait_state(pid, stopped, bound=5.0, pause=0.0002):
+              # pause 0: read again at once, so that the first reading that says stopped comes as soon after the stop as a
+              # reader can
               began = time.monotonic()
               while time.monotonic() < began + bound:
                   r = read(pid)
                   if (r["state"] == "T") == stopped:
                       return r
-                  time.sleep(0.0002)
+                  if pause:
+                      time.sleep(pause)
               return None
+
+
+          def read_v(pid):
+              # (v) alone, from one read of the status file
+              v = 0
+              for line in open(f"/proc/{pid}/status"):
+                  if line.startswith(("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")):
+                      v += int(line.split()[1])
+              return v
 
 
           KINDS = {
@@ -116,7 +128,7 @@ jobs:
 
           def stop_and_settle(pid):
               os.kill(pid, STOP)
-              first = wait_state(pid, True)
+              first = wait_state(pid, True, pause=0)
               time.sleep(0.001)
               return first, read(pid)
 
@@ -134,7 +146,7 @@ jobs:
               s_moved = v_early = v_late = 0
               for _ in range(20000):
                   os.kill(p.pid, STOP)
-                  first = wait_state(p.pid, True)
+                  first = wait_state(p.pid, True, pause=0)
                   time.sleep(0.001)
                   at_1ms = read(p.pid)
                   time.sleep(0.004)
@@ -209,6 +221,44 @@ jobs:
                   os.kill(p.pid, CONT)
                   wait_state(p.pid, False)
               expect(f"{kind}, 4: of 200 stops alone, those not pending with both counts unchanged", unlike, 0)
+
+              # 7. how long a process that already reads stopped is still on its way off the processor: after the first reading
+              # that says stopped, (v) read without a pause until it has changed or 2 ms have passed. 5,000 holds
+              changed_after = []
+              for _ in range(5000):
+                  os.kill(p.pid, STOP)
+                  first = wait_state(p.pid, True, pause=0)
+                  began = time.perf_counter_ns()
+                  while time.perf_counter_ns() - began < 2_000_000:
+                      if read_v(p.pid) != first["v"]:
+                          changed_after.append((time.perf_counter_ns() - began) / 1000)
+                          break
+                  os.kill(p.pid, CONT)
+                  wait_state(p.pid, False)
+              if changed_after:
+                  print(f"     {kind}, 7: of 5,000 holds, (v) changed after the first reading that said stopped in "
+                        f"{len(changed_after)}; after microseconds: median {statistics.median(changed_after):.1f}, "
+                        f"largest {max(changed_after):.1f}", flush=True)
+              else:
+                  print(f"     {kind}, 7: of 5,000 holds, (v) changed after the first reading that said stopped in 0", flush=True)
+
+              # 8. the finding's shape aimed at that stretch: the continue and the stop at once after the first reading that
+              # says stopped, with no pause; 1 ms later, in how many is (s) unchanged, and in how many (v)
+              s_same = v_same = not_stopped = 0
+              for _ in range(2000):
+                  os.kill(p.pid, STOP)
+                  first = wait_state(p.pid, True, pause=0)
+                  os.kill(p.pid, CONT)
+                  os.kill(p.pid, STOP)
+                  time.sleep(0.001)
+                  after = read(p.pid)
+                  s_same += after["s"] == first["s"]
+                  v_same += after["v"] == first["v"]
+                  not_stopped += after["state"] != "T"
+                  os.kill(p.pid, CONT)
+                  wait_state(p.pid, False)
+              print(f"     {kind}, 8: of 2,000 continues and stops right after the first reading that said stopped, 1 ms later: "
+                    f"(s) unchanged in {s_same}, (v) unchanged in {v_same}, not read stopped in {not_stopped}", flush=True)
 
               # 5. what must not move the counts: 10,000 reads of its stat, status and schedstat
               first, before = stop_and_settle(p.pid)
