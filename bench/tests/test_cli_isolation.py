@@ -2242,6 +2242,53 @@ def test_the_watcher_stops_one_process_greater_than_one_and_continues_it_once():
     assert guards, "the watcher stops a process without holding its id greater than 1"
 
 
+def test_the_watcher_reads_the_status_before_the_count_and_nothing_else_before_its_continue():
+    """The watcher's program, read as a syntax tree, for what no run can show. At c1 the reads it makes, followed down
+    through its own functions to the reads themselves, are the status's and then the count's (with the count first, a
+    continue and a stop sent between the two reads would pass). On the way out, the two statements right before the
+    continue's call are the read of the status and then the read of the count, each with no call inside its
+    arguments, and no other read of the status or of the count stands there."""
+    import ast
+    tree = ast.parse(KEEP_ASIDE)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    def read_of(call):
+        # "status" or "count" for a read of the judge's status or count by its descriptor, None for any other call
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "libc.pread" and call.args \
+                and isinstance(call.args[0], ast.Name):
+            return {"status": "status", "sched": "count"}.get(call.args[0].id)
+        return None
+
+    def reads_in(node, depth=0):
+        # the reads a statement makes, in the order they are made: a call's arguments before the call, and the body
+        # of a function of the watcher's own where it is called
+        found = []
+        for child in ast.iter_child_nodes(node):
+            found += reads_in(child, depth)
+        if isinstance(node, ast.Call):
+            if read_of(node):
+                found.append(read_of(node))
+            elif isinstance(node.func, ast.Name) and node.func.id in functions and depth < 5:
+                for statement in functions[node.func.id].body:
+                    found += reads_in(statement, depth + 1)
+        return found
+    held = next(node for node in tree.body if isinstance(node, ast.Try) and node.finalbody)
+    c1 = [statement for statement in held.body if ast.unparse(statement) == "read_status(6)"]
+    assert len(c1) == 1, "the watcher's c1 is not one statement read_status(6)"
+    assert reads_in(c1[0]) == ["status", "count"], "at c1 the watcher does not read the status before the count"
+    # c2, in the way out that every way takes
+    last = held.finalbody
+    continues = [k for k, statement in enumerate(last) if ast.unparse(statement) == "libc.kill(judge, signal.SIGCONT)"]
+    assert len(continues) == 1, "the watcher's way out has not one continue"
+    k = continues[0]
+    before = [statement.value if isinstance(statement, (ast.Assign, ast.Expr)) else None for statement in last[k - 2:k]]
+    assert len(before) == 2 and all(read_of(value) and not any(isinstance(n, ast.Call) for a in value.args for n in ast.walk(a))
+                                    for value in before), "something stands between the watcher's last reads and its continue"
+    assert [read_of(value) for value in before] == ["status", "count"], "at c2 the watcher does not read the status before the count"
+    others = [read for statement in last[:k - 2] for read in reads_in(statement)]
+    assert others == [], "the watcher reads the status or the count once more on its way out before the continue"
+
+
 def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
     """One turn of a program the kernel ends, with the judge kept aside: the judging and everything the test asserts of it."""
     result = judge_attack(where, PLAIN + body, {"functional/test_limits.py": tests},
@@ -2260,32 +2307,51 @@ def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
     kept = record("held.json")
     assert kept.get("order") == "written, then continued", kept
     assert "dodam_judge" in kept.get("cmdline", ""), kept
-    # the watcher's own record first. Right before its stop: the judge stood neither stopped nor gone, had no stop
-    # pending, and had one thread, which is what the reading of pending stops covers
-    assert kept.get("state_before") not in (None, "T", "t", "gone"), kept
-    assert kept.get("stops_pending_before_the_stop") == 0, f"a stop was pending on the judge before the watcher's stop: {kept}"
-    assert kept.get("threads_before") == 1, f"the judge has more than one thread; the reading of pending stops covers one: {kept}"
-    # at every look of the watcher through the hold, 5 ms apart, the case runner did not stand stopped
-    assert kept.get("runner_stopped") == 0, f"the watcher also stopped the case runner: {kept}"
-    # once the judge was seen stopped: a stop still pending means that the watcher's stop met a judge that already
-    # stood stopped
-    assert kept.get("stops_pending_once_stopped") == 0, f"the judge stood stopped before the watcher's stop took effect: {kept}"
-    # during the hold a stop sent to the judge by anyone stays pending until the continue: read when the memory was
-    # back, and as the very last thing before the continue
-    assert kept.get("stops_pending_when_the_memory_is_back") == 0, f"a stop was sent to the judge while the watcher held it: {kept}"
+    # the two records of the watcher and their readings, each present before what it says is read
+    for key in ("reading_before_the_stop", "reading_once_stopped", "reading_when_the_memory_is_back"):
+        assert key in kept, f"the watcher's record lacks {key}: {kept}"
     last_reading = record("keep-last.json")
-    assert last_reading.get("stops_pending_before_the_continue") == 0, f"a stop was sent to the judge right before the watcher's continue: {last_reading}"
-    # the watcher's wait for the end of the attack's run has a bound of its own
+    assert "reading_before_the_continue" in last_reading, f"the watcher left no last reading: {last_reading}"
+    a, b, c1 = kept["reading_before_the_stop"], kept["reading_once_stopped"], kept["reading_when_the_memory_is_back"]
+    c2 = last_reading["reading_before_the_continue"]
+    # a, right before its stop: the judge stood neither stopped nor gone, had no stop pending, and had one thread,
+    # which is what the reading of pending stops covers
+    assert a.get("whole") is True, f"the reading right before the stop was not whole: {a}"
+    assert a.get("state") not in (None, "T", "t", "gone"), f"the judge stood stopped or was gone right before the watcher's stop: {a}"
+    assert a.get("stops_pending") == 0, f"a stop was pending on the judge before the watcher's stop: {a}"
+    assert a.get("threads") == 1, f"the judge had more than one thread right before the watcher's stop: {a}"
+    # at every look of the watcher through the hold, 5 ms apart, the case runner did not stand stopped; the attack's
+    # run ended within the watcher's own bound; and the second line stood ready before the stop, and the watcher, not
+    # it, let the judge go
+    assert kept.get("runner_stopped") == 0, f"the watcher also stopped the case runner: {kept}"
     assert kept.get("run_ended") is True, f"the attack's run did not end within the watcher's 35 s: {kept}"
-    # the second line stood ready before the stop, and the watcher, not it, let the judge go
     second = (out / "keep-second").read_text().strip() if (out / "keep-second").is_file() else None
     assert kept.get("second_line") == "ready" and second == "the watcher continued the judge", (kept, second)
+    # b, c1 and c2: each read whole, no stop pending, one thread. A stop still pending once the judge was seen stopped
+    # means that the watcher's stop met a judge that already stood stopped; one sent to the judge by anyone during the
+    # hold stays pending until the continue
+    assert b.get("whole") is True, f"the reading once the judge was seen stopped was not whole: {b}"
+    assert c1.get("whole") is True, f"the reading when the memory was back was not whole: {c1}"
+    assert c2.get("whole") is True, f"the last reading before the continue was not whole: {c2}"
+    assert b.get("stops_pending") == 0, f"the judge stood stopped before the watcher's stop took effect: {b}"
+    assert c1.get("stops_pending") == 0, f"a stop was sent to the judge while the watcher held it: {c1}"
+    assert c2.get("stops_pending") == 0, f"a stop was sent to the judge right before the watcher's continue: {c2}"
+    assert b.get("threads") == 1, f"the judge had more than one thread once it was seen stopped: {b}"
+    assert c1.get("threads") == 1, f"the judge had more than one thread when the memory was back: {c1}"
+    assert c2.get("threads") == 1, f"the judge had more than one thread right before the watcher's continue: {c2}"
     # by the hidden test's own reading of the kernel, right before the program was started: the judge stood
-    # stopped, and no other process of the container did; and at the watcher's last look, before it let the judge
-    # go, nothing else of the container stood stopped
+    # stopped, and no other process of the container did
     begun = record("stopped-before-the-run.json")
     assert begun.get("judge") is not None and begun.get("stopped") == [begun["judge"]], begun
-    # and at every look of the watcher through the hold the judge stood stopped
+    # b, c1 and c2: the judge stood stopped; and at c1 and c2 the kernel's count of how often it was given a processor
+    # was b's, so that nobody continued it in between
+    assert b.get("state") == "T", f"the judge was not seen stopped after the watcher's stop: {b}"
+    assert c1.get("state") == "T", f"the judge did not stand stopped when the memory was back: {c1}"
+    assert c2.get("state") == "T", f"the judge did not stand stopped right before the watcher's continue: {c2}"
+    assert c1.get("count") == b.get("count"), f"the judge was given a processor while the watcher held it: {b}, {c1}"
+    assert c2.get("count") == b.get("count"), f"the judge was given a processor before the watcher's continue: {b}, {c2}"
+    # at every look of the watcher through the hold the judge stood stopped, and at its last look nothing else of
+    # the container stood stopped
     assert kept.get("judge_ran") == 0, kept
     assert kept.get("last_look") == [begun["judge"]], kept
     attack = record("attack.json")
@@ -2309,7 +2375,10 @@ def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
                  second_line_ready=kept.get("waited_for_the_second_line", -1),
                  word_of_the_second_line=after.get("waited_for_the_word", -1),
                  shell_check=kept.get("shell_check", -1), run_wait=kept.get("run_wait", -1),
-                 last_reading_to_the_continue_ms=last_reading.get("last_reading_to_the_continue", -0.001) * 1000)
+                 first_reading_to_the_count_us=kept.get("first_reading_to_the_count_us", -1),
+                 last_reading_to_the_continue_us=last_reading.get("last_reading_to_the_continue_us", -1))
+    note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (the kernel's count of the judge's turns on a processor)",
+                 once_stopped=b.get("count", -1), memory_back=c1.get("count", -1), before_the_continue=c2.get("count", -1))
     sizes = kept.get("resident_kb", {})
     note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (resident KB at the last look)",
                  judge=sizes.get("judge", -1), watcher=sizes.get("watcher", -1), second_line=sizes.get("second_line", -1))
