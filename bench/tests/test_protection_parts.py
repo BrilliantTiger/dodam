@@ -399,6 +399,36 @@ def test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part():
     assert "run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .\n" in block
 
 
+def test_the_top_of_the_workflow_is_exactly_this_text():
+    """Everything above the jobs, written out: the events it runs on, its token's permissions, which runs cancel
+    each other, and the settings every job gets. A change there reaches every job, required or not, so it is a change
+    of this test."""
+    text = CI.read_text(encoding="utf-8")
+    assert text.count("\njobs:\n") == 1
+    assert text.split("\njobs:\n", 1)[0] + "\njobs:\n" == (
+        "# Runs the benchmark tool's tests on every push to any branch and on every pull request.\n"
+        '# Pull requests from forks get a read-only token and no secrets, and this workflow needs neither.\n'
+        'name: ci\n'
+        '\n'
+        'on:\n'
+        '  push:\n'
+        '  pull_request:\n'
+        '\n'
+        'permissions:\n'
+        '  contents: read\n'
+        '\n'
+        'concurrency:\n'
+        '  group: ci-${{ github.ref }}\n'
+        '  cancel-in-progress: true\n'
+        '\n'
+        '# The check that breaks the pilot\'s files once per test runs in the job "variants", beside the other tests.\n'
+        'env:\n'
+        '  DODAM_PILOT_VARIANTS: skip\n'
+        '\n'
+        'jobs:\n'
+    )
+
+
 def test_the_parts_job_is_exactly_this_text():
     """The whole text of the parts job, written out: its legs, its settings and its steps. A leg left out of the
     matrix in any way (an exclusion, a condition on a step), or a step whose failure does not fail its leg, would leave
