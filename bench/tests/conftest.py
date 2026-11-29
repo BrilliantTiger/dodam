@@ -1,4 +1,5 @@
 import hashlib
+import os
 import re
 import textwrap
 from pathlib import Path
@@ -13,6 +14,16 @@ def note_figures(what: str, **figures: float) -> None:
     """Keep the figures a test measured. They are printed when the run ends, also when every test
     passed, so that a run that is green still shows how close it came."""
     FIGURES.append(f"{what}: " + ", ".join(f"{name} {value:.2f}" for name, value in figures.items()))
+
+
+ROOM: list[str] = []
+
+
+def note_room(figure: str, measured: float, line: str) -> None:
+    """Keep what a test that leans on time measured, beside the line it is held to. It asserts nothing: it is
+    printed when the run ends, so that every run shows how much room each such test had."""
+    test = os.environ.get("PYTEST_CURRENT_TEST", "?").rsplit(" (", 1)[0]
+    ROOM.append(f"{test} | {figure} | {measured:.3f} | {line}")
 
 
 SHARE = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
@@ -60,6 +71,10 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.section("what the tests measured, in MB")
         for line in FIGURES:
             terminalreporter.write_line(line)
+    if ROOM:
+        terminalreporter.section("the room of the tests that lean on time: test | figure | measured | line")
+        for line in ROOM:
+            terminalreporter.write_line("ROOM " + line)
 
 
 @pytest.fixture(autouse=True)
