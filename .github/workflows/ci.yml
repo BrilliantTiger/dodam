@@ -60,7 +60,9 @@ jobs:
       # file (the option --share of the tests' conftest);
       # the step fails where any of the three fails. The three are started together; each prints a line for
       # each test, unbuffered and marked, so that the job's log keeps them all also when the job is cut off,
-      # and each has a temporary base of its own outside the repository.
+      # and each has a temporary base of its own outside the repository. After them the cases listed in the
+      # tests' run-alone.txt run alone, one after another, with nothing else of the job beside them: by the rule
+      # for the room their figures left too little room under three processes; the step fails where they fail.
       - name: Run the tests
         working-directory: bench
         env:
@@ -79,7 +81,10 @@ jobs:
           wait "$second"
           judged_2=$?
           echo "The three processes ended: rest $rest, judge 1 $judged_1, judge 2 $judged_2"
-          [ "$rest" -eq 0 ] && [ "$judged_1" -eq 0 ] && [ "$judged_2" -eq 0 ]
+          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv --alone --basetemp="$base/alone" tests/test_cli_judge.py 2>&1 | sed -u "s/^/alone| /" )
+          alone=$?
+          echo "The part alone ended: $alone"
+          [ "$rest" -eq 0 ] && [ "$judged_1" -eq 0 ] && [ "$judged_2" -eq 0 ] && [ "$alone" -eq 0 ]
 
   # For every test about the pilot, one broken variant of the files; each test must fail on its variant.
   # It needs only the test runner, and it runs beside the job above so that neither comes near its time limit.

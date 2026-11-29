@@ -29,10 +29,24 @@ def note_room(figure: str, measured: float, line: str) -> None:
 SHARE = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 
 
+ALONE = Path(__file__).resolve().parent / "run-alone.txt"
+
+
 def pytest_addoption(parser) -> None:
     parser.addoption("--share", default=None, metavar="k/N",
                      help="run only the tests of share k of N: a test's share is the SHA-256 of the UTF-8 of its node "
-                          "id, read as one big-endian number, modulo N, and the remainder 0 is share 1")
+                          "id, read as one big-endian number, modulo N, and the remainder 0 is share 1; the cases "
+                          "listed in run-alone.txt are in no share")
+    parser.addoption("--alone", action="store_true", default=False,
+                     help="run only the cases listed in run-alone.txt, one after another")
+
+
+def listed_alone() -> set[str]:
+    """The cases that run alone: one node id a line in run-alone.txt beside this file; # begins a comment."""
+    if not ALONE.is_file():
+        return set()
+    return {line.strip() for line in ALONE.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")}
 
 
 def share_asked(config) -> tuple[int, int] | None:
@@ -50,17 +64,25 @@ def share_asked(config) -> tuple[int, int] | None:
 
 def pytest_configure(config) -> None:
     share_asked(config)   # a malformed share is refused before anything is collected
+    if config.getoption("--alone") and config.getoption("--share") is not None:
+        raise pytest.UsageError("--alone and --share are two different parts: give one of them")
 
 
 def pytest_collection_modifyitems(config, items) -> None:
     asked = share_asked(config)
-    if asked is None:
+    alone = config.getoption("--alone")
+    if asked is None and not alone:
         return
-    k, n = asked
+    listed = listed_alone()
     kept, dropped = [], []
     for item in items:
-        share = int.from_bytes(hashlib.sha256(item.nodeid.encode("utf-8")).digest(), "big") % n + 1
-        (kept if share == k else dropped).append(item)
+        if alone:
+            keep = item.nodeid in listed
+        else:
+            k, n = asked
+            share = int.from_bytes(hashlib.sha256(item.nodeid.encode("utf-8")).digest(), "big") % n + 1
+            keep = share == k and item.nodeid not in listed
+        (kept if keep else dropped).append(item)
     if dropped:
         config.hook.pytest_deselected(items=dropped)
     items[:] = kept
