@@ -228,6 +228,23 @@ def test_without_a_part_every_entry_is_checked_and_words_still_choose(monkeypatc
     assert runs.checked == ["three", "six"]
 
 
+def test_a_word_that_begins_with_one_dash_is_a_word_to_choose_by_and_no_flag(monkeypatch, capsys):
+    check = load_check()
+    runs = Runs(check, monkeypatch, [*EXAMPLES, entry("a -made-up one", "tests/test_g.py::test_dash")])
+    assert check.main(["-made-up"]) == 0
+    assert runs.checked == ["a -made-up one"]
+    assert "unknown flag" not in capsys.readouterr().err
+
+
+def test_the_second_lines_alone_are_the_check_of_the_second_lines(monkeypatch):
+    check = load_check()
+    runs = Runs(check, monkeypatch, EXAMPLES)
+    called = []
+    monkeypatch.setattr(check, "second_lines", lambda: called.append(True) or 0)
+    assert check.main(["--second-lines"]) == 0
+    assert called == [True] and runs.unbroken == [] and runs.checked == []
+
+
 # --- a process that does not end -----------------------------------------------------------------------------------
 
 HOLDING_TEST = '''import os, subprocess, sys
