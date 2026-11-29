@@ -36,13 +36,16 @@ if not getattr(_timed_cli.Case.run, "timed", False):
     _plain_run = _timed_cli.Case.run
 
     def _timed_run(self, *args, **kwargs):
+        result = None
         try:
-            return _plain_run(self, *args, **kwargs)
+            result = _plain_run(self, *args, **kwargs)
+            return result
         finally:
             try:
                 with open(RUNS_FILE, "a", encoding="utf-8") as _runs:
                     _runs.write(json.dumps({"case": str(self._key), "spent": _timed_cli._spent.get(self._key, 0.0),
-                                            "limit": self._limits["timeout_sec"]}) + "\\n")
+                                            "limit": self._limits["timeout_sec"],
+                                            "ended_by_time": getattr(result, "limit", None) == "time"}) + "\\n")
             except (OSError, KeyError, AttributeError):
                 pass
     _timed_run.timed = True
@@ -51,13 +54,17 @@ if not getattr(_timed_cli.Case.run, "timed", False):
 
 
 def note_cases_time(runs: Path) -> None:
-    """Of the cases the judged tests ran, the one nearest its time limit: what it spent against that limit."""
+    """Of the cases the judged tests ran, the one nearest its time limit: what it spent against that limit. A case
+    that a run of it was ended for time is left out: its test makes it run into its limit on purpose."""
     if not runs.is_file():
         return
-    spent = {}
+    spent, ended = {}, set()
     for line in runs.read_text(encoding="utf-8").splitlines():
         run = json.loads(line)
         spent[run["case"]] = (max(run["spent"], spent.get(run["case"], (0.0, 0))[0]), float(run["limit"]))
+        if run.get("ended_by_time"):
+            ended.add(run["case"])
+    spent = {case: pair for case, pair in spent.items() if case not in ended}
     if spent:
         case_spent, limit = max(spent.values(), key=lambda pair: pair[0] / pair[1])
         note_room(f"seconds a case spent of its time limit (the nearest of {len(spent)})", case_spent, f"< {limit:g}")
