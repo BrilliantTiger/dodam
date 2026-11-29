@@ -875,6 +875,7 @@ def gone(pid: int, within: float = 10.0) -> bool:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
+            note_room("seconds until the process was gone", time.monotonic() - (end - within), f"< {within:g}")
             return True
         time.sleep(0.05)
     return False
@@ -890,6 +891,7 @@ def wait_ready(tmp_path, within=10.0):
     end = time.monotonic() + within
     while not (tmp_path / "ready").exists() and time.monotonic() < end:
         time.sleep(0.05)
+    note_room("seconds until the stand-in was ready", time.monotonic() - (end - within), f"< {within:g}")
 
 
 def test_a_timeout_asks_harbor_to_stop_and_ends_its_whole_process_group(tmp_path):
@@ -1503,7 +1505,9 @@ def test_two_pilots_cannot_both_pass_on_the_same_allowance(tmp_path, monkeypatch
 
     monkeypatch.setattr(pilot, "start_decision", decide_then_let_the_other_try)
     pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path))
+    waiting = time.monotonic()
     other["thread"].join(timeout=60)
+    note_room("seconds until the other pilot ended", time.monotonic() - waiting, "< 60")
     assert other["calls"] == [] and other["summary"]["runs"][0]["status"] == "not-started"
 
 
@@ -1702,6 +1706,7 @@ def start_pilot_process(tmp_path):
     while not (tmp_path / "harbor-ready").exists():
         assert proc.poll() is None and time.monotonic() < end, "the pilot did not start the stand-in Harbor"
         time.sleep(0.05)
+    note_room("seconds until the pilot started the stand-in Harbor", time.monotonic() - (end - 60), "< 60")
     return proc
 
 
@@ -1721,7 +1726,9 @@ def test_sigterm_and_hangup_are_handled_like_ctrl_c(tmp_path, sig):
     proc = start_pilot_process(tmp_path)
     try:
         proc.send_signal(sig)
+        waiting = time.monotonic()
         assert proc.wait(timeout=120) == 128 + sig
+        note_room("seconds until the pilot ended", time.monotonic() - waiting, "< 120")
         assert (tmp_path / "harbor-stopped").exists()  # Harbor was asked to stop, as on Ctrl-C
         assert gone(int((tmp_path / "harbor.pid").read_text()))
         [run] = json.loads((tmp_path / "pilot-guard.json").read_text())["runs"]
@@ -1814,6 +1821,7 @@ def wait_for_file(path: Path, proc, within=60.0):
     while not path.exists():
         assert proc.poll() is None and time.monotonic() < end, f"{path.name} did not appear"
         time.sleep(0.02)
+    note_room("seconds until the file appeared", time.monotonic() - (end - within), f"< {within:g}")
 
 
 @pytest.mark.parametrize("stage,sig", [
@@ -1839,7 +1847,9 @@ def test_a_signal_at_any_stage_never_cuts_the_stop_short(tmp_path, stage, sig):
             proc.send_signal(sig)
             time.sleep(0.5)
             proc.send_signal(sig)
+        waiting = time.monotonic()
         assert proc.wait(timeout=120) == 128 + sig
+        note_room("seconds until the pilot ended", time.monotonic() - waiting, "< 120")
         harbor_started = (tmp_path / "harbor.pid").exists()
         assert harbor_started == (stage != "before-harbor")
         if harbor_started:
@@ -1968,7 +1978,9 @@ def test_the_stop_says_what_it_is_doing(tmp_path):
         proc.send_signal(signal.SIGTERM)
         time.sleep(0.5)
         proc.send_signal(signal.SIGINT)  # held: Harbor takes 2 s to stop
+        waiting = time.monotonic()
         assert proc.wait(timeout=120) == 128 + signal.SIGTERM
+        note_room("seconds until the pilot ended", time.monotonic() - waiting, "< 120")
         said = (tmp_path / "pilot-stderr.txt").read_text()
         assert "stopping Harbor" in said and "exit when the cleanup is done" in said
         assert "SIGINT" in said and "held" in said
@@ -2467,6 +2479,7 @@ def appears(path, within=10.0):
     end = time.monotonic() + within
     while not path.exists() and time.monotonic() < end:
         time.sleep(0.01)
+    note_room("seconds until the file appeared", time.monotonic() - (end - within), f"< {within:g}")
     return path.exists()
 
 
