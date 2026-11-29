@@ -161,6 +161,8 @@ def test_the_step_that_runs_the_tests_is_exactly_this_text():
     text = CI.read_text(encoding="utf-8")
     bench = text.split("\n  bench:\n", 1)[1].split("\n  variants:\n", 1)[0]
     step = bench[bench.index("      - name: Run the tests\n"):]
+    # the step ends at the blank line after it; what follows is the comment above the next job
+    step = step[:step.index("\n\n") + 2]
     assert step == (
         "      - name: Run the tests\n"
         "        working-directory: bench\n"
