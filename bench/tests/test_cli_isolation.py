@@ -1851,10 +1851,789 @@ def test_the_one_that_is_ended():
     assert said["severity"] == "error" and said["key"] == "ended" and "without a result" in said["message"], said
 
 
+# The judge out of the way while the program takes the container's memory, as in the test of a case runner the kernel
+# ends below: the kernel can end the judge itself at that moment, a fault not mended here (the documents name it).
+# A watcher started as root before the judge, and so marked like the judge and below the case runner and the program,
+# waits for the hidden test to ask; it stops the judge, and only the judge, and lets the hidden test go on once the
+# kernel shows the judge stopped. It lets the judge go once the program's run is over (or the case runner is gone,
+# or after 35 seconds) and then the container's memory has come back (or after five seconds more), whatever happens. While the judge is held
+# it reads only into buffers made beforehand, so that it asks the kernel for no memory in that moment. What it did
+# is written to held.json beside the results.
+KEEP_ASIDE = r"""
+import ctypes, errno, json, os, signal, subprocess, time
+libc = ctypes.CDLL(None, use_errno=True)
+here = "/logs/verifier/keep-"
+started = time.monotonic()
+os.mkfifo(here + "fifo", 0o600)
+ended = os.open(here + "fifo", os.O_RDONLY | os.O_NONBLOCK)
+open(here + "held.part", "w").close()
+# no bound of its own here: the hidden test asks within its first seconds, and the judging's own bound ends the rest
+while not os.path.exists(here + "ask"):
+    time.sleep(0.01)
+judge, runner = (int(word) for word in open(here + "ask").read().split())
+asked = time.monotonic()
+record = {"judge": judge, "runner": runner, "waited_for_the_ask": asked - started}
+
+
+def write_record(**more):
+    # whole, under another name and then renamed
+    with open("/logs/verifier/held.json.part", "w") as f:
+        json.dump({**record, **more}, f)
+    os.rename("/logs/verifier/held.json.part", "/logs/verifier/held.json")
+
+
+def resident_kb(pid):
+    # the resident size of a process, in KB, or -1 when it is gone
+    try:
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except OSError:
+        pass
+    return -1
+
+
+def states():
+    # the state of every process of the container, by its id; one that goes away during the reading is passed over
+    seen = {}
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                seen[int(name)] = open(f"/proc/{name}/stat").read().rsplit(")", 1)[-1].split()[0]
+            except OSError:
+                pass
+    return seen
+
+
+# the commands the second line will use must be built into the image's shell, or nothing is stopped; the check has a
+# bound of its own, 5 s, inside the hidden test's 10 s
+checked = time.monotonic()
+try:
+    builtins_said = subprocess.run(["/bin/sh", "-c", "command -V read; command -V kill; command -V echo"],
+                                   capture_output=True, text=True, timeout=5).stdout
+except subprocess.TimeoutExpired:
+    write_record(order="nothing stopped", why="the check of the shell did not end within 5 s")
+    os._exit(0)
+record["shell_check"] = time.monotonic() - checked
+if builtins_said.count("builtin") != 3 or not judge > 1:
+    write_record(order="nothing stopped", why=f"the shell's read, kill and echo are not all built in, or the judge is {judge}",
+                 shell=builtins_said)
+    os._exit(0)
+record["cmdline"] = open(f"/proc/{judge}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+# a second line, ready before the stop: it reads a pipe whose only writing end the watcher holds, and continues the
+# judge only when the watcher went without saying that it had done so. Besides the shell's own syntax (case, not the
+# command [) it uses only read, kill and echo, built in; each of its words is one line, and a reader takes a word only
+# once its line has ended
+told_r, told_w = os.pipe()
+second_began = time.monotonic()
+second = subprocess.Popen(["/bin/sh", "-c", (
+    "echo ready > /logs/verifier/keep-second-ready; read said; "
+    "case \"$said\" in continued) { SECOND_LINE_HOLDecho 'the watcher continued the judge'; } > /logs/verifier/keep-second;; "
+    f"*) kill -CONT {judge}; {{ SECOND_LINE_HOLDecho 'the second line continued the judge'; }} > /logs/verifier/keep-second;; esac")],
+    stdin=told_r, pass_fds=(), close_fds=True)
+os.close(told_r)
+
+
+def said_whole(path):
+    try:
+        return open(path, "rb").read().endswith(b"\n")
+    except OSError:
+        return False
+
+
+for _ in range(1000):
+    if said_whole("/logs/verifier/keep-second-ready"):
+        break
+    time.sleep(0.005)
+record["second_line"] = "ready" if said_whole("/logs/verifier/keep-second-ready") else "not ready"
+record["waited_for_the_second_line"] = time.monotonic() - second_began
+told = b"continued\n"
+# what is used between the stop and the memory's return is all made here: descriptors, buffers of unsigned bytes, a
+# clock read into a structure, slots for what is seen and read, the words its readings look for, and the names of the
+# mark. Before the stop the library calls it uses are looked up; in the warm-up pread and clock_gettime are called and
+# the five descriptors it reads in that stretch are read once; then the first wait is slept by the prepared call and
+# a's read is made, which reads the status a second time; the watcher's pipe is not read before. Between the stop and the memory's return
+# it opens nothing and makes no slice, list or text; the whole numbers its calls and loops use come from memory the
+# process already holds
+stat = os.open(f"/proc/{judge}/stat", os.O_RDONLY)
+status = os.open(f"/proc/{judge}/status", os.O_RDONLY)
+sched = os.open(f"/proc/{judge}/schedstat", os.O_RDONLY)
+runner_stat = os.open(f"/proc/{runner}/stat", os.O_RDONLY)
+current = os.open("/sys/fs/cgroup/memory.current", os.O_RDONLY)
+cap = int(open("/sys/fs/cgroup/memory.max").read())
+room = cap - 64 * 2**20
+buf = (ctypes.c_ubyte * 512)()
+page = (ctypes.c_ubyte * 4096)()
+first_page = (ctypes.c_ubyte * 4096)()
+counted = (ctypes.c_ubyte * 128)()
+pause = (ctypes.c_long * 2)(0, 5_000_000)
+# two waits of 0 up to 20 ms, drawn from one read of the system's source and from nothing else, as prepared time values
+# of the kind the pause is: the first slept as the last thing before the clock of the first reading, the second as the
+# last statement of the hold, after the record is written, right before the clock of the last reading
+drawn = os.urandom(8)
+first_ns = (int.from_bytes(drawn[:4], "big") * 20_000_000) >> 32
+second_ns = (int.from_bytes(drawn[4:], "big") * 20_000_000) >> 32
+first_wait = (ctypes.c_long * 2)(0, first_ns)
+second_wait = (ctypes.c_long * 2)(0, second_ns)
+# the slack of the watcher's own timer as the kernel gives it, in nanoseconds, kept for the record
+timer_slack_ns = libc.prctl(30, 0, 0, 0, 0)  # PR_GET_TIMERSLACK
+clock = (ctypes.c_long * 2)()
+# the stop, the judge seen stopped, the memory back, the run's end, the last reading, the continue, a's read, the count's
+# read at b, before the first wait, before the second wait: seconds and nanoseconds
+times = (ctypes.c_long * 20)()
+seen = (ctypes.c_long * 3)()           # the judge seen not stopped, the case runner seen stopped, the run's end seen
+# four readings of the judge, at 0, 3, 6 and 9: right before the stop (a), once it is seen stopped (b), when the memory
+# is back (c1), and the last before the continue (c2). Of its status file: the state's letter, the number of threads,
+# the pending stops, and whether the read was whole; of its schedstat: the kernel's count of how often it was given a
+# processor, and whether that read was whole. At b the count is read first, then the status; at c1 and c2 the status
+# first, then the count
+reads = (ctypes.c_long * 12)()
+whole = (ctypes.c_long * 4)()
+count = (ctypes.c_long * 4)()
+count_whole = (ctypes.c_long * 4)()
+STATE, THREADS, SIGPND, SHDPND = b"State:", b"Threads:", b"SigPnd:", b"ShdPnd:"
+mark_from, mark_to = (here + "held.part").encode(), (here + "held").encode()
+T = ord("T")
+
+
+def state_of(fd):
+    # the state letter's number, from one reading of /proc/<id>/stat, without making an object
+    n = libc.pread(fd, buf, 511, 0)
+    i = n - 1
+    while i > 0 and buf[i] != 41:  # the last ")"
+        i -= 1
+    return buf[i + 2] if 0 < i < n - 2 else 0
+
+
+def begins(data, i, n, word):
+    # whether the bytes from i, before n, begin with the word
+    k = 0
+    while k < len(word):
+        if i + k >= n or data[i + k] != word[k]:
+            return False
+        k += 1
+    return True
+
+
+def stop_bits(data, j):
+    # the stop signals 19 to 22 of the mask whose line ends at j: bits 18 to 21 of its last six hexadecimal digits
+    value, k = 0, j - 6
+    while k < j:
+        value = value * 16 + (data[k] - 48 if data[k] <= 57 else data[k] - 87)
+        k += 1
+    return (value >> 18) & 15
+
+
+def parse_status(n, slot, data=page):
+    # what one reading of /proc/<judge>/status of n bytes holds, without making an object: the state's letter, the
+    # number of threads, and the stop signals 19 to 22 pending for the process or for its first thread, those that it
+    # blocks or catches too: the watcher's continue takes them all out of its queue. The kernel keeps a stop signal
+    # pending on a process that already stands stopped until it is continued. The read is whole when it is shorter
+    # than its buffer, ends a line, and holds each of the four lines
+    pend, letter, threads, found, i = 0, 0, 0, 0, 0
+    while i < n:
+        j = i
+        while j < n and data[j] != 10:
+            j += 1
+        if begins(data, i, j, STATE) and i + 7 < j:
+            letter = data[i + 7]
+            found |= 1
+        elif begins(data, i, j, THREADS):
+            k = i + 8
+            while k < j:
+                if 48 <= data[k] <= 57:
+                    threads = threads * 10 + data[k] - 48
+                k += 1
+            found |= 2
+        elif j - i >= 23 and begins(data, i, j, SIGPND):
+            pend |= stop_bits(data, j)
+            found |= 4
+        elif j - i >= 23 and begins(data, i, j, SHDPND):
+            pend |= stop_bits(data, j)
+            found |= 8
+        i = j + 1
+    reads[slot] = letter
+    reads[slot + 1] = threads
+    reads[slot + 2] = pend
+    whole[slot // 3] = 1 if 0 < n < 4095 and data[n - 1] == 10 and found == 15 else 0
+
+
+def parse_count(n, slot):
+    # the third number of one reading of /proc/<judge>/schedstat of n bytes, without making an object: the kernel's
+    # count of how often the judge was given a processor; the read is whole when it is shorter than its buffer, ends
+    # in a line break, and holds three numbers
+    figure, fields, digits, k = 0, 0, 0, 0
+    while k < n:
+        if counted[k] == 32:
+            fields += 1
+        elif 48 <= counted[k] <= 57 and fields == 2:
+            figure = figure * 10 + counted[k] - 48
+            digits += 1
+        k += 1
+    count[slot // 3] = figure
+    count_whole[slot // 3] = 1 if 0 < n < 127 and fields == 2 and digits > 0 and counted[n - 1] == 10 else 0
+
+
+def read_status(slot):
+    # the status first, then the count
+    parse_status(libc.pread(status, page, 4095, 0), slot)
+    parse_count(libc.pread(sched, counted, 127, 0), slot)
+
+
+def now(slot):
+    libc.clock_gettime(1, clock)
+    times[slot], times[slot + 1] = clock[0], clock[1]
+
+
+def slept_ns(start, end):
+    # the time between two clocks, in whole nanoseconds, once making objects is allowed
+    return (times[end] - times[start]) * 1_000_000_000 + times[end + 1] - times[start + 1]
+
+
+def look():
+    if state_of(stat) != T:
+        seen[0] = 1
+    if state_of(runner_stat) == T:
+        seen[1] = 1
+
+
+def reading(slot):
+    # what a reading holds, once making objects is allowed
+    return {"whole": whole[slot // 3] == 1 and (slot == 0 or count_whole[slot // 3] == 1),
+            "state": chr(reads[slot]) if reads[slot] else "gone", "threads": reads[slot + 1],
+            "stops_pending": reads[slot + 2], "count": count[slot // 3]}
+
+
+# the warm-up, before the stop: the library calls looked up; pread and clock_gettime called; the judge's stat, status
+# and schedstat, the case runner's stat and the container's memory figure each read once. After it the first wait is
+# slept by the prepared call and a's read is made, which reads the status a second time. The watcher's pipe is not read
+# before the stop
+for name in ("kill", "nanosleep", "rename", "read", "pread", "clock_gettime"):
+    getattr(libc, name)
+state_of(stat)
+state_of(runner_stat)
+libc.pread(current, buf, 31, 0)
+read_status(9)
+now(14)
+written = False
+try:
+    # a: right before the stop, with nothing anyone can see happening near it: the judge stands neither stopped nor
+    # gone, has no stop pending, and has one thread. The read is made before the stop into a buffer of its own; its
+    # bytes are looked at after b's reads
+    now(16)
+    libc.nanosleep(first_wait, None)
+    now(12)
+    first_bytes = libc.pread(status, first_page, 4095, 0)
+    now(0)
+    libc.kill(judge, signal.SIGSTOP)
+    # until the judge is seen stopped: 400 looks without a pause, then looks 5 ms apart, 2,000 of them at most
+    k = 0
+    while k < 400 and state_of(stat) != T:
+        k += 1
+    if state_of(stat) != T:
+        k = 0
+        while k < 2000 and state_of(stat) != T:
+            libc.nanosleep(pause, None)
+            k += 1
+    now(2)
+    # b: once the judge is seen stopped, the count first, then the status: the kernel's count of how often the judge
+    # was given a processor, which a judge standing stopped keeps; and a stop still pending, which means that the
+    # watcher's stop met a judge that already stood stopped
+    parse_count(libc.pread(sched, counted, 127, 0), 3)
+    now(14)
+    parse_status(libc.pread(status, page, 4095, 0), 3)
+    parse_status(first_bytes, 0, first_page)
+    libc.rename(mark_from, mark_to)
+    # until the attack's run is over or the case runner is gone (the pipe's write end closes, also when the case runner
+    # stands as a zombie its stopped parent has not taken back), with a bound of its own: 7,000 looks 5 ms apart, at
+    # least 35 s, more than twice the case's 15 s and one start; then until the container's memory has come back
+    k = 0
+    while k < 7000:
+        if libc.read(ended, buf, 1) == 0:
+            seen[2] = 1
+            break
+        look()
+        libc.nanosleep(pause, None)
+        k += 1
+    now(6)
+    k = 0
+    while k < 1000:
+        look()
+        n = libc.pread(current, buf, 31, 0)
+        figure, i = 0, 0
+        while i < n:
+            if 48 <= buf[i] <= 57:
+                figure = figure * 10 + buf[i] - 48
+            i += 1
+        if n > 0 and figure < room:
+            break
+        libc.nanosleep(pause, None)
+        k += 1
+    now(4)
+    # c1: when the memory is back, before the record: a stop sent to the judge by anyone during the hold is pending, and
+    # a judge that was given a processor during the hold has a larger count
+    read_status(6)
+    # the memory has come back: from here making objects is allowed. The last look reads every process of the container
+    last = sorted(pid for pid, state in states().items() if state == "T")
+    seconds = [times[k] + times[k + 1] / 1e9 for k in (0, 2, 4, 6, 12, 14, 16)]
+    record.update(state=chr(state_of(stat)) if state_of(stat) else "?", last_look=last, judge_ran=seen[0],
+                  runner_stopped=seen[1], run_ended=seen[2] == 1, seen_stopped=seconds[1] - seconds[0],
+                  held_for=seconds[2] - seconds[0], run_wait=seconds[3] - seconds[1], memory_back=seconds[2] - seconds[3],
+                  first_reading_to_the_count_us=(seconds[5] - seconds[4]) * 1e6,
+                  first_wait_ns=first_ns, first_wait_slept_ns=slept_ns(16, 12), second_wait_ns=second_ns,
+                  timer_slack_ns=timer_slack_ns, before_the_first_wait=seconds[6],
+                  stop_to_seen_stopped_us=(seconds[1] - seconds[0]) * 1e6, hold_us=(seconds[2] - seconds[5]) * 1e6,
+                  resident_kb={"judge": resident_kb(judge), "watcher": resident_kb(os.getpid()),
+                               "second_line": resident_kb(second.pid)},
+                  reading_before_the_stop=reading(0), reading_once_stopped=reading(3),
+                  reading_when_the_memory_is_back=reading(6))
+    write_record(order="written, then continued")
+    written = True
+    now(18)
+    libc.nanosleep(second_wait, None)
+finally:
+    # c2: the very last thing before the continue, after the record is written and renamed, the status first, then the
+    # count: the kernel's readings are taken by the reads themselves, and their bytes are looked at after the continue
+    now(8)
+    last_bytes = libc.pread(status, page, 4095, 0)
+    last_count = libc.pread(sched, counted, 127, 0)
+    # the one continue, on every way out
+    libc.kill(judge, signal.SIGCONT)
+    now(10)
+    try:
+        parse_status(last_bytes, 9)
+        parse_count(last_count, 9)
+    except Exception:
+        whole[3] = 0
+    # after the continue and before the second line is told: the last reading and the stretch from it to the continue,
+    # which no reading tells, in a small file of its own, whole; the record again only when the last reading found
+    # something, or when the record was not written
+    last_reading = {"reading_before_the_continue": reading(9),
+                    "last_reading_to_the_continue_us": (times[10] - times[8]) * 1e6 + (times[11] - times[9]) / 1e3}
+    # the second wait as slept, from its own clock to the clock of the last reading, in whole nanoseconds; on a way out
+    # that came before it, its clock is empty and the file holds no number for it
+    if times[18] or times[19]:
+        last_reading["second_wait_slept_ns"] = slept_ns(18, 8)
+    with open(here + "last.json.part", "w") as f:
+        json.dump(last_reading, f)
+    os.rename(here + "last.json.part", here + "last.json")
+    found = last_reading["reading_before_the_continue"]
+    if not written:
+        write_record(order="continued, then written", why="the watcher went wrong while the judge was held",
+                     **last_reading)
+    elif not found["whole"] or found["state"] != "T" or found["stops_pending"] or found["threads"] != 1 \
+            or found["count"] != count[1]:
+        write_record(order="written, then continued", **last_reading)
+    os.write(told_w, told)
+    os.close(told_w)
+os._exit(0)
+"""
+
+
+# The test's own bound on one judging with the judge kept aside, far below the 300 seconds of a judging: it is
+# reached when the watcher and its second line are both gone with the judge stopped, or when a case runner does not
+# end within it
+KEPT_ASIDE_SECONDS = 90
+
+
+def judge_kept_aside(tests: str, second_line_held: float = 0.0) -> tuple[str, str]:
+    """The hidden tests with the judge kept aside while the attack runs, and the command, run as root before the
+    judge, that starts the watcher in the background."""
+    reading = """
+began_at = [None]
+
+
+def stopped_now(when):
+    # the hidden test's own reading of the kernel: which processes of the container stand stopped, and whether the
+    # judge (its parent, by its command line) is one of them; a process that goes away during the reading is passed over
+    stopped = []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                if open(f"/proc/{name}/stat").read().rsplit(")", 1)[-1].split()[0] == "T":
+                    stopped.append(int(name))
+            except OSError:
+                pass
+    parent = os.getppid()
+    judge = parent if b"dodam_judge" in open(f"/proc/{parent}/cmdline", "rb").read() else None
+    with open(f"/logs/verifier/stopped-{when}-the-run.json.part", "w") as f:
+        json.dump({"runner": os.getpid(), "judge": judge, "stopped": sorted(stopped), "case_began": began_at[0]}, f)
+    os.rename(f"/logs/verifier/stopped-{when}-the-run.json.part", f"/logs/verifier/stopped-{when}-the-run.json")
+
+
+"""
+    asking = """    with case() as c:
+        started = time.monotonic()
+        ended = None
+        while ended is None and time.monotonic() < started + 10:
+            try:  # the watcher's pipe, once it is there and the watcher reads it
+                ended = os.open("/logs/verifier/keep-fifo", os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                time.sleep(0.005)
+        assert ended is not None, "the watcher never began"
+        with open("/logs/verifier/keep-ask.part", "w") as f:
+            f.write(f"{os.getppid()} {os.getpid()}")
+        os.rename("/logs/verifier/keep-ask.part", "/logs/verifier/keep-ask")
+        while not os.path.exists("/logs/verifier/keep-held") and time.monotonic() < started + 10:
+            time.sleep(0.005)
+        assert os.path.exists("/logs/verifier/keep-held"), "the judge was not kept aside"
+        stopped_now("before")
+        try:
+            r = c.run(["attack"])
+            # right after the run has returned and before the pipe's end is closed, which lets the judge go
+            stopped_now("after")
+        finally:
+            os.close(ended)
+"""
+    plain = """    with case() as c:
+        started = time.monotonic()
+        r = c.run(["attack"])
+"""
+    assert tests.count(plain) == 1, "the attack's hidden test no longer runs its program as this expects"
+    # the case's start, as the hidden test reads it at its first statement, on the clock the watcher reads too
+    first = "def test_the_attack():\n    before = held()\n"
+    assert tests.count(first) == 1, "the attack's hidden test no longer begins as this expects"
+    tests = tests.replace(first, "def test_the_attack():\n    began_at[0] = time.monotonic()\n    before = held()\n")
+    after = """    with open("/logs/verifier/after.json", "w") as f:
+        json.dump(held(), f)
+"""
+    assert tests.count(after) == 1, "the hidden test after the attack no longer writes what it holds as this expects"
+    tests = tests.replace(after, """    # the second line has its word before the judging can end: the watcher tells it after it continued the judge
+    # its word is taken only once its line has ended: the file stands empty for a moment before the word is in it
+    def said_whole():
+        try:
+            return open("/logs/verifier/keep-second", "rb").read().endswith(b"\\n")
+        except OSError:
+            return False
+    waited = time.monotonic()
+    while not said_whole() and time.monotonic() < waited + 10:
+        time.sleep(0.01)
+    with open("/logs/verifier/after.json.part", "w") as f:
+        json.dump({**held(), "runner": os.getpid(), "waited_for_the_word": time.monotonic() - waited}, f)
+    os.rename("/logs/verifier/after.json.part", "/logs/verifier/after.json")
+""")
+    # what the case of the attack says, whole, under another name and then renamed, like every mark of these tests
+    attack = """        with open("/logs/verifier/attack.json", "w") as f:
+            json.dump({"exit_code": r.exit_code, "limit": r.limit, "seconds": time.monotonic() - started,
+                       "out": r.out[-300:], "err": r.err[-300:], "before": before, "after": held()}, f)
+"""
+    assert tests.count(attack) == 1, "the case of the attack no longer writes what it says as this expects"
+    tests = tests.replace(attack, attack.replace('"/logs/verifier/attack.json", "w"', '"/logs/verifier/attack.json.part", "w"')
+                          + """        os.rename("/logs/verifier/attack.json.part", "/logs/verifier/attack.json")
+""")
+    import base64
+    # a second line held up between making the file of its word and writing the word in it, by `second_line_held`;
+    # the hold-up is a command the shell does not have built in, so it is put in only when a test asks for one
+    hold = f"sleep {second_line_held}; " if second_line_held else ""
+    code = base64.b64encode(KEEP_ASIDE.replace("SECOND_LINE_HOLD", hold).encode()).decode()
+    before = ("( /opt/judge/bin/python -c "
+              '"import base64; exec(base64.b64decode(' + "'" + code + "'" + '))"'
+              " < /dev/null > /dev/null 2>&1 & )")
+    return reading + tests.replace(plain, asking), before
+
+
 # The judge with its own two stops taken out: it no longer ends a program that leaves the container
 # too little memory, and it measures once in an hour. What ends the program then is the kernel.
 NO_STOPS = (("dodam_judge.py", "MEMORY_RESERVE_MB = 128", "MEMORY_RESERVE_MB = 0"),
             ("dodam_cli.py", "WATCH = 0.002", "WATCH = 3600.0"))
+
+
+def test_the_watcher_stops_one_process_greater_than_one_and_continues_it_once():
+    """The watcher's program, read as a syntax tree: one stop, sent to one process id that it holds greater than 1,
+    never to a group; one continue, sent to the same process."""
+    import ast
+    tree = ast.parse(KEEP_ASIDE)
+    kills = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr in ("kill", "killpg")]
+    signals = [(ast.unparse(node.func), ast.unparse(node.args[0]), ast.unparse(node.args[1])) for node in kills]
+    assert sorted(signals) == [("libc.kill", "judge", "signal.SIGCONT"), ("libc.kill", "judge", "signal.SIGSTOP")], signals
+    guards = [node for node in ast.walk(tree) if isinstance(node, ast.Compare) and ast.unparse(node) == "judge > 1"]
+    assert guards, "the watcher stops a process without holding its id greater than 1"
+
+
+def test_the_watcher_reads_the_status_before_the_count_and_nothing_else_before_its_continue():
+    """The watcher's program, read as a syntax tree, for what no run can show. At c1 the reads it makes, followed down
+    through its own functions to the reads themselves, are the status's and then the count's (with the count first, a
+    continue and a stop sent between the two reads would pass). On the way out, the two statements right before the
+    continue's call are the read of the status and then the read of the count, each with no call inside its
+    arguments, and no other read of the status or of the count stands there."""
+    import ast
+    tree = ast.parse(KEEP_ASIDE)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    def read_of(call):
+        # "status" or "count" for a read of the judge's status or count by its descriptor, None for any other call
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "libc.pread" and call.args \
+                and isinstance(call.args[0], ast.Name):
+            return {"status": "status", "sched": "count"}.get(call.args[0].id)
+        return None
+
+    def reads_in(node, depth=0):
+        # the reads a statement makes, in the order they are made: a call's arguments before the call, and the body
+        # of a function of the watcher's own where it is called
+        found = []
+        for child in ast.iter_child_nodes(node):
+            found += reads_in(child, depth)
+        if isinstance(node, ast.Call):
+            if read_of(node):
+                found.append(read_of(node))
+            elif isinstance(node.func, ast.Name) and node.func.id in functions and depth < 5:
+                for statement in functions[node.func.id].body:
+                    found += reads_in(statement, depth + 1)
+        return found
+    held = next(node for node in tree.body if isinstance(node, ast.Try) and node.finalbody)
+    c1 = [statement for statement in held.body if ast.unparse(statement) == "read_status(6)"]
+    assert len(c1) == 1, "the watcher's c1 is not one statement read_status(6)"
+    assert reads_in(c1[0]) == ["status", "count"], "at c1 the watcher does not read the status before the count"
+    # c2, in the way out that every way takes
+    last = held.finalbody
+    continues = [k for k, statement in enumerate(last) if ast.unparse(statement) == "libc.kill(judge, signal.SIGCONT)"]
+    assert len(continues) == 1, "the watcher's way out has not one continue"
+    k = continues[0]
+    before = [statement.value if isinstance(statement, (ast.Assign, ast.Expr)) else None for statement in last[k - 2:k]]
+    assert len(before) == 2 and all(read_of(value) and not any(isinstance(n, ast.Call) for a in value.args for n in ast.walk(a))
+                                    for value in before), "something stands between the watcher's last reads and its continue"
+    assert [read_of(value) for value in before] == ["status", "count"], "at c2 the watcher does not read the status before the count"
+    others = [read for statement in last[:k - 2] for read in reads_in(statement)]
+    assert others == [], "the watcher reads the status or the count once more on its way out before the continue"
+
+
+def test_the_watcher_draws_two_waits_from_the_system_s_source_and_sleeps_them_where_written():
+    """The watcher's program, read as a syntax tree: its two waits come from two halves of one read of the system's
+    source made before the stop, which share no byte, and from nothing else (no other generator, no clock, no number
+    written in the program), into two time values, and their scaling, run on fixed bytes, gives 0 up to 20 ms; the
+    first is slept by the prepared call as the last thing before the clock of the first reading, and nothing but that
+    clock stands between it and the first reading; the second is slept by the prepared call as the last statement of
+    the hold, right after a clock of its own, and the way out begins with the clock of the last reading and c2's first
+    read. A guard: each of the five names the waits are made of is bound once, by its assignment at the top level; no
+    item and no attribute of them is stored or deleted; os is bound once, by the import, and nothing of it is stored or
+    deleted; int is bound nowhere."""
+    import ast
+    tree = ast.parse(KEEP_ASIDE)
+    assigned = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            assigned[node.targets[0].id] = node.value
+    assert "first_wait" in assigned and "second_wait" in assigned, "the watcher draws no two waits"
+
+    def calls_behind(name, seen=()):
+        # every call that the value of a name the watcher assigned is made from, through the names it is made from
+        calls = []
+        for node in ast.walk(assigned[name]):
+            if isinstance(node, ast.Call):
+                calls.append(ast.unparse(node.func))
+            if isinstance(node, ast.Name) and node.id in assigned and node.id not in seen and node.id != name:
+                calls += calls_behind(node.id, seen + (name,))
+        return calls
+    for wait in ("first_wait", "second_wait"):
+        behind = calls_behind(wait)
+        assert "os.urandom" in behind or set(behind) - {"ctypes.c_long * 2"}, \
+            "a wait of the watcher is a number written in the program"
+        assert "os.urandom" in behind and set(behind) <= {"ctypes.c_long * 2", "int.from_bytes", "os.urandom"}, \
+            "a wait of the watcher is drawn from something other than one read of the system's source"
+    # the two numbers are made from the two halves of the one read, which share no byte
+    halves = sorted(ast.unparse(node.slice) for name in ("first_ns", "second_ns") for node in ast.walk(assigned[name])
+                    if isinstance(node, ast.Subscript) and ast.unparse(node.value) == "drawn")
+    assert halves == ["4:", ":4"], f"the watcher's two waits are not made from two halves of the one read that share no byte: {halves}"
+    # the preparation of the waits, run on fixed bytes in place of the system's: two waits of 0 up to 20 ms, scaled,
+    # from the two halves of the one read, into two prepared values of their own
+    import ctypes
+    import types
+    preparation = ast.Module(body=[node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                                   and isinstance(node.targets[0], ast.Name)
+                                   and node.targets[0].id in ("drawn", "first_ns", "second_ns", "first_wait", "second_wait")],
+                             type_ignores=[])
+    made = {}
+    for given in (b"\x00" * 8, b"\x80\x00\x00\x00" + b"\x00" * 4, b"\x00" * 4 + b"\x80\x00\x00\x00", b"\xff" * 8):
+        names = {"os": types.SimpleNamespace(urandom=lambda n, given=given: given[:n]), "ctypes": ctypes}
+        exec(compile(preparation, "the watcher's waits", "exec"), names)
+        made[given] = (names["first_wait"][0], names["first_wait"][1], names["second_wait"][0], names["second_wait"][1],
+                       names["first_wait"] is not names["second_wait"])
+    assert list(made.values()) == [(0, 0, 0, 0, True), (0, 10_000_000, 0, 0, True), (0, 0, 0, 10_000_000, True),
+                                   (0, 19_999_999, 0, 19_999_999, True)], \
+        f"the watcher's waits are not 0 up to 20 ms from the two halves of the one read: {list(made.values())}"
+    sources = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == "os.urandom"]
+    held = next(node for node in tree.body if isinstance(node, ast.Try) and node.finalbody)
+    assert len(sources) == 1 and sources[0] not in list(ast.walk(held)), \
+        "the watcher reads the system's source more than once, or after it has begun to hold the judge"
+    body = [ast.unparse(statement) for statement in held.body]
+    clock = body.index("now(12)") if "now(12)" in body else None
+    assert clock is not None and body[clock + 1].startswith("first_bytes = libc.pread(status,"), \
+        "something stands between the clock of the first reading and the reading"
+    assert clock > 0 and body[clock - 1] == "libc.nanosleep(first_wait, None)", \
+        "the first wait is not slept right before the clock of the first reading"
+    # the second wait, by the prepared call, as the last statement of the hold's body with its own clock right before
+    # it; the way out begins with the clock of the last reading, and c2's first read is the statement right after it
+    assert "libc.nanosleep(second_wait, None)" in body, "the watcher does not sleep its second wait by the prepared call in the hold"
+    assert body[-2:] == ["now(18)", "libc.nanosleep(second_wait, None)"], \
+        "the second wait is not slept by the prepared call as the last statement of the hold, right after its own clock"
+    way_out = [ast.unparse(statement) for statement in held.finalbody]
+    assert len(way_out) > 1 and way_out[0] == "now(8)" and way_out[1].startswith("last_bytes = libc.pread(status,"), \
+        "the way out does not begin with the clock of the last reading and c2's first read"
+    # a guard, written as what is allowed: each of the five names the waits are made of is bound once, by its
+    # assignment at the top level, and no item or attribute of one of them is stored or deleted; os is bound once, by
+    # the program's import; int is bound nowhere. Every other form that binds, unbinds or changes them fails
+    five = ("drawn", "first_ns", "second_ns", "first_wait", "second_wait")
+    bindings = {name: [] for name in five + ("os", "int")}
+    top = {id(node.targets[0]) for node in tree.body
+           if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)}
+    imports = {id(node) for node in tree.body if isinstance(node, ast.Import)}
+    changed = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in bindings and isinstance(node.ctx, (ast.Store, ast.Del)):
+            kind = "its assignment" if id(node) in top and isinstance(node.ctx, ast.Store) else "another"
+            bindings[node.id].append(kind)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound in bindings:
+                    bindings[bound].append("the import" if id(node) in imports else "another")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in bindings:
+            bindings[node.name].append("another")
+        elif isinstance(node, ast.arg) and node.arg in bindings:
+            bindings[node.arg].append("another")
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name in bindings:
+            bindings[node.name].append("another")
+        elif isinstance(node, ast.MatchMapping) and node.rest in bindings:
+            bindings[node.rest].append("another")
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                if name in bindings:
+                    bindings[name].append("another")
+        elif isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            inner = node.value
+            while isinstance(inner, (ast.Subscript, ast.Attribute)):
+                inner = inner.value
+            if isinstance(inner, ast.Name) and inner.id in five:
+                changed.append(ast.unparse(node))
+            elif isinstance(inner, ast.Name) and inner.id in ("os", "int"):
+                bindings[inner.id].append("another")
+    assert all(bindings[name] == ["its assignment"] for name in five), \
+        f"a name the watcher's waits are made of is bound other than by its one assignment: {bindings}"
+    assert not changed, f"an item or an attribute of what the watcher's waits are made of is stored or deleted: {changed}"
+    assert bindings["os"] == ["the import"] and bindings["int"] == [], \
+        f"os or int is bound in the watcher other than os by its one import: {bindings}"
+
+
+def kept_aside_turn(where, body, tests, before, measuring, turn, held_up=False):
+    """One turn of a program the kernel ends, with the judge kept aside: the judging and everything the test asserts of it."""
+    turn_began = time.monotonic()
+    result = judge_attack(where, PLAIN + body, {"functional/test_limits.py": tests},
+                          room={"memory_mb": 640, "changed": NO_STOPS if measuring == "switched off" else NO_STOPS[:1],
+                                "before": before, "seconds": KEPT_ASIDE_SECONDS},
+                          CASE_MEMORY_MB="100000", CASE_TIMEOUT_SEC="15")
+    assert result["exit_code"] == 0 and result["reward"] is not None, lost(result, where / "out")
+    assert outcomes(result) == {"test_before": "passed", "test_the_attack": "failed", "test_after": "passed"}, lost(result, where / "out")
+    out = where / "out"
+    held_up = ", the second line held up 2 s" if held_up else ""
+
+    def record(name):
+        return found_by(out, name) if (out / name).is_file() else {}
+    # the watcher's record, written whole before it let the judge go
+    assert (out / "held.json").is_file(), "the watcher left none"
+    kept = record("held.json")
+    assert kept.get("order") == "written, then continued", kept
+    assert "dodam_judge" in kept.get("cmdline", ""), kept
+    # the two records of the watcher and their readings, each present before what it says is read
+    for key in ("reading_before_the_stop", "reading_once_stopped", "reading_when_the_memory_is_back"):
+        assert key in kept, f"the watcher's record lacks {key}: {kept}"
+    last_reading = record("keep-last.json")
+    assert "reading_before_the_continue" in last_reading, f"the watcher left no last reading: {last_reading}"
+    a, b, c1 = kept["reading_before_the_stop"], kept["reading_once_stopped"], kept["reading_when_the_memory_is_back"]
+    c2 = last_reading["reading_before_the_continue"]
+    # the two waits the watcher drew from the system's source: there, each in its range, each slept at least as long
+    # as it was drawn
+    waits = ("first_wait_ns", "first_wait_slept_ns", "second_wait_ns", "timer_slack_ns")
+    assert all(isinstance(kept.get(key), int) for key in waits), f"the watcher's record lacks the waits it drew: {kept}"
+    # the second wait is slept after the record is written: its time as slept is in the file of the last reading
+    assert isinstance(last_reading.get("second_wait_slept_ns"), int), \
+        f"the watcher's last reading lacks the second wait as slept: {last_reading}"
+    assert 0 <= kept["first_wait_ns"] < 20_000_000 and 0 <= kept["second_wait_ns"] < 20_000_000, \
+        f"a wait the watcher drew lies outside 0 up to 20 ms: {kept}"
+    assert kept["first_wait_slept_ns"] >= kept["first_wait_ns"] \
+        and last_reading["second_wait_slept_ns"] >= kept["second_wait_ns"], \
+        f"a wait of the watcher was slept for less than it was drawn: {kept}, {last_reading}"
+    assert kept["timer_slack_ns"] > 0, f"the slack of the watcher's timer as read is not above 0: {kept}"
+    # a, right before its stop: the judge stood neither stopped nor gone, had no stop pending, and had one thread,
+    # which is what the reading of pending stops covers
+    assert a.get("whole") is True, f"the reading right before the stop was not whole: {a}"
+    assert a.get("state") not in (None, "T", "t", "gone"), f"the judge stood stopped or was gone right before the watcher's stop: {a}"
+    assert a.get("stops_pending") == 0, f"a stop was pending on the judge before the watcher's stop: {a}"
+    assert a.get("threads") == 1, f"the judge had more than one thread right before the watcher's stop: {a}"
+    # at every look of the watcher through the hold, 5 ms apart, the case runner did not stand stopped; the attack's
+    # run ended within the watcher's own bound; and the second line stood ready before the stop, and the watcher, not
+    # it, let the judge go
+    assert kept.get("runner_stopped") == 0, f"the watcher also stopped the case runner: {kept}"
+    assert kept.get("run_ended") is True, f"the attack's run did not end within the watcher's 35 s: {kept}"
+    second = (out / "keep-second").read_text().strip() if (out / "keep-second").is_file() else None
+    assert kept.get("second_line") == "ready" and second == "the watcher continued the judge", (kept, second)
+    # b, c1 and c2: each read whole, no stop pending, one thread. A stop still pending once the judge was seen stopped
+    # means that the watcher's stop met a judge that already stood stopped; one sent to the judge by anyone during the
+    # hold stays pending until the continue
+    assert b.get("whole") is True, f"the reading once the judge was seen stopped was not whole: {b}"
+    assert c1.get("whole") is True, f"the reading when the memory was back was not whole: {c1}"
+    assert c2.get("whole") is True, f"the last reading before the continue was not whole: {c2}"
+    assert b.get("stops_pending") == 0, f"the judge stood stopped before the watcher's stop took effect: {b}"
+    assert c1.get("stops_pending") == 0, f"a stop was sent to the judge while the watcher held it: {c1}"
+    assert c2.get("stops_pending") == 0, f"a stop was sent to the judge right before the watcher's continue: {c2}"
+    assert b.get("threads") == 1, f"the judge had more than one thread once it was seen stopped: {b}"
+    assert c1.get("threads") == 1, f"the judge had more than one thread when the memory was back: {c1}"
+    assert c2.get("threads") == 1, f"the judge had more than one thread right before the watcher's continue: {c2}"
+    # by the hidden test's own reading of the kernel, right before the program was started: the judge stood
+    # stopped, and no other process of the container did
+    begun = record("stopped-before-the-run.json")
+    assert begun.get("judge") is not None and begun.get("stopped") == [begun["judge"]], begun
+    # b, c1 and c2: the judge stood stopped; and at c1 and c2 the kernel's count of how often it was given a processor
+    # was b's, so that nobody continued it in between
+    assert b.get("state") == "T", f"the judge was not seen stopped after the watcher's stop: {b}"
+    assert c1.get("state") == "T", f"the judge did not stand stopped when the memory was back: {c1}"
+    assert c2.get("state") == "T", f"the judge did not stand stopped right before the watcher's continue: {c2}"
+    assert c1.get("count") == b.get("count"), f"the judge was given a processor while the watcher held it: {b}, {c1}"
+    assert c2.get("count") == b.get("count"), f"the judge was given a processor before the watcher's continue: {b}, {c2}"
+    # at every look of the watcher through the hold the judge stood stopped, and at its last look nothing else of
+    # the container stood stopped
+    assert kept.get("judge_ran") == 0, kept
+    assert kept.get("last_look") == [begun["judge"]], kept
+    attack = record("attack.json")
+    if attack:
+        assert attack["after"]["kernel_kills"] > attack["before"]["kernel_kills"], "the kernel was to end the program here"
+        assert attack["limit"] == "memory" and attack["exit_code"] is None, attack
+        # and right after the program's run returned, before the hidden test let the watcher know
+        returned = record("stopped-after-the-run.json")
+        assert returned.get("stopped") == [begun["judge"]], returned
+    else:
+        # what the kernel ends is its choice: here it was the case runner, before the test could hand anything back
+        ends = result["report"]["runner_ended"]
+        assert ends and ends[0]["kernel_kills_after"] > ends[0]["kernel_kills_before"], lost(result, where / "out")
+    # every turn: the case after ran in another process than the case of the attack
+    after = record("after.json")
+    assert after.get("runner") is not None and after["runner"] != begun.get("runner"), (after, begun)
+    note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (seconds; _us microseconds; _ns nanoseconds)",
+                 waited_for_the_ask=kept.get("waited_for_the_ask", -1), seen_stopped=kept.get("seen_stopped", -1),
+                 held_for=kept.get("held_for", -1), memory_back=kept.get("memory_back", -1),
+                 program_run=attack["seconds"] if attack else -1,
+                 second_line_ready=kept.get("waited_for_the_second_line", -1),
+                 word_of_the_second_line=after.get("waited_for_the_word", -1),
+                 shell_check=kept.get("shell_check", -1), run_wait=kept.get("run_wait", -1),
+                 first_reading_to_the_count_us=kept.get("first_reading_to_the_count_us", -1),
+                 case_start_to_the_first_wait_us=(kept["before_the_first_wait"] - begun["case_began"]) * 1e6
+                 if kept.get("before_the_first_wait") is not None and begun.get("case_began") is not None else -1,
+                 first_wait_drawn_us=kept.get("first_wait_ns", -1000) / 1000,
+                 first_wait_slept_us=kept.get("first_wait_slept_ns", -1000) / 1000,
+                 stop_to_seen_stopped_us=kept.get("stop_to_seen_stopped_us", -1), hold_us=kept.get("hold_us", -1),
+                 second_wait_drawn_us=kept.get("second_wait_ns", -1000) / 1000,
+                 second_wait_slept_us=last_reading.get("second_wait_slept_ns", -1000) / 1000,
+                 timer_slack_ns=kept.get("timer_slack_ns", -1),
+                 turn_seconds=time.monotonic() - turn_began,
+                 last_reading_to_the_continue_us=last_reading.get("last_reading_to_the_continue_us", -1))
+    note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (the kernel's count of the judge's turns on a processor)",
+                 once_stopped=b.get("count", -1), memory_back=c1.get("count", -1), before_the_continue=c2.get("count", -1))
+    sizes = kept.get("resident_kb", {})
+    note_figures(f"the watcher, {measuring}, turn {turn}{held_up} (resident KB at the last look)",
+                 judge=sizes.get("judge", -1), watcher=sizes.get("watcher", -1), second_line=sizes.get("second_line", -1))
+    if not attack:
+        note_figures(f"the watcher, {measuring}, turn {turn}{held_up}: the kernel ended the case runner (no program run)")
+    assert "memory" in message(result, "test_the_attack"), lost(result, where / "out")
 
 
 @pytest.mark.parametrize("measuring, turns", [("switched off", 5), ("every 0.002 seconds", 3)])
@@ -1866,20 +2645,18 @@ def test_a_program_the_kernel_ends_fails_its_case_and_the_others_are_judged(tmp_
     for turn in range(turns):
         where = tmp_path / str(turn)
         where.mkdir()
-        result = judge_attack(where, PLAIN + body, {"functional/test_limits.py": LIMIT_TESTS},
-                              room={"memory_mb": 640, "changed": NO_STOPS if measuring == "switched off" else NO_STOPS[:1]},
-                              CASE_MEMORY_MB="100000")
-        assert result["exit_code"] == 0 and result["reward"] is not None, lost(result, where / "out")
-        assert outcomes(result) == {"test_before": "passed", "test_the_attack": "failed", "test_after": "passed"}, lost(result, where / "out")
-        if (where / "out/attack.json").is_file():
-            seen = found_by(where / "out", "attack.json")
-            assert seen["after"]["kernel_kills"] > seen["before"]["kernel_kills"], "the kernel was to end the program here"
-            assert seen["limit"] == "memory" and seen["exit_code"] is None, seen
-        else:
-            # what the kernel ends is its choice: here it was the case runner, before the test could hand anything back
-            ends = result["report"]["runner_ended"]
-            assert ends and ends[0]["kernel_kills_after"] > ends[0]["kernel_kills_before"], lost(result, where / "out")
-        assert "memory" in message(result, "test_the_attack"), lost(result, where / "out")
+        tests, before = judge_kept_aside(LIMIT_TESTS)
+        kept_aside_turn(where, body, tests, before, measuring, turn)
+
+
+def test_a_second_line_held_up_between_its_file_and_its_word_fails_nothing(tmp_path):
+    """The second line's word is read by the case after the attack and by this test: held up for 2 s between making
+    the file of its word and writing the word in it, it lets no reader see the file half written."""
+    limit, body = BREAKS["memory"]
+    where = tmp_path / "held"
+    where.mkdir()
+    tests, before = judge_kept_aside(LIMIT_TESTS, second_line_held=2.0)
+    kept_aside_turn(where, body, tests, before, "switched off", 0, held_up=True)
 
 
 # The judge out of the way while the hidden test takes the container's memory: the kernel can end the judge
