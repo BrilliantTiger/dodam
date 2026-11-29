@@ -1631,7 +1631,7 @@ class RowsTest(RepoTestCase):
         self.assertNotIn("(file 1, line 3)", out)
 
 
-class ClassesTest(unittest.TestCase):
+class ClassesCase(unittest.TestCase):
     """The copy for matching, walked over every character of its classes as the language's character tables give
     them: a forbidden text, the private pattern's included, with such a character inside it, or in place of its space,
     its dash or its line break, is refused in a message, in a name and in an added line."""
@@ -1679,6 +1679,10 @@ class ClassesTest(unittest.TestCase):
             if not self.refused_everywhere(make(ch), prop):
                 return f"U+{ord(ch):04X}"
         return None
+
+
+class ClassesTest(ClassesCase):
+    """The classes of characters the copy is made by, held character by character."""
 
     def test_every_character_taken_out_inside_a_forbidden_text_lets_nothing_through(self):
         # Each character on its own, next to a letter of the forbidden text, so that no character can hide another.
@@ -1732,6 +1736,11 @@ class ClassesTest(unittest.TestCase):
             with self.subTest(point=f"U+{ord(ch):04X}"):
                 self.assertTrue(self.refused_everywhere(f"{T}{ch}17", "tracker code"))
                 self.assertFalse(self.checker().name_passes(f"GPT{ch}4", OWN))
+
+
+class ClassesMoreTest(ClassesCase):
+    """Line breaks and accents in the copy. A class of its own, so that the four shares of the tests, cut by their
+    number, stay even in seconds."""
 
     def test_every_line_break_ends_a_line_before_a_trailer(self):
         for ch in self.breaks:
@@ -2328,7 +2337,7 @@ class ReaderTest(RepoTestCase):
         check = self.check
         sha = self.repo.commit("A change", files={"a.txt": "a\n"})
         real = check.git_bytes
-        for shape, listing in (("no NUL at its end", b":100644 100644 aaa bbb M\0a.txt"),
+        for shape, listing in (("bytes after its last NUL", b":100644 100644 aaa bbb M\0a.txt\0more"),
                                ("a header of four fields", b":100644 100644 aaa M\0a.txt\0"),
                                ("a header that does not begin with a colon", b"!100644 100644 aaa bbb M\0a.txt\0"),
                                ("a header with no status", b":100644 100644 aaa bbb \0a.txt\0"),
@@ -2576,11 +2585,11 @@ class SurvivorsTest(RepoTestCase):
 
 
 class BoundTest(unittest.TestCase):
-    """The breaking script's bounds, closed by construction: the tests with nothing broken run within at least twice
-    the slowest record of the commits job's four shares, and a break that meets its bound beside other runs is not
-    settled by time until it has met it again with no other run beside it (which main does after the pool)."""
+    """The breaking script's bounds, closed by construction: the tests with nothing broken run within at least three
+    times the slowest record of the commits job's four shares, and a break that meets its bound beside other runs is
+    not settled by time until it has met it again with no other run beside it (which main does after the pool)."""
 
-    SLOWEST = 337  # seconds: the four shares' sum on the commits job of 009e2a0, the slowest in the records
+    SLOWEST = 414.2  # seconds: the four shares' sum on the push run of the commits job at 27e2432 (46199901023)
 
     def setUp(self):
         import types
@@ -2589,7 +2598,7 @@ class BoundTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.breaking.tempfile = types.SimpleNamespace(mkdtemp=lambda **kwargs: tempfile.mkdtemp(dir=self.tmp.name))
 
-    def test_the_tests_with_nothing_broken_have_at_least_twice_the_slowest_record(self):
+    def test_the_tests_with_nothing_broken_have_at_least_three_times_the_slowest_record(self):
         import contextlib
         import io
         limits = []
@@ -2601,7 +2610,40 @@ class BoundTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             code = self.breaking.main(["--report", str(Path(self.tmp.name) / "report.json")])
         self.assertEqual(code, 1)  # with nothing broken a test failed: the run stops there
-        self.assertGreaterEqual(limits[0], 2 * self.SLOWEST)
+        # the rule is twice the slowest record; the third is room for a runner half again slower
+        self.assertGreaterEqual(limits[0], 3 * self.SLOWEST)
+
+    def test_a_break_not_settled_by_time_is_named_with_its_seconds_alone_and_its_share_s_unbroken_seconds(self):
+        import contextlib
+        import io
+        breaking = self.breaking
+        answers = iter([("not caught", 5, [])] + [("not settled", 0, ["time"])] * 4)
+        breaking.run_tests = lambda folder, limit, failfast=True: next(answers)
+
+        class InThisProcess:
+            def __init__(self, max_workers=None, initializer=None, initargs=()):
+                if initializer:
+                    initializer(*initargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def map(self, function, items):
+                return [function(item) for item in items]
+        real = breaking.concurrent.futures.ProcessPoolExecutor
+        breaking.concurrent.futures.ProcessPoolExecutor = InThisProcess
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed):
+                breaking.main(["--shard", "1/100000", "--report", str(Path(self.tmp.name) / "report.json")])
+        finally:
+            breaking.concurrent.futures.ProcessPoolExecutor = real
+        line = [line for line in printed.getvalue().splitlines() if line.startswith("not settled:")]
+        self.assertEqual(len(line), 1, printed.getvalue())
+        self.assertRegex(line[0], r"by time, [0-9.]+ s alone, its share's tests with nothing broken [0-9.]+ s$")
 
     def test_a_break_says_why_it_did_not_settle_and_is_run_once_in_its_share(self):
         import ast
@@ -3539,6 +3581,16 @@ class ForkPathsEdgeTest(ForkPathsCase):
         code, out = self.run_paths(added, tasks=full)
         self.assertEqual(code, 1, out)
 
+    def test_a_renamed_entry_without_its_old_name_and_a_type_no_row_knows_never_pass(self):
+        moved = [{"filename": "docs/moved.md", "status": "renamed"}]  # in truth moved out of a closed folder
+        code, out = self.run_paths(moved, quick=True)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("touches no closed path", out)
+        added = [self.entry("bench/tasks/only-on-main/notes.txt", "added")]  # a task main holds, not this checkout
+        code, out = self.run_paths(added, tasks=[{"name": "only-on-main", "type": "Dir"}], quick=True)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("touches no closed path", out)
+
     def test_something_it_does_not_know_stops_it_with_a_fixed_message(self):
         paths = load("fork_paths.py")
         real = paths.judge
@@ -3660,6 +3712,9 @@ class SweepTest(unittest.TestCase):
 
     def test_a_range_whose_last_member_alone_is_refused_stops_the_run(self):
         self.assertTrue(self.refused("[\u00fe-\u00ff]x"))
+        # its copy is a member of the same range, so only the list of what is taken refuses it
+        self.assertTrue(self.refused("[" + chr(0x0430) + "-" + chr(0x0439) + "]x"))
+        self.assertTrue(hasattr(judge_of(self.check, "[" + chr(0x0430) + "-" + chr(0x0438) + "]x"), "search"))
         self.assertTrue(hasattr(judge_of(self.check, "[\u00de\u00fe]x"), "search"))  # THORN, by itself, is taken
 
     def test_every_character_written_out_is_judged_as_the_matcher_takes_it(self):
@@ -3787,6 +3842,7 @@ class SweepTest(unittest.TestCase):
                 ("the other letter case of a character by itself", "kz", [(node("k"), "k", 0)]),
                 ("a member of a set", "[kq]z", [(node("[kq]"), "k", re.IGNORECASE)]),
                 ("a code point of a range", "[a-c]z", [(node("[a-c]"), "[ac]", re.IGNORECASE)]),
+                ("the last code point of a range", "[a-c]z", [(node("[a-c]"), "[ab]", re.IGNORECASE)]),
                 ("a code point of a class inside a set", "[\\sk]z",
                  [(node("[\\sk]"), "(?!" + ideographic_space + ")[\\sk]", re.IGNORECASE)]),
                 ("a code point of a class of digits inside a set", "[\\dk]z",
@@ -3795,8 +3851,10 @@ class SweepTest(unittest.TestCase):
                 ("a digit, by \\d by itself", "[\\sk]z", [(node("\\d"), "[1-9]", re.IGNORECASE)]),
                 ("nothing it names, but a code point that is a second", "z-",
                  [(node("-"), "[-" + re.escape(chr(0x09BE)) + "]", re.IGNORECASE)]),
-                ("nothing: a negated set, refused by the list before the matcher is asked", "[^k]z",
-                 [(node("[^k]"), "k", re.IGNORECASE)])):
+                ("nothing: a negated set, refused by the list before the matcher is asked", "[^kq]z",
+                 [(node("[^kq]"), "[kq]", re.IGNORECASE)]),
+                ("nothing: a set that holds another class, refused by the list before the matcher is asked", "[k\\w]z",
+                 [(node("[k\\w]"), "[k]", re.IGNORECASE), (node("\\w"), "[k]", re.IGNORECASE)])):
             with self.subTest(lacks=lacks):
                 if not lacks.startswith("nothing: "):  # a negated set is refused by itself, with any matcher
                     self.assertFalse(refused_with(secret, []))
@@ -3834,8 +3892,9 @@ class VersionsTest(RepoTestCase):
             if content is None:
                 git("update-index", "-z", "--index-info", data=b"0 " + b"0" * 40 + b"\t" + path + b"\0")
             else:
+                mode, content = content if isinstance(content, tuple) else (b"100644", content)
                 blob = git("hash-object", "-w", "--stdin", data=content.encode())
-                git("update-index", "-z", "--index-info", data=b"100644 " + blob.encode() + b"\t" + path + b"\0")
+                git("update-index", "-z", "--index-info", data=mode + b" " + blob.encode() + b"\t" + path + b"\0")
         return git("commit-tree", git("write-tree"), "-p", parent, "-m", message)
 
     def in_process(self, start, head, by_versions):
@@ -3876,6 +3935,18 @@ class VersionsTest(RepoTestCase):
                 with self.subTest(marker=marker, form=form):
                     self.assertEqual(code, 1, out)
                     self.assertEqual(self.findings(out, head), [f"commit {head[:12]}: tracker code (file 2, line 1)"])
+
+    def test_a_file_turned_into_a_link_to_its_own_text_is_read_whole(self):
+        # a change of kind whose two versions are the same blob, either way: every line of the new version is read
+        for before, after in ((b"100644", b"120000"), (b"120000", b"100644")):
+            start = self.plumb(self.base, {b"f.txt": (before, TRACKER_CODE)}, "Before")
+            head = self.plumb(start, {b"f.txt": (after, TRACKER_CODE)})
+            listed = self.repo.git("diff-tree", "-r", "--no-commit-id", "--raw", head).split()
+            self.assertEqual((listed[2] == listed[3], listed[4]), (True, "T"), listed)
+            for form, (code, out) in self.every_form(start, head):
+                with self.subTest(before=before, form=form):
+                    self.assertEqual(code, 1, out)
+                    self.assertEqual(self.findings(out, head), [f"commit {head[:12]}: tracker code (file 1, line 1)"])
 
     def test_a_reader_broken_on_purpose_stops_on_each_of_the_three_identities(self):
         start = self.repo.commit("Before", files={"a.txt": "a1\na2\na3\n", "b.txt": "b1\nb2\nb3\n", "c.txt": "c1\n"})
@@ -3982,13 +4053,14 @@ class PlacesTest(unittest.TestCase):
                  (1, 0, False, "main"),
                  {(): "object", ("number",): "names", ("changed_files",): "whole", ("draft",): "bool",
                   ("base",): "object", ("base", "ref"): "text"}),
-        "files": ((None,), [{"filename": "a", "status": "added", "sha": SHA, "previous_filename": None},
+        "files": ((None,), [{"filename": "a", "status": "added", "sha": SHA},
                             {"filename": "b", "status": "renamed", "previous_filename": "c"}],
                   (("a", "added", None), ("b", "renamed", "c")),
-                  {(): "list", ("*",): "object", ("*", "filename"): "text", ("*", "status"): "text",
-                   ("*", "previous_filename"): "text or null"}),
+                  {(): "list", ("*",): "object", ("*", "filename"): "text not empty", (0, "status"): "kind",
+                   (1, "status"): "text not empty", (0, "previous_filename"): "old name that may be missing",
+                   (1, "previous_filename"): "text not empty"}),
         "folder": ((None,), [{"name": "a", "type": "dir", "path": "x/a"}], (("a", "dir"),),
-                   {(): "list", ("*",): "object", ("*", "name"): "text", ("*", "type"): "text"}),
+                   {(): "list", ("*",): "object", ("*", "name"): "text not empty", ("*", "type"): "kind"}),
     }
 
     @staticmethod
@@ -4003,7 +4075,11 @@ class PlacesTest(unittest.TestCase):
             return isinstance(value, str) and value != ""
         if kind == "text or null":
             return value is None or isinstance(value, str)
+        if kind == "old name that may be missing":
+            return value is None or (isinstance(value, str) and value != "")
         return False
+
+    MAY_BE_MISSING = ("text or null", "old name that may be missing")  # a missing key gives what null gives
 
     @staticmethod
     def plain(value):
@@ -4037,11 +4113,20 @@ class PlacesTest(unittest.TestCase):
         if append:
             holder.append(value)
         else:
-            holder[path[-1]] = value
+            holder[path[-1]] = value  # a key the sample does not hold is put in
         return answer
 
     def setUp(self):
         self.check = load("check.py")
+
+    @staticmethod
+    def taken_out(answer, path):
+        answer = json.loads(json.dumps(answer))
+        holder = answer
+        for step in path[:-1]:
+            holder = holder[step]
+        del holder[path[-1]]
+        return answer
 
     def outcome(self, question, subject, answer):
         """What the asking function gives for one answer of 200 in JSON, through a stand-in for the opener and with no
@@ -4074,9 +4159,23 @@ class PlacesTest(unittest.TestCase):
             with self.subTest(question=question, answer="valid"):
                 self.assertEqual(self.outcome(question, subject, answer), value)
             current = dict(self.places(answer))
+            # a place the declaration names that the sample does not hold is reached through the declaration
+            declared = [place for place in read if "*" not in place and place and place not in current
+                        and place[:-1] in current and isinstance(current[place[:-1]], dict)]
             trials = [(path, kind, False) for path, _ in self.places(answer) for kind in self.KINDS]
+            trials += [(path, kind, False) for path in declared for kind in self.KINDS]
             trials += [(path, kind, True) for path, inner in self.places(answer) if isinstance(inner, list)
                        for kind in self.KINDS]
+            for path in [path for path, _ in self.places(answer) if path and isinstance(current[path[:-1]], dict)]:
+                role = self.role(read, path)  # the key taken out
+                if role is None:
+                    expected = value
+                elif role in self.MAY_BE_MISSING:
+                    expected = self.outcome(question, subject, self.replaced(answer, path, None))
+                else:
+                    expected = SILENT[9:]
+                with self.subTest(question=question, path=path, taken_out=True):
+                    self.assertEqual(self.outcome(question, subject, self.taken_out(answer, path)), expected)
             for path, kind, append in trials:
                 role = self.role(read, path)
                 if append:  # one more element: in a list the row reads, it must be read too
@@ -4093,10 +4192,39 @@ class PlacesTest(unittest.TestCase):
                     got = self.outcome(question, subject, self.replaced(answer, path, kind, append))
                     if expected == "another value":
                         self.assertTrue(self.plain(got), got)  # plain values the row built, never GitHub's object
-                        if (type(kind), kind) != (type(current[path]), current[path]):  # true == 1 in Python
+                        now = current[path] if path in current else None  # a declared place not in the sample: null
+                        if (type(kind), kind) != (type(now), now):  # true == 1 in Python
                             self.assertNotEqual(got, value)  # a read place: another valid value changes the answer
                     else:
                         self.assertEqual(got, expected)
+
+    def test_the_row_of_files_takes_an_old_name_only_by_its_rule(self):
+        def files(*entries):
+            return self.outcome("files", (None,), list(entries))
+        silent = SILENT[9:]
+        for entry in ({"filename": "a", "status": "renamed"}, {"filename": "a", "status": "renamed", "previous_filename": None},
+                      {"filename": "a", "status": "renamed", "previous_filename": ""},
+                      {"filename": "a", "status": "made-up word"}, {"filename": "a", "status": "Renamed"},
+                      {"filename": "a", "status": "added", "previous_filename": ""},
+                      {"filename": "", "status": "added"}, {"filename": "a", "status": "", "previous_filename": "b"}):
+            with self.subTest(entry=entry):
+                self.assertEqual(files(entry), silent)
+        for status in ("added", "modified", "removed"):  # controls: the three words without an old name
+            with self.subTest(status=status):
+                self.assertEqual(files({"filename": "a", "status": status}), (("a", status, None),))
+        for status in ("renamed", "copied", "made-up word"):  # controls: an old name that is a text
+            with self.subTest(status=status, old="b"):
+                self.assertEqual(files({"filename": "a", "status": status, "previous_filename": "b"}), (("a", status, "b"),))
+
+    def test_the_row_of_a_folder_takes_two_types_only(self):
+        silent = SILENT[9:]
+        for entry in ({"name": "a", "type": "Dir"}, {"name": "a", "type": "directory"}, {"name": "a", "type": ""},
+                      {"name": "", "type": "dir"}):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.outcome("folder", (None,), [entry]), silent)
+        for kind in ("dir", "file"):  # controls
+            with self.subTest(kind=kind):
+                self.assertEqual(self.outcome("folder", (None,), [{"name": "a", "type": kind}]), (("a", kind),))
 
     def test_what_was_asked_is_held_after_its_type(self):
         for question, path, other in (("commit", ("sha",), "b" * 40), ("user", ("login",), "someone-else"),
@@ -4278,6 +4406,9 @@ for way, end in (("taken", ""), ("not a pattern", "("), ("refused by the form", 
     os.environ.pop(NAME, None)
     os.environ.pop("FORK_CHECK_PRIVATE_PATTERN", None)
     check.ACCEPTED.clear()
+held = "".join(map(chr, range(0x110000)))  # equal to the one text of every code point, and another text
+report["control an equal copy of the one text of every code point"] = alive()
+held = None
 print(json.dumps(report))
 '''
 
@@ -4292,7 +4423,8 @@ class AliveTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         report = json.loads(done.stdout)
         self.assertEqual(report["before"], [])
-        for control in ("key", "value", "tuple", "set", "attribute", "frame", "environment"):
+        for control in ("key", "value", "tuple", "set", "attribute", "frame", "environment",
+                        "an equal copy of the one text of every code point"):
             with self.subTest(control=control):
                 self.assertNotEqual(report["control " + control], [])  # the walk finds what is planted
         self.assertIn("frame of kept_frame", report["control frame"])
@@ -4399,6 +4531,12 @@ class RunTestsTest(unittest.TestCase):
                                               "    def test_one(self): pass\n    def test_two(self): pass\n"})
         self.assertEqual(code, 0, out)
         self.assertIn("2 tests of the commit check passed", out)
+
+    def test_what_each_share_prints_reaches_the_runner_s_output(self):
+        code, out = self.run_in({"test_a.py": "import unittest\nclass A(unittest.TestCase):\n"
+                                              "    def test_one(self): print('printed by a test')\n"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("printed by a test", out)
 
     def test_a_failing_test_fails_the_run(self):
         code, out = self.run_in({"test_a.py": "import unittest\nclass A(unittest.TestCase):\n"
