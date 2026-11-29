@@ -178,6 +178,7 @@ REFUSED = [
     (["--part", " 2/3"], "--part takes k/N, two whole numbers without leading zeros, such as 2/3, not ' 2/3'"),
     (["--part", "２/3"], "--part takes k/N, two whole numbers without leading zeros, such as 2/3, not '２/3'"),
     (["--part", "-1/3"], "--part takes k/N, two whole numbers without leading zeros, such as 2/3, not '-1/3'"),
+    (["--part", "1\uff12/3"], "--part takes k/N, two whole numbers without leading zeros, such as 2/3, not '1\uff12/3'"),
     (["--part=2/3"], "unknown flag: '--part=2/3'"),
     (["--part", "1/0"], "--part k/N needs at least one part, and N is 0 in '1/0'"),
     (["--part", "0/3"], "--part k/N counts the parts from 1, and k is 0 in '0/3'"),
