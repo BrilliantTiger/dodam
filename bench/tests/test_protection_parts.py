@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import note_room
+
 BENCH = Path(__file__).resolve().parents[1]
 CI = BENCH.parent / ".github" / "workflows" / "ci.yml"
 
@@ -344,6 +346,7 @@ def test_the_run_with_nothing_taken_out_is_given_up_at_its_bound_though_a_descen
     started = time.monotonic()
     code = check.main(["--part", "1/1"])
     took = time.monotonic() - started
+    note_room("seconds", took, f"< {BOUND + MARGIN}")
     assert took < BOUND + MARGIN, f"the tool came back after {took:.1f} s for a bound of {BOUND} s"
     assert code == 1
     said = json.loads(capsys.readouterr().out)
@@ -359,6 +362,7 @@ def test_a_variant_whose_test_leaves_a_descendant_holding_the_output_is_given_up
     started = time.monotonic()
     result = check.check(check.protections()[0])
     took = time.monotonic() - started
+    note_room("seconds", took, f"< {BOUND + MARGIN}")
     assert took < BOUND + MARGIN, f"the tool came back after {took:.1f} s for a bound of {BOUND} s"
     assert result["verdict"] == "the tests did not end"
 

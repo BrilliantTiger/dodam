@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import note_room
 from dodambench import pilot
 from dodambench.convert import to_harbor
 from dodambench.task import load_task
@@ -898,6 +899,7 @@ def test_a_timeout_asks_harbor_to_stop_and_ends_its_whole_process_group(tmp_path
     assert code == pilot.TIMEOUT_RETURNCODE
     assert (tmp_path / "stopped-politely").exists()  # Harbor gets the chance to clean up first
     assert gone(int((tmp_path / "child.pid").read_text()))
+    note_room("seconds", time.monotonic() - started, "< 20")
     assert time.monotonic() - started < 20
     assert "time limit" in (tmp_path / "h.log").read_text()
 
@@ -908,6 +910,7 @@ def test_a_harbor_that_ignores_the_stop_is_killed_with_its_group(tmp_path):
                                 grace=1.0, term_grace=1.0)
     assert code == pilot.TIMEOUT_RETURNCODE
     assert gone(int((tmp_path / "child.pid").read_text()))
+    note_room("seconds", time.monotonic() - started, "< 20")
     assert time.monotonic() - started < 20
 
 
@@ -1199,6 +1202,7 @@ def run_watched(tmp_path, then, runner=pilot.run_subprocess):
 def test_a_table_that_cannot_be_read_in_the_middle_of_a_run_stops_harbor_for_certain(tmp_path, monkeypatch):
     break_ps(monkeypatch, "cannot-start")
     err, seconds = run_watched(tmp_path, "error")
+    note_room("seconds", seconds, "< 12")
     assert seconds < 12  # well before the 20 s time limit
     assert isinstance(err, pilot.PilotError) and not isinstance(err, pilot.TokenLeak)
     assert (tmp_path / "stopped-politely").exists()  # Harbor got the chance to remove its containers
@@ -1212,6 +1216,7 @@ def test_a_table_that_cannot_be_read_in_the_middle_of_a_run_stops_harbor_for_cer
 def test_the_token_in_the_middle_of_a_run_stops_harbor_when_ps_exits_with_an_error(tmp_path, monkeypatch):
     break_ps(monkeypatch, "fails")
     err, seconds = run_watched(tmp_path, "token")
+    note_room("seconds", seconds, "< 12")
     assert seconds < 12
     assert isinstance(err, pilot.TokenLeak) and FAKE_TOKEN not in str(err)
     assert (tmp_path / "stopped-politely").exists()
@@ -1234,6 +1239,7 @@ def test_a_stop_that_fails_ends_harbor_another_way_and_the_record_says_so(tmp_pa
     monkeypatch.setattr(pilot, "CONFIRM_SECONDS", 1.0)
     try:
         err, seconds = run_watched(tmp_path, "token", runner=functools.partial(pilot.run_subprocess, term_grace=1.0))
+        note_room("seconds", seconds, "< 12")
         assert seconds < 12
         assert isinstance(err, pilot.TokenLeak)
         watch = read_record(tmp_path)["process_watch"]
