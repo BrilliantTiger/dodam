@@ -3585,11 +3585,11 @@ class ForkPathsEdgeTest(ForkPathsCase):
         moved = [{"filename": "docs/moved.md", "status": "renamed"}]  # in truth moved out of a closed folder
         code, out = self.run_paths(moved, quick=True)
         self.assertEqual(code, 1, out)
-        self.assertNotIn("touches no closed path", out)
+        self.assertNotIn("touches no path that the working rules close", out)
         added = [self.entry("bench/tasks/only-on-main/notes.txt", "added")]  # a task main holds, not this checkout
         code, out = self.run_paths(added, tasks=[{"name": "only-on-main", "type": "Dir"}], quick=True)
         self.assertEqual(code, 1, out)
-        self.assertNotIn("touches no closed path", out)
+        self.assertNotIn("touches no path that the working rules close", out)
 
     def test_something_it_does_not_know_stops_it_with_a_fixed_message(self):
         paths = load("fork_paths.py")
