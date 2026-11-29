@@ -162,7 +162,12 @@ does not know. The job's limit is ten minutes, so that it runs at no more than 0
   runs there: its commits are fetched into a ref and read as data, and its paths are read from GitHub's answer as
   data.
   - `pull-request-paths` fails at once, with no secret and no approval, when the pull request touches a path closed
-    to outside pull requests (below).
+    to outside pull requests (below). It takes from GitHub's list of the pull request's files an entry without its
+    old name only under the words "added", "modified" and "removed", and from a folder's entries only the types
+    "dir" and "file", each as written; under any other word such a list is no answer, and the job stops with its
+    message that GitHub's API did not answer, until the word enters that list in a change of its own. For a word the
+    check does not know that message names a silence that did not happen: GitHub answered, with a word the check
+    does not take.
   - `pull-request-way` names no environment and no secret. It reads main's settings and, when they say the way for
     forks is open, asks GitHub whether the environment `private-check` names a reviewer. While the way is shut,
     nobody is named, or it cannot tell, it fails with a fixed message.

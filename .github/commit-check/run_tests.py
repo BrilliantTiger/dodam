@@ -33,7 +33,7 @@ def run(job):
     done = subprocess.run([sys.executable, "-I", "-c", code, str(folder), *share], capture_output=True, text=True,
                           cwd=folder)
     ran = re.search(r"^Ran (\d+) tests?", done.stderr, re.M)
-    return done.returncode, int(ran.group(1)) if ran else 0, done.stderr
+    return done.returncode, int(ran.group(1)) if ran else 0, done.stdout + done.stderr  # what the tests print too
 
 
 def main(argv=None):

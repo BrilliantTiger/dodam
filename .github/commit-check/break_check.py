@@ -40,7 +40,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TARGETS = ("check.py", "fork_paths.py")
-UNBROKEN_LIMIT = 900  # at least twice the four shares' sum on the slowest job in the records (337 s at 009e2a0)
+# The rule: at least twice the four shares' sum on the slowest job in the records, which is 414.2 s on the push run of
+# 27e2432 (46199901023); three times it, so that twice still holds on a runner half again slower.
+UNBROKEN_LIMIT = 1250
 LIMIT = [UNBROKEN_LIMIT]  # the bound of a break's run: twice the unbroken seconds, set in each process of the pool
 WORKFLOWS = HERE.parent / "workflows"
 
@@ -396,7 +398,9 @@ def main(argv=None):
         if entry["result"] in ("not caught", "not settled"):
             print(f"{entry['result']}: {entry['file']} line {entry['line']} column {entry['column']}, {entry['kind']}"
                   + (f", part {entry['part']}" if entry["part"] is not None else "")
-                  + (f", by {entry['cause']}" if entry.get("cause") else ""))
+                  + (f", by {entry['cause']}" if entry.get("cause") else "")
+                  + (f", {entry['seconds']} s alone, its share's tests with nothing broken {unbroken} s"
+                     if entry.get("cause") == "time" else ""))
     # A break that no test catches fails the run; one that does not settle (an error, a time limit) is listed.
     return 1 if any(entry["result"] == "not caught" for entry in results) else 0
 

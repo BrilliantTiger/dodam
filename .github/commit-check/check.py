@@ -713,26 +713,39 @@ def pull_row(data, number):
     return named, changed, draft, ref
 
 
+# The words under which an entry of a pull request's files may come without its old name: under each, the path that
+# was touched is the entry's own name. Every other status needs an old name; compared as they are written.
+WITHOUT_AN_OLD_NAME = ("added", "modified", "removed")
+FOLDER_TYPES = ("dir", "file")  # the types of a folder's entries the row takes, compared as they are written
+
+
 def files_row(data, _):
+    """An entry's name and status are texts that are not empty; its old name is missing, null or a text that is not
+    empty; and it may be missing or null only under one of WITHOUT_AN_OLD_NAME. Anything else is no answer."""
     if not isinstance(data, list):
         return NO_ANSWER
     found = []
     for entry in data:
         name, status, before = field(entry, "filename"), field(entry, "status"), field(entry, "previous_filename")
         before = None if before is NO_ANSWER else before
-        if not (is_text(name) and is_text(status) and (before is None or is_text(before))):
+        if not (is_text(name) and name != "" and is_text(status) and status != ""):
+            return NO_ANSWER
+        if before is None and status not in WITHOUT_AN_OLD_NAME:
+            return NO_ANSWER
+        if before is not None and not (is_text(before) and before != ""):
             return NO_ANSWER
         found.append((name, status, before))
     return tuple(found)
 
 
 def folder_row(data, _):
+    """An entry's name is a text that is not empty and its type one of FOLDER_TYPES. Anything else is no answer."""
     if not isinstance(data, list):
         return NO_ANSWER
     found = []
     for entry in data:
         name, kind_of_entry = field(entry, "name"), field(entry, "type")
-        if not (is_text(name) and is_text(kind_of_entry)):
+        if not (is_text(name) and name != "" and kind_of_entry in FOLDER_TYPES):
             return NO_ANSWER
         found.append((name, kind_of_entry))
     return tuple(found)
@@ -1330,8 +1343,11 @@ def judge_secret(name):
     the text) and the compiling from that same tree, so that nothing is parsed twice and the compiled pattern holds
     the secret only in the matcher's own form, with no text and no name. The secret is taken out of the environment as
     it is read, under both of its names, so that no later reader and no child can get it. After the function has
-    returned or raised, nothing alive holds the secret's text or a character of it: every name that held the text or
-    the tree is let go on every way out, the parser's own record of its input and of the groups' names is emptied
+    returned or raised, nothing that became alive during the call and is alive still holds the secret's text, a piece
+    of it, a character of it, or the other letter case of any of these, as text or as bytes; and no other process is
+    ever given any of it. What was alive before the call (the one text of every code point; the interpreter's own texts
+    of one character) is the same whatever the secret is, and says nothing of it. To that end every name that held the
+    text or the tree is let go on every way out, the parser's own record of its input and of the groups' names is emptied
     before the tree is handed on (the tree names groups by their numbers), and the cache of accepted characters does
     not outlive the call. Inside it a warning is an error and collecting of cycles is off, so that nothing Python could
     say about anything is printed while the secret is in hand; every exception ends in one of the secret's fixed
