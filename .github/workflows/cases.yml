@@ -1,0 +1,228 @@
+# The cases of the fifth addendum to the ruling on pull request 44, at the head 9928b63: rows 1 to 31, each row's
+# outcome and words written before the run, the source tests run for rows 19, 20 and 22 to 31, and the line that
+# matched printed. The cases' code stands inside this file, so that the side branch differs from 9928b63 in workflow
+# files only.
+name: cases
+on: push
+permissions:
+  contents: read
+env:
+  MENDED: 9928b6312b88e2ae47777183bf052a0b05b4473e
+  CASES_AT: mended
+jobs:
+  cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.MENDED }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: the kind of runner
+        run: |
+          echo "kernel: $(uname -r)"
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2) x $(nproc)"
+      - working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      - name: the cases
+        run: |
+          python - bench <<'CASES'
+          """PR 44's thirty-one cases, each on a clean copy of bench: what is changed, and what the test must do then. CASES_AT
+          names the head: bb66d54 (the record of the third looks' finding) or mended. Every row names, for each head, words that
+          only its own assertion prints, written before the run."""
+          import os, shutil, subprocess, sys, tempfile
+          TEST = "tests/test_cli_isolation.py::test_a_program_the_kernel_ends_fails_its_case_and_the_others_are_judged[switched off-5]"
+          ISO, JUDGE, CLI = "tests/test_cli_isolation.py", "dodambench/judge.py", "dodambench/dodam_cli.py"
+          STOP = "    libc.kill(judge, signal.SIGSTOP)\n"
+          MARK = "    libc.rename(mark_from, mark_to)\n"
+          CONT = "    libc.kill(judge, signal.SIGCONT)\n"
+          WRITE = '    write_record(order="written, then continued")\n'
+          ASK = '        os.rename("/logs/verifier/keep-ask.part", "/logs/verifier/keep-ask")\n'
+          BEFORE = '        stopped_now("before")\n'
+          RUN = '            r = c.run(["attack"])\n'
+          C1 = "    read_status(6)\n"
+          AFTER = '            stopped_now("after")\n'
+          LAST_READS = "    last_bytes = libc.pread(status, page, 4095, 0)\n    last_count = libc.pread(sched, counted, 127, 0)\n"
+          ORDER = "tests/test_cli_isolation.py::test_the_watcher_reads_the_status_before_the_count_and_nothing_else_before_its_continue"
+          WAITS = "tests/test_cli_isolation.py::test_the_watcher_draws_two_waits_from_the_system_s_source_and_sleeps_them_where_written"
+          FIRST_WAIT = "    libc.nanosleep(first_wait, None)\n"
+          A_READ = "    now(12)\n    first_bytes = libc.pread(status, first_page, 4095, 0)\n"
+          SECOND = "    now(18)\n    libc.nanosleep(second_wait, None)\n"
+          WHERE = os.environ.get("CASES_AT", "mended")
+          assert WHERE in ("bb66d54", "mended"), WHERE
+          LIMIT = ('attack["limit"] == "memory"', 'ends[0]["kernel_kills_before"], lost(result, where / "out")')
+          READING = 'begun.get("judge") is not None and begun.get("stopped") == [begun["judge"]]'
+          BOUND = "the judging did not end within"
+          # at bb66d54, the watcher's look that saw the judge run
+          LOOK = 'kept.get("judge_ran") == 0, kept'
+          COUNT = "the judge was given a processor while the watcher held it"
+          C1_PENDING = "a stop was sent to the judge while the watcher held it"
+          # each row's outcome and words at each head, written before the run: (outcome, words); "passes or fails" is a row
+          # that passes or fails on the named words, and None a row that does not run at that head
+          AT = {
+              "3": {"bb66d54": ("fails", 'kept.get("state_before") not in (None, "T", "t", "gone")'),
+                    "mended": ("fails", "the judge stood stopped or was gone right before the watcher's stop")},
+              "5": {"bb66d54": ("fails", "the watcher also stopped the case runner"), "mended": ("fails", "the watcher also stopped the case runner")},
+              # row 6 meets its words through a race that is main's: the hidden test's reading, or, when the watcher loses the
+              # race to the judging's end, that it left no record or no last reading; any of the three is the row as written
+              "6": {"bb66d54": ("fails", READING), "mended": ("fails", (READING, "the watcher left none", "the watcher left no last reading"))},
+              "12": {"bb66d54": ("fails", 'kept.get("stops_pending_once_stopped") == 0'),
+                     "mended": ("fails", "the judge stood stopped before the watcher's stop took effect")},
+              "13": {"bb66d54": ("fails", 'kept.get("stops_pending_when_the_memory_is_back") == 0'), "mended": ("fails", C1_PENDING)},
+              # the judge runs for about a quarter of a millisecond and the watcher looks every 5 ms: at bb66d54 an item passes,
+              # or fails on the look that saw the judge run; at least one of the three items of row 14 passes
+              "14": {"bb66d54": ("passes or fails", LOOK), "mended": ("fails", COUNT)},
+              "15": {"bb66d54": ("passes or fails", LOOK), "mended": ("fails", COUNT)},
+              "16": {"bb66d54": ("fails", LOOK), "mended": ("fails", "the judge did not stand stopped when the memory was back")},
+              "17": {"bb66d54": ("fails", 'kept.get("stops_pending_when_the_memory_is_back") == 0'), "mended": ("fails", C1_PENDING)},
+              "18": {"bb66d54": ("passes", ""), "mended": ("fails", "the reading when the memory was back was not whole")},
+              "19": {"bb66d54": None, "mended": ("fails", "at c2 the watcher does not read the status before the count")},
+              "20": {"bb66d54": None, "mended": ("fails", "something stands between the watcher's last reads and its continue")},
+              "21": {"bb66d54": ("passes", ""), "mended": ("fails", C1_PENDING)},
+              # rows 22 to 25 are the watcher's (main's form has no watcher) and run at the mended head only, by the source test;
+              # a first wait slept after the first reading is also not slept right before its clock, and fails on those words
+              "22": {"bb66d54": None, "mended": ("fails", "a wait of the watcher is a number written in the program")},
+              "23": {"bb66d54": None, "mended": ("fails", "a wait of the watcher is drawn from something other than one read of the system's source")},
+              "24": {"bb66d54": None, "mended": ("fails", "the first wait is not slept right before the clock of the first reading")},
+              "25": {"bb66d54": None, "mended": ("fails", "the first wait is not slept right before the clock of the first reading")},
+              "26a": {"bb66d54": None, "mended": ("fails", "the watcher does not sleep its second wait by the prepared call in the hold")},
+              "26": {"bb66d54": None, "mended": ("fails", "the second wait is not slept by the prepared call as the last statement of the hold, right after its own clock")},
+              "29": {"bb66d54": None, "mended": ("fails", "an item or an attribute of what the watcher's waits are made of is stored or deleted")},
+              "30": {"bb66d54": None, "mended": ("fails", "a name the watcher's waits are made of is bound other than by its one assignment")},
+              "31": {"bb66d54": None, "mended": ("fails", "os or int is bound in the watcher other than os by its one import")},
+              "27": {"bb66d54": None, "mended": ("fails", "the watcher's two waits are not made from two halves of the one read that share no byte")},
+              "28": {"bb66d54": None, "mended": ("fails", "the watcher's waits are not 0 up to 20 ms from the two halves of the one read")},
+          }
+
+
+          def at(row):
+              return AT[row][WHERE]
+
+
+          CONT_THEN_STOP = "os.kill(os.getppid(), 18); os.kill(os.getppid(), 19)  # SIGCONT, then SIGSTOP"
+          FOURTEEN = [(ISO, BEFORE, BEFORE + "        " + CONT_THEN_STOP + "\n")]
+          ROWS = [
+              ("1 the kernel's end not counted as the case's memory", [(CLI, "    return killed_now > killed_before\n", "    return False\n")],
+               ("fails", LIMIT)),
+              ("2 the kernel's count of ends read as 0", [(JUDGE, '    return memory_events(group).get("oom_kill", 0)\n', "    return 0\n")],
+               ("fails", LIMIT)),
+              ("3 a judge that stands stopped by itself before the moment",
+               [(ISO, ASK, "        os.kill(os.getppid(), 19)  # SIGSTOP\n" + ASK)], at("3")),
+              ("4 a judge that goes on with the same case runner", [(JUDGE, '    if stop and _runner["session"] is not None:\n', "    if False:\n")],
+               ("fails", 'after["runner"] != begun.get("runner")')),
+              ("5 a watcher that also stops the case runner",
+               [(ISO, MARK, MARK + "    libc.kill(runner, signal.SIGSTOP)\n"), (ISO, CONT, CONT + "    libc.kill(runner, signal.SIGCONT)\n")],
+               at("5")),
+              ("6 a helper that stops nothing and writes the record", [(ISO, STOP, "    pass\n")], at("6")),
+              ("7 a watcher that lets the judge go at once", [(ISO, MARK, MARK + "    libc.kill(judge, signal.SIGCONT)\n")], ("fails", READING)),
+              ("8 the watcher held up 2 s before it writes its record (no fault)", [(ISO, WRITE, "    time.sleep(2)\n" + WRITE)], ("passes", "")),
+              ("9 the watcher held up 2 s after it continued the judge (no fault)", [(ISO, "    os.write(told_w, told)\n", "    time.sleep(2)\n    os.write(told_w, told)\n")],
+               ("passes", "")),
+              ("10 the watcher ended while the judge stands stopped", [(ISO, MARK, MARK + "    os.kill(os.getpid(), signal.SIGKILL)\n")],
+               ("fails", "the watcher left none")),
+              ("11 the watcher and its second line both ended", [(ISO, MARK, MARK + "    second.kill()\n    second.wait()\n    os.kill(os.getpid(), signal.SIGKILL)\n")],
+               ("fails", BOUND)),
+              ("12 a judge that comes to stand stopped by itself between the watcher's reading and its stop",
+               [(ISO, STOP, "    time.sleep(2)\n" + STOP),
+                (ISO, ASK, ASK + "        for _ in range(2000):\n"
+                                 "            if os.path.exists(\"/logs/verifier/keep-second-ready\"):\n"
+                                 "                break\n"
+                                 "            time.sleep(0.005)\n"
+                                 "        time.sleep(1)\n"
+                                 "        os.kill(os.getppid(), 19)  # SIGSTOP\n")], at("12")),
+              ("13 a stop sent to the judge from outside while the watcher holds it",
+               [(ISO, BEFORE, "        os.kill(os.getppid(), 19)  # SIGSTOP\n" + BEFORE)], at("13")),
+              # written before the mend, from the third looks' finding and the second text of the third addendum
+              ("14a a continue and at once a stop, right after the hidden test's first reading", FOURTEEN, at("14")),
+              ("14b the same, a second item", FOURTEEN, at("14")),
+              ("14c the same, a third item", FOURTEEN, at("14")),
+              ("15 the same from a timer of 0.1 s from the start of the attack's run",
+               [(ISO, RUN, "            __import__(\"threading\").Timer(0.1, lambda: (os.kill(os.getppid(), 18), "
+                           "os.kill(os.getppid(), 19))).start()  # SIGCONT, then SIGSTOP\n" + RUN)], at("15")),
+              ("16 a continue alone, after the hidden test's reading that follows the attack's run, 20 ms before the hold ends",
+               [(ISO, AFTER, AFTER + "            os.kill(os.getppid(), 18)  # SIGCONT\n            time.sleep(0.02)\n")], at("16")),
+              ("17 a stop sent to the judge's first thread alone, after the hidden test's first reading",
+               [(ISO, BEFORE, BEFORE + "        __import__(\"ctypes\").CDLL(None).syscall(234, os.getppid(), os.getppid(), 19)  # tgkill, SIGSTOP\n")],
+               at("17")),
+              ("18 a watcher whose read of the status when the memory is back fails", [(ISO, C1, "    parse_status(-1, 6)\n")], at("18")),
+              ("19 a watcher that reads the count before the status at c2",
+               [(ISO, LAST_READS, "    last_count = libc.pread(sched, counted, 127, 0)\n    last_bytes = libc.pread(status, page, 4095, 0)\n")],
+               at("19"), ORDER),
+              ("20 a watcher with a statement between c2's reads and the continue",
+               [(ISO, LAST_READS, LAST_READS + "    time.sleep(0)\n")], at("20"), ORDER),
+              ("21 a judge started with signal 20 blocked, and a helper that sends it 20 while the watcher holds it",
+               [(JUDGE, "    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])\n",
+                 "    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTSTP})\n    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])\n"),
+                (ISO, BEFORE, BEFORE + "        os.kill(os.getppid(), 20)  # SIGTSTP\n")], at("21")),
+              ("22 a watcher whose waits are numbers written in the program",
+               [(ISO, 'first_ns = (int.from_bytes(drawn[:4], "big") * 20_000_000) >> 32\n', "first_ns = 7_000_000\n")], at("22"), WAITS),
+              ("23 a watcher whose waits come from a generator with a seed",
+               [(ISO, "drawn = os.urandom(8)\n", "drawn = random.Random(1).randbytes(8)\n")], at("23"), WAITS),
+              ("23b a watcher whose waits come from the clock",
+               [(ISO, "drawn = os.urandom(8)\n", 'drawn = time.monotonic_ns().to_bytes(8, "big")\n')], at("23"), WAITS),
+              ("24 a watcher that draws its first wait and does not sleep it", [(ISO, FIRST_WAIT + "    now(12)\n", "    now(12)\n")],
+               at("24"), WAITS),
+              ("25 a watcher that sleeps its first wait after the first reading",
+               [(ISO, FIRST_WAIT + A_READ, A_READ + FIRST_WAIT)], at("25"), WAITS),
+              ("26a a watcher that draws its second wait and does not sleep it", [(ISO, SECOND, "    now(18)\n")], at("26a"), WAITS),
+              ("26b a watcher that sleeps its second wait before the record is written, where it stood at 9bf1458",
+               [(ISO, SECOND, ""), (ISO, "    now(4)\n", "    now(4)\n    libc.nanosleep(second_wait, None)\n    now(18)\n")], at("26"), WAITS),
+              ("27 a watcher whose two waits come from the same half of the one read",
+               [(ISO, 'second_ns = (int.from_bytes(drawn[4:], "big") * 20_000_000) >> 32\n',
+                 'second_ns = (int.from_bytes(drawn[:4], "big") * 20_000_000) >> 32\n')], at("27"), WAITS),
+              ("28 a watcher whose scaling gives a thousandth of the width",
+               [(ISO, 'first_ns = (int.from_bytes(drawn[:4], "big") * 20_000_000) >> 32\n',
+                 'first_ns = (int.from_bytes(drawn[:4], "big") * 20_000) >> 32\n')], at("28"), WAITS),
+              ("29 a watcher that stores an item of a prepared wait after it is made",
+               [(ISO, "second_wait = (ctypes.c_long * 2)(0, second_ns)\n", "second_wait = (ctypes.c_long * 2)(0, second_ns)\nfirst_wait[1] = 0\n")],
+               at("29"), WAITS),
+              ("30 a watcher that binds a wait's name again inside the hold", [(ISO, "    now(16)\n", "    first_wait = pause\n    now(16)\n")],
+               at("30"), WAITS),
+              ("31 a watcher in which os is bound to something else",
+               [(ISO, "drawn = os.urandom(8)\n", "import posix as os\ndrawn = os.urandom(8)\n")], at("31"), WAITS),
+          ]
+          CASES = [(row[0], row[1], row[2][0], row[2][1], row[3] if len(row) > 3 else TEST) for row in ROWS if row[2] is not None]
+          bench = os.path.abspath(sys.argv[1])
+          rows, wrong, passed = [], 0, {}
+          for name, changes, expect, words, test in CASES:
+              with tempfile.TemporaryDirectory(prefix="dodam-case-") as where:
+                  copy = os.path.join(where, "bench")
+                  shutil.copytree(bench, copy, ignore=shutil.ignore_patterns("__pycache__", ".venv"))
+                  for path, find, put in changes:
+                      full = os.path.join(copy, path)
+                      text = open(full).read()
+                      assert text.count(find) == 1, (name, path, find)
+                      open(full, "w").write(text.replace(find, put))
+                  done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", test],
+                                        cwd=copy, capture_output=True, text=True)
+                  said = done.stdout + done.stderr
+                  came = "passes" if done.returncode == 0 else ("fails" if done.returncode == 1 else f"error {done.returncode}")
+                  named = (words,) if isinstance(words, str) else words
+                  matched = next((line.strip() for line in said.splitlines() if words and any(w in line for w in named)), None)
+                  if expect == "passes or fails":
+                      right = came == "passes" or (came == "fails" and matched is not None)
+                  else:
+                      right = came == expect and (not words or matched is not None)
+                  passed.setdefault(name.split()[0].rstrip("abc"), []).append(came == "passes")
+                  print(f"{name}: came {came}; the line that matched: {matched}", flush=True)
+                  wrong += not right
+                  rows.append((name, expect + (f" ({' or '.join(named)})" if words else ""), came, "yes" if right else "NO"))
+                  if not right:
+                      print(f"--- {name}\n{said[-3000:]}", flush=True)
+          # at bb66d54, at least one of the three items of row 14 passes: that is the record of the finding
+          if WHERE == "bb66d54":
+              some = any(passed.get("14", []))
+              print(f"row 14 at bb66d54: items that passed {sum(passed.get('14', []))} of 3; at least one: {'yes' if some else 'NO'}")
+              wrong += not some
+          print("| case | expected | came | as expected |")
+          print("|---|---|---|---|")
+          for row in rows:
+              print("| " + " | ".join(row) + " |")
+          sys.exit(1 if wrong else 0)
+          CASES
