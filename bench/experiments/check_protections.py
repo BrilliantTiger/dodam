@@ -13,7 +13,15 @@ nothing. A second line whose tests fail without it is no second line, and the ch
 
     python experiments/check_protections.py            # every protection
     python experiments/check_protections.py "memory"   # only those whose description holds the word
+    python experiments/check_protections.py --part 2/3   # the second of three parts of the list
     python experiments/check_protections.py --second-lines   # every second line against the judge's tests
+
+The automatic check runs the list in parts, each on a machine of its own, at the same time. An entry's part is the
+SHA-256 of the UTF-8 of its first named test, as written, read as one big-endian number, modulo the number of parts:
+the remainder 0 is part 1. So entries that start with the same test stay together, an entry keeps its part when
+others come in, and a new entry adds its time to one part only. Every part first runs, with nothing taken out,
+exactly the tests its own entries name; where they do not pass, it pins nothing and fails. A part takes no words to
+choose by and is never mixed with the second lines; a part that holds no entry fails.
 
 A second line is checked against more than the tests its entry names: with "--second-lines", every
 second line is taken out in turn and all the tests of the judge and of the vetting tool that need no
@@ -25,7 +33,9 @@ those tests are skipped, which the check reports as a protection it could not ch
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +46,10 @@ from pathlib import Path
 
 BENCH = Path(__file__).resolve().parents[1]
 HANGS = 900   # seconds after which the tests of one variant are ended; a variant must not hang the check
+# Seconds after which the run of the named tests with nothing taken out is ended. The whole list's run took up to
+# 1,028 s on a runner, and a head whose tests were slower took the job 1.42 times as long; the job's limit is at
+# least half a minute of set-up, this bound and five minutes more, so that a hang here ends in the tool's own words.
+UNBROKEN_HANGS = 1680
 SKIP = shutil.ignore_patterns("__pycache__", ".pytest_cache", ".venv", ".harbor-venv", "vet-out", "*.pyc")
 
 
@@ -175,30 +189,115 @@ def second_lines() -> int:
     return 1 if bad or not results else 0
 
 
+def part_of(protection: dict, parts: int) -> int:
+    """The part, counted from 1, of `parts` that an entry runs in: the SHA-256 of the UTF-8 of its first named test,
+    read as one big-endian number, modulo `parts`."""
+    digest = hashlib.sha256(protection["tests"][0].encode("utf-8")).digest()
+    return int.from_bytes(digest, "big") % parts + 1
+
+
+class Refused(Exception):
+    """A way of asking the tool does not take; the message says which."""
+
+
+PART = re.compile(r"(0|[1-9][0-9]*)/(0|[1-9][0-9]*)")
+
+
+def arguments(argv: list[str]) -> tuple[str, object]:
+    """What is asked: ("second lines", None), ("part", (k, n)) or ("words", the words to choose by)."""
+    part, second, words, at = None, False, [], 0
+    while at < len(argv):
+        given = argv[at]
+        if given == "--part":
+            if part is not None:
+                raise Refused("--part is given once")
+            if at + 1 == len(argv):
+                raise Refused("--part needs a part, written k/N, such as 2/3")
+            part, at = argv[at + 1], at + 2
+            continue
+        if given == "--second-lines":
+            second = True
+        elif given.startswith("--"):
+            raise Refused(f"unknown flag: {given!r}")
+        else:
+            words.append(given)
+        at += 1
+    if part is None:
+        if second and words:
+            raise Refused(f"--second-lines takes nothing more: {words[0]!r}")
+        return ("second lines", None) if second else ("words", words)
+    if second:
+        raise Refused("--part and --second-lines are two different checks: give one of them")
+    if words:
+        raise Refused(f"--part chooses the entries by itself and takes no words to choose by: {words[0]!r}")
+    found = PART.fullmatch(part)
+    if not found:
+        raise Refused(f"--part takes k/N, two whole numbers without leading zeros, such as 2/3, not {part!r}")
+    k, n = int(found.group(1)), int(found.group(2))
+    if n < 1:
+        raise Refused(f"--part k/N needs at least one part, and N is 0 in {part!r}")
+    if k < 1:
+        raise Refused(f"--part k/N counts the parts from 1, and k is 0 in {part!r}")
+    if k > n:
+        raise Refused(f"--part k/N has no part above N, and k is above N in {part!r}")
+    return "part", (k, n)
+
+
 def main(argv: list[str]) -> int:
-    if argv == ["--second-lines"]:
+    try:
+        asked, value = arguments(argv)
+    except Refused as refusal:
+        print(refusal, file=sys.stderr, flush=True)
+        return 2
+    if asked == "second lines":
         return second_lines()
-    chosen = [p for p in protections() if not argv or any(word.lower() in p["what"].lower() for word in argv)]
+    listed = protections()
+    said = {}
+    if asked == "part":
+        k, n = value
+        chosen = [p for p in listed if part_of(p, n) == k]
+        said = {"part": f"{k}/{n}", "list": len(listed)}
+        if not chosen:
+            print(f"part {k}/{n} holds no entry of the list of {len(listed)}: nothing is checked", file=sys.stderr, flush=True)
+            return 1
+        print(f"part {k}/{n}: {len(chosen)} of the {len(listed)} entries of the list", file=sys.stderr, flush=True)
+    else:
+        chosen = [p for p in listed if not value or any(word.lower() in p["what"].lower() for word in value)]
     # a test that fails as the code is would seem to pin anything: first they must all pass unbroken
     named = sorted({test for p in chosen for test in p["tests"]})
-    whole = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *named], cwd=BENCH,
-                           capture_output=True, text=True)
+    started = time.monotonic()
+    try:
+        whole = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *named], cwd=BENCH,
+                               capture_output=True, text=True, timeout=UNBROKEN_HANGS)
+    except subprocess.TimeoutExpired as late:
+        so_far = late.output or b""
+        print(so_far.decode("utf-8", "replace")[-20000:] if isinstance(so_far, bytes) else so_far[-20000:],
+              file=sys.stderr, flush=True)
+        print(json.dumps({**said, "protections": len(chosen), "pinned": 0,
+                          "not_pinned": [{"what": f"the tests the entries name did not end within {UNBROKEN_HANGS} s "
+                                                  "with every protection in place", "tests": len(named)}],
+                          "seconds": {"unbroken": UNBROKEN_HANGS}}, indent=1))
+        return 1
+    unbroken = round(time.monotonic() - started, 1)
+    print(f"{'nothing taken out':22}  {unbroken:6.1f}s  {len(named)} tests", file=sys.stderr, flush=True)
     if whole.returncode != 0:
         # what failed is what the tests say, so it is shown as they say it
         print(whole.stdout[-20000:], file=sys.stderr, flush=True)
         last = whole.stdout.strip().splitlines()[-1] if whole.stdout.strip() else whole.stderr.strip()[-200:]
-        print(json.dumps({"protections": len(chosen), "pinned": 0,
-                          "not_pinned": [{"what": "the tests do not pass with every protection in place", "pytest": last}]},
-                         indent=1))
+        print(json.dumps({**said, "protections": len(chosen), "pinned": 0,
+                          "not_pinned": [{"what": "the tests do not pass with every protection in place", "pytest": last}],
+                          "seconds": {"unbroken": unbroken}}, indent=1))
         return 1
     results = []
+    started = time.monotonic()
     for protection in chosen:
         result = check(protection)
         results.append(result)
         print(f"{result['verdict']:22}  {result['seconds']:6.1f}s  {result['what']}", file=sys.stderr, flush=True)
     bad = [r for r in results if r["verdict"] not in ("pinned", "second line")]
-    print(json.dumps({"protections": len(results), "pinned": sum(r["verdict"] == "pinned" for r in results),
-                      "second_line": sum(r["verdict"] == "second line" for r in results), "not_pinned": bad}, indent=1))
+    print(json.dumps({**said, "protections": len(results), "pinned": sum(r["verdict"] == "pinned" for r in results),
+                      "second_line": sum(r["verdict"] == "second line" for r in results), "not_pinned": bad,
+                      "seconds": {"unbroken": unbroken, "variants": round(time.monotonic() - started, 1)}}, indent=1))
     return 1 if bad or not results else 0
 
 
