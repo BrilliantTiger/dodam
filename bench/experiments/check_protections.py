@@ -205,23 +205,21 @@ PART = re.compile(r"(0|[1-9][0-9]*)/(0|[1-9][0-9]*)")
 
 def arguments(argv: list[str]) -> tuple[str, object]:
     """What is asked: ("second lines", None), ("part", (k, n)) or ("words", the words to choose by)."""
-    part, second, words, at = None, False, [], 0
-    while at < len(argv):
-        given = argv[at]
-        if given == "--part":
+    part, second, words = None, False, []
+    given = iter(argv)
+    for one in given:
+        if one == "--part":
             if part is not None:
                 raise Refused("--part is given once")
-            if at + 1 == len(argv):
+            part = next(given, None)   # the part is the argument after the flag, whatever it looks like
+            if part is None:
                 raise Refused("--part needs a part, written k/N, such as 2/3")
-            part, at = argv[at + 1], at + 2
-            continue
-        if given == "--second-lines":
+        elif one == "--second-lines":
             second = True
-        elif given.startswith("--"):
-            raise Refused(f"unknown flag: {given!r}")
+        elif one.startswith("--"):
+            raise Refused(f"unknown flag: {one!r}")
         else:
-            words.append(given)
-        at += 1
+            words.append(one)
     if part is None:
         if second and words:
             raise Refused(f"--second-lines takes nothing more: {words[0]!r}")
