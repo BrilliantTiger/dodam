@@ -45,7 +45,8 @@ if not getattr(_timed_cli.Case.run, "timed", False):
                 with open(RUNS_FILE, "a", encoding="utf-8") as _runs:
                     _runs.write(json.dumps({"case": str(self._key), "spent": _timed_cli._spent.get(self._key, 0.0),
                                             "limit": self._limits["timeout_sec"],
-                                            "ended_by_time": getattr(result, "limit", None) == "time"}) + "\\n")
+                                            "ended_by_time": getattr(result, "limit", None) == "time",
+                                            "ended_for_memory": getattr(result, "limit", None) == "memory"}) + "\\n")
             except (OSError, KeyError, AttributeError):
                 pass
     _timed_run.timed = True
@@ -53,21 +54,29 @@ if not getattr(_timed_cli.Case.run, "timed", False):
 '''
 
 
-def note_cases_time(runs: Path) -> None:
+def note_cases_time(runs: Path, wait_after_memory: float = 0.0) -> None:
     """Of the cases the judged tests ran, the one nearest its time limit: what it spent against that limit. A case
-    that a run of it was ended for time is left out: its test makes it run into its limit on purpose."""
+    that a run of it was ended for time is left out: its test makes it run into its limit on purpose. A run ended for
+    memory may wait a fixed time of the program's own before it is gone (the patient program's 8 seconds): that wait
+    is where an idle machine stands, and the line says it ("from")."""
     if not runs.is_file():
         return
-    spent, ended = {}, set()
+    spent, ended, waits = {}, set(), {}
     for line in runs.read_text(encoding="utf-8").splitlines():
         run = json.loads(line)
         spent[run["case"]] = (max(run["spent"], spent.get(run["case"], (0.0, 0))[0]), float(run["limit"]))
         if run.get("ended_by_time"):
             ended.add(run["case"])
-    spent = {case: pair for case, pair in spent.items() if case not in ended}
-    if spent:
-        case_spent, limit = max(spent.values(), key=lambda pair: pair[0] / pair[1])
-        note_room(f"seconds a case spent of its time limit (the nearest of {len(spent)})", case_spent, f"< {limit:g}")
+        if run.get("ended_for_memory"):
+            waits[run["case"]] = waits.get(run["case"], 0.0) + wait_after_memory
+    figures = {case: (used, limit, waits.get(case, 0.0)) for case, (used, limit) in spent.items()
+               if case not in ended and waits.get(case, 0.0) < limit}
+    if figures:
+        used, limit, start = max(figures.values(), key=lambda f: max(f[0] - f[2], 0) / (f[1] - f[2]))
+        line = f"< {limit:g}" + (f" (from {start:g})" if start else "")
+        note_room(f"seconds a case spent of its time limit (the nearest of {len(figures)})", used, line)
+
+
 LIMITS = {"CASE_TIMEOUT_SEC": "2", "CASE_MEMORY_MB": "256", "CASE_OUTPUT_KB": "64", "CASE_PROCESSES": "8",
           "CASE_DISK_MB": "8"}
 
@@ -79,7 +88,8 @@ def lang_env(**changes: str) -> dict[str, str]:
     return env
 
 
-def judge_program(tmp_path: Path, program: str, tests: dict[str, str], step: str = "build", **changes: str) -> dict:
+def judge_program(tmp_path: Path, program: str, tests: dict[str, str], step: str = "build", *,
+                  wait_after_memory: float = 0.0, **changes: str) -> dict:
     """Judge a Python program with hidden tests given as {"<kind>/<file>@<step>": source}."""
     app, tests_dir = tmp_path / "app", tmp_path / "tests"
     app.mkdir()
@@ -98,7 +108,7 @@ def judge_program(tmp_path: Path, program: str, tests: dict[str, str], step: str
     try:
         return judge(tests_dir, app, step, tmp_path / "out", lang_env=lang_env(**changes), **unseparated(judge))
     finally:
-        note_cases_time(tmp_path / "timed-runs.jsonl")
+        note_cases_time(tmp_path / "timed-runs.jsonl", wait_after_memory)
 
 
 def judge_command(tmp_path: Path, program: str, tests: dict[str, str], asked: bool = True,
@@ -1556,11 +1566,12 @@ def test_measured():
             if LOSE_NOTE:
                 # the note of this case cannot be written: where it should go stands a folder
                 c._cfg = {**c._cfg, "records_file": str(group)}
-            run_seconds = [c.run([SOLUTION]).seconds for _ in range(RUNS - 1)]
+            done = [c.run([SOLUTION]) for _ in range(RUNS - 1)]
             r = c.run([SOLUTION])
-            run_seconds.append(r.seconds)
+            done.append(r)
             with real_open(SEEN, "w") as f:
-                json.dump({"limit": r.limit, "out": r.out, "lowest": c.measured.get("lowest"), "run_seconds": run_seconds,
+                json.dump({"limit": r.limit, "out": r.out, "lowest": c.measured.get("lowest"),
+                           "run_seconds": [run.seconds for run in done], "run_limits": [run.limit for run in done],
                            "tries": reads["try"], "run_tries": reads["tries_of"].get(RUNS - 1, 0),
                            "late": c.measured.get("late"),
                            "undecided": c.measured.get("undecided"),
@@ -1719,13 +1730,16 @@ def judge_measured(tmp_path: Path, way_code: str, solution: str = "right", test:
     # each run of the solution sleeps 0.6 seconds: a case of several runs gets 2 seconds for each, so that
     # starting its runs on a busy machine does not end it for time
     result = judge_program(tmp_path, SOLUTIONS, {FILES_OF[test]: source}, CASE_MEMORY_MB=memory_mb,
-                           CASE_TIMEOUT_SEC=str((12 if patient else 2) * runs))
+                           CASE_TIMEOUT_SEC=str((12 if patient else 2) * runs), wait_after_memory=8.0 if patient else 0.0)
     assert seen.is_file(), message(result, "test_measured")
     measured = json.loads(seen.read_text())
     if patient:
         # the patient program ends when the judge has read the container ENOUGH times in its run, or after 8 seconds:
-        # its room is what its longest run left of those 8 seconds
-        note_room("seconds of the longest run of the patient program", max(measured["run_seconds"]), "< 8")
+        # a run that was not ended for memory races those 8 seconds, and its room is what its longest such run left;
+        # a run ended for memory waits out the 8 seconds whatever the machine, which the case's time figure counts
+        racing = [s for s, limit in zip(measured["run_seconds"], measured["run_limits"]) if limit != "memory"]
+        if racing:
+            note_room("seconds of the longest run of the patient program not ended for memory", max(racing), "< 8")
     return result, measured
 
 
