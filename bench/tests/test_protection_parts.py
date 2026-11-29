@@ -154,8 +154,8 @@ def test_a_part_whose_tests_do_not_pass_with_nothing_taken_out_pins_nothing_and_
     assert check.main(["--part", "2/3"]) == 1
     assert runs.checked == []
     said = json.loads(capsys.readouterr().out)
-    assert said["pinned"] == 0 and said["part"] == "2/3"
-    assert said["not_pinned"][0]["what"] == "the tests do not pass with every protection in place"
+    assert (said.get("pinned"), said.get("part")) == (0, "2/3")
+    assert [bad.get("what") for bad in said.get("not_pinned", [])] == ["the tests do not pass with every protection in place"]
 
 
 def test_each_part_says_which_part_it_is_how_many_entries_it_ran_how_many_the_list_has_and_its_seconds(monkeypatch, capsys):
@@ -163,10 +163,10 @@ def test_each_part_says_which_part_it_is_how_many_entries_it_ran_how_many_the_li
     Runs(check, monkeypatch, EXAMPLES)
     assert check.main(["--part", "3/3"]) == 0
     said = json.loads(capsys.readouterr().out)
-    assert (said["part"], said["protections"], said["list"], said["pinned"]) == ("3/3", 2, 8, 2)
-    assert said["not_pinned"] == []
-    assert set(said["seconds"]) == {"unbroken", "variants"}
-    assert all(isinstance(value, (int, float)) and value >= 0 for value in said["seconds"].values())
+    assert [said.get(key) for key in ("part", "protections", "list", "pinned", "not_pinned")] == ["3/3", 2, 8, 2, []]
+    seconds = said.get("seconds")
+    assert isinstance(seconds, dict) and set(seconds) == {"unbroken", "variants"}, said
+    assert all(isinstance(value, (int, float)) and value >= 0 for value in seconds.values())
 
 
 REFUSED = [
@@ -200,7 +200,7 @@ def test_a_wrong_way_of_asking_is_refused_in_its_own_words_and_nothing_runs(monk
     monkeypatch.setattr(check, "second_lines", lambda: pytest.fail("the second lines were checked"))
     assert check.main(argv) == 2
     out = capsys.readouterr()
-    assert out.err.strip().splitlines()[-1] == said
+    assert (out.err.strip().splitlines() or [""])[-1] == said
     assert out.out == ""
     assert runs.unbroken == [] and runs.checked == []
 
@@ -213,7 +213,7 @@ def test_a_part_that_holds_no_entry_fails_and_runs_nothing(monkeypatch, capsys):
         assert check.main(["--part", part]) == 1, part
         assert runs.unbroken == [] and runs.checked == []
         out = capsys.readouterr()
-        assert out.err.strip().splitlines()[-1] == f"part {part} holds no entry of the list of 1: nothing is checked"
+        assert (out.err.strip().splitlines() or [""])[-1] == f"part {part} holds no entry of the list of 1: nothing is checked"
     runs = Runs(check, monkeypatch, [EXAMPLES[1]])
     assert check.main(["--part", "2/2"]) == 0 and runs.checked == ["two"]
 
@@ -295,8 +295,9 @@ def test_the_run_with_nothing_taken_out_is_given_up_at_its_bound_though_a_descen
     assert took < BOUND + MARGIN, f"the tool came back after {took:.1f} s for a bound of {BOUND} s"
     assert code == 1
     said = json.loads(capsys.readouterr().out)
-    assert said["pinned"] == 0
-    assert said["not_pinned"][0]["what"] == f"the tests the entries name did not end within {BOUND} s with every protection in place"
+    assert said.get("pinned") == 0
+    assert [bad.get("what") for bad in said.get("not_pinned", [])] == [
+        f"the tests the entries name did not end within {BOUND} s with every protection in place"]
 
 
 def test_a_variant_whose_test_leaves_a_descendant_holding_the_output_is_given_up_at_its_bound(holding_bench, monkeypatch):
