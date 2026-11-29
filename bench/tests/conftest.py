@@ -1,3 +1,5 @@
+import hashlib
+import re
 import textwrap
 from pathlib import Path
 
@@ -11,6 +13,46 @@ def note_figures(what: str, **figures: float) -> None:
     """Keep the figures a test measured. They are printed when the run ends, also when every test
     passed, so that a run that is green still shows how close it came."""
     FIGURES.append(f"{what}: " + ", ".join(f"{name} {value:.2f}" for name, value in figures.items()))
+
+
+SHARE = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
+
+
+def pytest_addoption(parser) -> None:
+    parser.addoption("--share", default=None, metavar="k/N",
+                     help="run only the tests of share k of N: a test's share is the SHA-256 of the UTF-8 of its node "
+                          "id, read as one big-endian number, modulo N, and the remainder 0 is share 1")
+
+
+def share_asked(config) -> tuple[int, int] | None:
+    value = config.getoption("--share")
+    if value is None:
+        return None
+    found = SHARE.fullmatch(value)
+    if not found:
+        raise pytest.UsageError(f"--share takes k/N, two whole numbers from 1 without leading zeros, such as 1/2, not {value!r}")
+    k, n = int(found.group(1)), int(found.group(2))
+    if k > n:
+        raise pytest.UsageError(f"--share k/N has no share above N, and k is above N in {value!r}")
+    return k, n
+
+
+def pytest_configure(config) -> None:
+    share_asked(config)   # a malformed share is refused before anything is collected
+
+
+def pytest_collection_modifyitems(config, items) -> None:
+    asked = share_asked(config)
+    if asked is None:
+        return
+    k, n = asked
+    kept, dropped = [], []
+    for item in items:
+        share = int.from_bytes(hashlib.sha256(item.nodeid.encode("utf-8")).digest(), "big") % n + 1
+        (kept if share == k else dropped).append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
 
 
 def pytest_terminal_summary(terminalreporter) -> None:
