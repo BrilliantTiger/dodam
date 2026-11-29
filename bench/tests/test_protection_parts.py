@@ -380,7 +380,7 @@ def test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part():
     n = len(legs)
     assert n >= 2 and legs == [f"{k}/{n}" for k in range(1, n + 1)]
     # four: with three, the second part was the longest job of a run of the automatic check (1,160 s against the
-    # attacks' 1,040 s); with four, the longest part took 891 s
+    # attacks' 1,040 s); with four, no part was the longest job of a run
     assert legs == ["1/4", "2/4", "3/4", "4/4"]
     assert "    runs-on: ubuntu-24.04\n" in block
     assert "    strategy:\n      fail-fast: false\n      matrix:\n        part:\n" in block
@@ -395,6 +395,42 @@ def test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part():
     assert limit * 60 >= 30 + 1680 + 300
     # the image the container tests need is built in every leg
     assert "run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .\n" in block
+
+
+def test_the_parts_job_is_exactly_this_text():
+    """The whole text of the parts job, written out: its legs, its settings and its steps. A leg left out of the
+    matrix in any way (an exclusion, a condition on a step), or a step whose failure does not fail its leg, would leave
+    that part's entries unchecked while every job is green; any change of this job is a change of this test."""
+    assert job_block("protection-parts") == (
+        '    runs-on: ubuntu-24.04\n'
+        '    timeout-minutes: 35\n'
+        '    strategy:\n'
+        '      fail-fast: false\n'
+        '      matrix:\n'
+        '        part:\n'
+        '          - 1/4\n'
+        '          - 2/4\n'
+        '          - 3/4\n'
+        '          - 4/4\n'
+        '    steps:\n'
+        '      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n'
+        '        with:\n'
+        '          persist-credentials: false\n'
+        '      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n'
+        '        with:\n'
+        '          python-version: "3.13"\n'
+        "      - name: Install the judge's pinned packages\n"
+        '        working-directory: bench\n'
+        '        run: |\n'
+        '          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt\n'
+        '      - name: Build the Python language image\n'
+        '        working-directory: bench/images\n'
+        '        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .\n'
+        '      - name: Break each protection of this part and see a test fail\n'
+        '        working-directory: bench\n'
+        '        run: python experiments/check_protections.py --part ${{ matrix.part }}\n'
+        '\n'
+    ), job_block("protection-parts")
 
 
 def test_the_job_main_requires_needs_every_part_runs_always_and_passes_only_when_they_passed():
