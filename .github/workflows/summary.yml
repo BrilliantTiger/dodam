@@ -1,0 +1,344 @@
+name: summary of the measurement
+# The summary of the measurement that decides, of the ruling on pull request 44 (run 46212466503), run on the runners by
+# itself over the 49 logs of its wave jobs, by the seventh addendum's 5: the script written before that run, checked by
+# its sha256, over the 49 logs, each fetched and checked by its sha256; then what the script does not print, read after
+# the run. On a side branch only.
+on: push
+permissions:
+  contents: read
+  actions: read
+jobs:
+  summary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MEASUREMENT: "46212466503"
+    steps:
+      - name: the script written before the run, over the 49 logs of the measurement
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p logs
+          cat > summary.py <<'SUMMARY'
+          """The summary of the measurement that decides, over every turn of every job of the run, from the jobs' logs, by the
+          fifth addendum's 6, every bound written here before the run: the tenths of each wait and the share of turns whose two
+          waits fall into the same tenth; the smallest, the median and the largest of each wait's (slept - drawn); the turns out
+          of the ordinary, (A), (B) and (C); and the slack. The step fails after everything is printed when one is not met."""
+          import math
+          import re
+          import statistics
+          import sys
+
+          LABEL = "(seconds; _us microseconds; _ns nanoseconds): "
+          turns = []
+          markers = 0
+          run_seconds, clouds, no_program = [], {}, 0
+          for path in sys.argv[1:]:
+              run = None
+              seen = set()
+              for line in open(path, errors="replace"):
+                  line = re.sub(r"^\S+Z ", "", line.rstrip("\n"))
+                  cloud = re.match(r"Cloud: (\S+)$", line)
+                  if cloud and path not in clouds:
+                      clouds[path] = cloud.group(1)
+                  took = re.match(r"run \d+: exit \d+, ([0-9.]+) s,", line)
+                  if took:
+                      run_seconds.append(float(took.group(1)))
+                  if run is not None and line not in seen and line.startswith("the watcher, ") \
+                          and line.endswith(": the kernel ended the case runner (no program run)"):
+                      no_program += 1
+                  marker = re.match(r"=== figures of run (\d+)$", line)
+                  if marker:
+                      run, seen = (path, int(marker.group(1))), set()
+                      markers += 1
+                      continue
+                  if run is None or line in seen or not (line.startswith("the watcher, ") and LABEL in line):
+                      continue
+                  seen.add(line)
+                  figures = {name: float(value) for name, value in
+                             (pair.rsplit(" ", 1) for pair in line.split(LABEL, 1)[1].split(", "))}
+                  figures["run"], figures["program"] = run, "the second line held up" not in line
+                  turns.append(figures)
+          n = len(turns)
+          runs = sorted({t["run"] for t in turns})
+          # a run holds nine turns: the program test's eight (five and three) and the held-up test's one
+          print(f"turns: {n}, in {len(runs)} runs with figures, of {markers} runs; turns lost: {markers * 9 - n}")
+          by_cloud = {}
+          for path, cloud in clouds.items():
+              by_cloud[cloud] = by_cloud.get(cloud, 0) + 20
+          print("runs by cloud (20 a job): " + ", ".join(f"{cloud} {count}" for cloud, count in sorted(by_cloud.items())))
+          if run_seconds:
+              print(f"a run's seconds: smallest {min(run_seconds):.1f}, median {statistics.median(run_seconds):.1f}, "
+                    f"largest {max(run_seconds):.1f}")
+          print(f"turns in which the kernel ended the case runner (no program run): {no_program}")
+          if n == 0:
+              print("no turn's figures were found")
+              sys.exit(1)
+          wrong = []
+          if markers * 9 != n or markers < 980:
+              wrong.append("the turns read are not nine for every one of the run's 980 runs or more")
+          low, high = 0.1 - 4.7 * math.sqrt(0.09 / n), 0.1 + 4.7 * math.sqrt(0.09 / n)
+          print(f"each tenth is to hold between {low:.4f} and {high:.4f} of the turns")
+
+
+          def tenth(us):
+              return min(int(us // 2000), 9)
+
+
+          for wait in ("first_wait", "second_wait"):
+              counts = [0] * 10
+              for t in turns:
+                  counts[tenth(t[f"{wait}_drawn_us"])] += 1
+              shares = [c / n for c in counts]
+              print(f"{wait}, the tenths of the times drawn: " + ", ".join(f"{s:.4f}" for s in shares))
+              if not all(low <= s <= high for s in shares):
+                  wrong.append(f"a tenth of {wait} lies outside the bounds")
+          same = sum(tenth(t["first_wait_drawn_us"]) == tenth(t["second_wait_drawn_us"]) for t in turns) / n
+          print(f"turns whose two waits fall into the same tenth: {same:.4f}")
+          if not low <= same <= high:
+              wrong.append("the share of turns with both waits in one tenth lies outside the bounds")
+          over = {}
+          for wait in ("first_wait", "second_wait"):
+              over[wait] = [t[f"{wait}_slept_us"] - t[f"{wait}_drawn_us"] for t in turns]
+              print(f"{wait}, slept - drawn, in microseconds: smallest {min(over[wait]):.2f}, median "
+                    f"{statistics.median(over[wait]):.2f}, largest {max(over[wait]):.2f}")
+              # the figures are printed to a hundredth of a microsecond, each rounded on its own; T2 holds it in whole ns
+              if min(over[wait]) < -0.01:
+                  wrong.append(f"{wait} was slept for less than drawn")
+          STRETCHES = {"first": ("first_wait", "first_reading_to_the_count_us"), "second": ("second_wait", "last_reading_to_the_continue_us")}
+          for k, t in enumerate(turns):
+              t["out"] = any(t[f"{w}_slept_us"] - t[f"{w}_drawn_us"] > 2000 for w in ("first_wait", "second_wait")) \
+                  or any(t[clock] > 2000 for _, clock in STRETCHES.values())
+          outs = [t for t in turns if t["out"]]
+          allowed = math.floor(0.005 * n)
+          print(f"(A) turns out of the ordinary, counted by the nine turns of a run: {len(outs)} of {n}; at most {allowed}")
+          for t in outs:
+              above = [name for name, value in (("first wait over", t["first_wait_slept_us"] - t["first_wait_drawn_us"]),
+                                                ("second wait over", t["second_wait_slept_us"] - t["second_wait_drawn_us"]),
+                                                ("first stretch", t["first_reading_to_the_count_us"]),
+                                                ("second stretch", t["last_reading_to_the_continue_us"])) if value > 2000]
+              print(f"     run {t['run'][1]} of {t['run'][0].rsplit('/', 1)[-1]}: "
+                    f"{'one of the program test eight' if t['program'] else 'the held-up test'}; above 2 ms: {', '.join(above)}; "
+                    f"first wait over {t['first_wait_slept_us'] - t['first_wait_drawn_us']:.2f} us, second wait over "
+                    f"{t['second_wait_slept_us'] - t['second_wait_drawn_us']:.2f} us, first stretch "
+                    f"{t['first_reading_to_the_count_us']:.2f} us, second stretch {t['last_reading_to_the_continue_us']:.2f} us, "
+                    f"stop to the first reading that says stopped {t['stop_to_seen_stopped_us']:.2f} us")
+          to_stopped = [t["stop_to_seen_stopped_us"] for t in turns]
+          print(f"the stop to the first reading that says stopped (stop_to_seen_stopped_us): median "
+                f"{statistics.median(to_stopped):.2f} us, largest {max(to_stopped):.2f} us; turns at 5,000 us or more, which "
+                f"slept a pause of the looks: {sum(v >= 5000 for v in to_stopped)}")
+          if len(outs) > allowed:
+              wrong.append("(A) more turns out of the ordinary than 5 in 1,000")
+          per_run = {run: sum(t["out"] for t in turns if t["run"] == run and t["program"]) for run in runs}
+          for run, count in per_run.items():
+              if count:
+                  print(f"     run {run[1]} of {run[0].rsplit('/', 1)[-1]}: {count} of the program test's turns out of the ordinary")
+          k = max(per_run.values())
+          print(f"(B) the most in one run's eight turns of the program test, counted by those eight: k = {k}; at most 2")
+          if k > 2:
+              wrong.append("(B) a run with more than 2 of the program test's eight turns out of the ordinary")
+          others = [t for t in turns if not t["out"]]
+          for stretch, (wait, clock) in STRETCHES.items():
+              R = max(t[clock] for t in others) + (1000 if stretch == "first" else 0)
+              D = max(t[f"{wait}_slept_us"] - t[f"{wait}_drawn_us"] for t in others)
+              number = (1.002 * (R + D + 0.001) / 20000) ** (8 - k)
+              every = [t[clock] for t in turns]
+              print(f"the {stretch} stretch's clock ({clock}) over all turns: median {statistics.median(every):.2f} us, "
+                    f"largest {max(every):.2f} us")
+              print(f"(C) the {stretch} stretch, counted by the eight turns of the program test: R is the largest {clock} of the "
+                    f"other turns{' plus 1 ms' if stretch == 'first' else ''}, D the largest {wait}_slept_us - {wait}_drawn_us")
+              print(f"(C) the {stretch} stretch: R {R:.2f} us{' (its clock plus 1 ms)' if stretch == 'first' else ''}, "
+                    f"D {D:.2f} us, 1.002 (R + D + 1 ns) / 20 ms to the power {8 - k}: {number:.3e}; under 1e-03")
+              if not number < 1e-3:
+                  wrong.append(f"(C) the {stretch} stretch's number is not under 1 in 1,000")
+          slack = [t["timer_slack_ns"] for t in turns]
+          print(f"the slack read: smallest {min(slack):.0f} ns, largest {max(slack):.0f} ns; to be above 0")
+          if min(slack) <= 0:
+              wrong.append("a slack read is not above 0")
+          seconds = [t["turn_seconds"] for t in turns]
+          print(f"a turn's seconds (turn_seconds): smallest {min(seconds):.2f} s, median {statistics.median(seconds):.2f} s, "
+                f"largest {max(seconds):.2f} s")
+          print("the largest of every figure over all turns:")
+          for name in sorted(k for k in turns[0] if k not in ("run", "program", "out")):
+              print(f"     {name}: {max(t.get(name, float('-inf')) for t in turns):.2f}")
+          print("not met:", wrong or "none")
+          sys.exit(1 if wrong else 0)
+          SUMMARY
+          echo "6dc28c777deab450d2f5a10f0ee52c15cfd72a52e961e05fc67c7b0000de377b  summary.py" | sha256sum -c -
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$MEASUREMENT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | startswith("wave-")) | "\(.id) \(.conclusion)"' > jobs.txt
+          echo "wave jobs of run $MEASUREMENT: $(wc -l < jobs.txt), ended in success: $(awk '$2 == "success"' jobs.txt | wc -l)"
+          test "$(wc -l < jobs.txt)" -eq 49
+          test "$(awk '$2 == "success"' jobs.txt | wc -l)" -eq 49
+          while read -r id conclusion; do
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "logs/$id.txt"
+            test -s "logs/$id.txt"
+          done < jobs.txt
+          cat > logs.sha256 <<'SUMS'
+          21e4cad045335fb6f4ffefc3f22b2efa591a3a8cc9ceae09b859f236879e140a  141189000245.txt
+          a04a34ca91a4313c721034c7948f8260ef23029494dd1802b51451b9a723368d  141189000483.txt
+          a2d5d570076cb58220631b01d2761f3f47eb6ee2022df358d568a7416e2863bd  141189000506.txt
+          6139cc60fb09e711c24313bfdbb95f4e79241b96852d5dfa9496e1c0a3651237  141189000512.txt
+          5bcdc5e9e854ddbb1f1c93b4e02328f5f990fcdf65d1a3dd1c0e828289aa1bbc  141189000515.txt
+          9be814cddb19468bacc40038b73d50f91b69b82841237f1ff663bbd3fddb435b  141189000527.txt
+          e54c847e2d69bf9ae86b9676837f3f8f79fcddd050e7d93741e4b3a3eb0e8301  141189000553.txt
+          b1148278a34ceec8ed5d9440d339a0135d88c3871c27e6a63554b4c9f99d3e2a  141194154856.txt
+          7f2d2d34ac7ff104d582ec37f7d23bd89c14a4ab00b0b2c5820b3214ab4c1735  141194154860.txt
+          7c084be5ed545d52a25d18acc9c1dec23c86bd362a34c235bb9cad603ecaf4fe  141194154881.txt
+          a08d96c66d30c853dccd584df943e47af4631d66b038a9a0622dff2984457d47  141194154886.txt
+          550c886ed7ac1fc98f65622ff10f6d0ee31ba23f47e13f5513b0eb74566c5556  141194154897.txt
+          d074e213fe25bafb70aac11f9c14ca7cb38d8afe73b298470d8592050b1147e8  141194154910.txt
+          03087351f118552cca3af2520283c8e8bb9d67e316007bb64d9fd5f1a6f5bf82  141194154912.txt
+          bcbeb8912c2e689e69a8ae3067044b07e7f6210ade2258d2f5f0925d5ae2793c  141199645399.txt
+          f5df04e128a36f35994986dc22d595568be6830da5df751ed340a0c37e2dc63d  141199645402.txt
+          5673bbd0ba5d3a1029ebc2cbe4344f705f7ae359dd550d3712944cc7abcd64e8  141199645429.txt
+          26b6872be3e73680d6f9f4ed64f3be930644f2c7d3caacf179d2ef58a6282e7a  141199645434.txt
+          225f8fb9c79a177353c2b3e6f5f201bd929f77ca47f3492b13746f63f020e430  141199645438.txt
+          d4b3ffa1ce00b09729ee088299751945668058ec70ac5a83b6da3ce209d12a33  141199645463.txt
+          4d8d4f696a6286936e80e0a252baa1880a1cc95a68bf610549df83f5f8e431e7  141199645473.txt
+          ba56254186382f584b04c5eeaf67457784849f715343bfd4761b6d7011867079  141205195132.txt
+          31017c0b5e54d29369ead67506a22b4c15923dad1c5cbd653f89cc5e37b3ff3a  141205195138.txt
+          4b63d095ce1bd256f1d49f2bdd860d2af17195aa49597d5c9974e4e7aae16bec  141205195156.txt
+          3c6e0f7c232e76af55a3451b45d99a5534b29679d5c0bbdf9abeec2f88689b9c  141205195164.txt
+          6bd8ff4c8b8812fe1ff093f2e2188b1d3dac2e018d6c0fb5204c72f9d41c49ad  141205195174.txt
+          20044c26301232daa8b2d20faf86b688dfb5af21d746b18f370657f0187ac069  141205195189.txt
+          4a39e1fa08834699185e2c8fd56015b7bbf3b4fb98c1707acbc0905c5fe8a543  141205195198.txt
+          19a721dbd11c81b3d25adc44de19cdf64bfdf704b89ca65c82be891e2bba6641  141210189891.txt
+          7b5fe704c1ad9474e4e1c2ebcb75965b2ecc77aa8f7a32edcf3838ca0c7d3809  141210189895.txt
+          c430dace434425065408c564732de5d08fd7a349354a3154edc10124f01efa0a  141210189897.txt
+          94fe6924ae6351e88abc063a8a28ceba4246666e5265e7e55a63642656a1cf92  141210189905.txt
+          2a195d7260c22a42d469a4ff469b443fc76f1d9f5921913f7dbbf1102a518473  141210189912.txt
+          78fba47bf9d71aad8d6e9a24dac1668adf324460f85d3098adff799ada0f4553  141210189923.txt
+          2ab7155be3268378446f6d764710d21148e1c69d9360fcd66fd361a32fe6a288  141210190531.txt
+          c49f116becaa4730cd25322603fde38fea7242689ce4753a2c81b243af110cf1  141215370841.txt
+          efd8405d9972baf0db83b02aee59422fb5562432211cf32466f60dc39b58d133  141215370854.txt
+          4a90e1813ce38eb9de2d783f129425a6cbec71ed490c052724d30e644977d8ee  141215370860.txt
+          b68247f9dcd667f60572da94aac205af0012513721b11a9c6f1c320f4240120b  141215370882.txt
+          c311944f6af67127994815812c6c526c2f4cd3bf044f405fb8871a9313cf3d71  141215370883.txt
+          59d7cc92caddd7282015f36c08b23610fb42b5d7a9c8e31e831eea8d9c3a4578  141215370919.txt
+          5a66fc2d69365b3826b318056cb94df12787b3b9d5f78e3e2b610f0a90e86bfd  141215370920.txt
+          ae2e81dc290b643253af94f8938313f91c02278de939c03820f552873b3f82e9  141220326982.txt
+          9821983b4b6ab400488ee1de563d5b90d9dbfe007c80346b80f9316037074868  141220326986.txt
+          d616ab387c053bad559f25accb8c1d0ccd3b69356af194c9075c2cfde6593fef  141220327004.txt
+          50362d32463c98467f13dcd3c6137d7dde0ac73b4b255595b14fb93eb2b6da98  141220327010.txt
+          904cbf53569b409f347fa5eb50c7a7095d47bfcb41d583b1c6d8e2c89dea359c  141220327017.txt
+          57a94986979a30301e22fce3082ecb7819f775dc87148940176a3baa4f28d17b  141220327021.txt
+          0305110dd04a38ec77aac2902d97ea672d49a12e01434865774a77872f8c0f0d  141220327121.txt
+          SUMS
+          (cd logs && sha256sum -c ../logs.sha256)
+          python3 summary.py $(awk '{print "logs/" $2}' logs.sha256)
+      - name: what the script does not print, read after the run
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat > count_after.py <<'COUNT'
+          """The second step of the summary's own run, by the seventh addendum's 5 (4): what the measurement's script does not
+          print, read from the same 49 logs. The turns in which the kernel ended the case runner, counted in two ways that must
+          agree, by setting, by cloud and by run; the readings the addendum's 4 names as read after the run; and the rest of the
+          room. It fails when the two counts do not agree or a turn's three counts of the kernel differ."""
+          import re
+          import sys
+
+          TIMES = "(seconds; _us microseconds; _ns nanoseconds): "
+          COUNTS = "(the kernel's count of the judge's turns on a processor): "
+          SIZES = "(resident KB at the last look): "
+          ENDED = ": the kernel ended the case runner (no program run)"
+
+
+          def setting(line):
+              if "the second line held up" in line:
+                  return "the held-up one"
+              return "the five" if line.startswith("the watcher, switched off,") else "the three"
+
+
+          def figures(text):
+              return {name: float(value) for name, value in (pair.rsplit(" ", 1) for pair in text.split(", "))}
+
+
+          runs = {}  # (job, run) -> {"cloud", "turns": [...], "ended": [...], "counts": [...], "sizes": [...]}
+          case_seconds = []
+          for path in sys.argv[1:]:
+              job = path.rsplit("/", 1)[-1]
+              cloud, run, seen = None, None, set()
+              for raw in open(path, errors="replace"):
+                  line = re.sub(r"^\S+Z ", "", raw.rstrip("\n"))
+                  found = re.match(r"Cloud: (\S+)$", line)
+                  if found and cloud is None:
+                      cloud = found.group(1)
+                  took = re.match(r"([0-9]+\.[0-9]+)s (call|setup|teardown) ", line)
+                  if took:
+                      case_seconds.append(float(took.group(1)))
+                  marker = re.match(r"=== figures of run (\d+)$", line)
+                  if marker:
+                      run, seen = (job, int(marker.group(1))), set()
+                      runs[run] = {"cloud": cloud, "turns": [], "ended": [], "counts": [], "sizes": []}
+                      continue
+                  if run is None or line in seen or not line.startswith("the watcher, "):
+                      continue
+                  seen.add(line)
+                  here = runs[run]
+                  if TIMES in line:
+                      here["turns"].append((setting(line), figures(line.split(TIMES, 1)[1])))
+                  elif COUNTS in line:
+                      here["counts"].append(figures(line.split(COUNTS, 1)[1]))
+                  elif SIZES in line:
+                      here["sizes"].append(figures(line.split(SIZES, 1)[1]))
+                  elif ENDED in line:
+                      here["ended"].append(setting(line))
+
+          wrong = []
+          turns = [(r, s, f) for r, here in runs.items() for s, f in here["turns"]]
+          print(f"read after the run, from {len(sys.argv) - 1} logs: {len(runs)} runs, {len(turns)} turns")
+          by_line = sum(len(here["ended"]) for here in runs.values())
+          by_figure = sum(f["program_run"] == -1 for _, _, f in turns)
+          print(f"turns in which the kernel ended the case runner: by the test's line {by_line}, by program_run -1 {by_figure}")
+          if by_line != by_figure:
+              wrong.append("the two counts of the turns in which the kernel ended the case runner do not agree")
+          for name in ("the five", "the three", "the held-up one"):
+              of = [f for _, s, f in turns if s == name]
+              print(f"     {name}: {sum(f['program_run'] == -1 for f in of)} of {len(of)}")
+          for cloud in sorted({here["cloud"] for here in runs.values()}):
+              of = [f for r, s, f in turns if runs[r]["cloud"] == cloud and s == "the three"]
+              print(f"     {cloud}, of the three: {sum(f['program_run'] == -1 for f in of)} of {len(of)}")
+          per_run = [sum(f["program_run"] == -1 for s, f in here["turns"]) for here in runs.values()]
+          print("runs with none, one, two, three such turns: "
+                + " / ".join(str(per_run.count(k)) for k in range(4)) + f" (more than three: {sum(k > 3 for k in per_run)})")
+
+          print("read after the run (the seventh addendum's 4), deciding nothing:")
+          eight = [sum(f["program_run"] != -1 for s, f in here["turns"] if s != "the held-up one") for here in runs.values()]
+          three = [sum(f["program_run"] != -1 for s, f in here["turns"] if s == "the three") for here in runs.values()]
+          print(f"     the fewest turns of one run's eight in which the program's run returned: {min(eight)}; of its three: {min(three)}")
+          flat = [f for _, _, f in turns]
+
+
+          def out(f):
+              return any(f[f"{w}_slept_us"] - f[f"{w}_drawn_us"] > 2000 for w in ("first_wait", "second_wait")) \
+                  or f["first_reading_to_the_count_us"] > 2000 or f["last_reading_to_the_continue_us"] > 2000
+
+
+          others = [f for f in flat if not out(f)]
+          for stretch, wait, clock, plus in (("first", "first_wait", "first_reading_to_the_count_us", 1000),
+                                              ("second", "second_wait", "last_reading_to_the_continue_us", 0)):
+              R = max(f[clock] for f in others) + plus
+              D = max(f[f"{wait}_slept_us"] - f[f"{wait}_drawn_us"] for f in others)
+              share = 1.002 * (R + D + 0.001) / 20000
+              print(f"     the {stretch} stretch at (C)'s R {R:.2f} us and D {D:.2f} us: to the power 5 {share ** 5:.3e}, "
+                    f"to the power 3 {share ** 3:.3e}")
+
+          print("the rest of the room, over all logs:")
+          counts = [c for here in runs.values() for c in here["counts"]]
+          differ = sum(len({c["once_stopped"], c["memory_back"], c["before_the_continue"]}) != 1 for c in counts)
+          print(f"     turns in which the kernel's three counts differ: {differ} of {len(counts)}")
+          if differ:
+              wrong.append("a turn's three counts of the kernel differ")
+          sizes = [z for here in runs.values() for z in here["sizes"]]
+          for name in ("judge", "watcher", "second_line"):
+              print(f"     resident size at the last look, {name}: smallest {min(z[name] for z in sizes):.0f} KB, "
+                    f"largest {max(z[name] for z in sizes):.0f} KB")
+          print(f"     the largest seconds of a case among those the jobs print: {max(case_seconds):.2f} s")
+          print("not met:", wrong or "none")
+          sys.exit(1 if wrong else 0)
+          COUNT
+          python3 count_after.py $(awk '{print "logs/" $2}' logs.sha256)
