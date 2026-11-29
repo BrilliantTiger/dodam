@@ -551,9 +551,11 @@ def test_what_is_published_is_never_built_as_if_a_way_were_open():
 def test_the_checks_main_requires_keep_their_names():
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     # the three that were required before the command-line judge come first under their names; the two it added follow,
-    # and after them the check of the second lines, which main does not require
-    assert re.findall(r"(?m)^  ([\w-]+):\n    runs-on:", text) == ["bench", "variants", "recorded", "attacks", "protections",
-                                                                   "second-lines"]
+    # the second of them after the parts it gathers, which main does not require by name (it requires the job that
+    # gathers them, which passes only when every part passed); and after them the check of the second lines, which
+    # main does not require
+    assert re.findall(r"(?m)^  ([\w-]+):\n    runs-on:", text) == ["bench", "variants", "recorded", "attacks",
+                                                                   "protection-parts", "protections", "second-lines"]
     assert re.findall(r"(?m)^          - (\S+\.py --check --part \S+)$", text) == [
         "pilot_replan.py --check --part schedule", "pilot_replan.py --check --part forecast",
         "claude_only.py --check --part 1/3", "claude_only.py --check --part 2/3", "claude_only.py --check --part 3/3"]

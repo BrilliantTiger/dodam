@@ -160,11 +160,29 @@ jobs:
 
   # Every protection of the judging is broken in turn, in a copy; a test must then fail. A
   # protection that can be removed without a test noticing fails this job.
-  # An ordinary run ends in less than half of the time limit. The rest is room for a run in which a
-  # broken variant makes a container wait out the time limit its test sets.
-  protections:
+  # The list runs in parts, each on a machine of its own, at the same time: an entry's part is given by its
+  # first named test, so it keeps its part when others come in. Each part first runs, with nothing taken out,
+  # the tests its own entries name. The line for job times: over a job's last 20 green first attempts the median
+  # takes at most 0.42 of the time limit and the largest at most 0.58; 0.42 is one over 1.31 times 1.82, the
+  # factor of the slowest runner seen times the factor of a run in which tests fail. Beyond that the limit holds
+  # room for one test that does not end: the tool gives it up after 15 minutes, or 28 for the tests run with
+  # nothing taken out, and fails in its own words. So the limit is the smallest multiple of 5 minutes at least the
+  # median over 0.42, the largest over 0.58, the largest and 20, and half a minute of set-up, 28 and 5 more. Over
+  # seven first attempts of the slowest part, 3/4, on 29 November 2026 (794 to 810 s): max(13.35 / 0.42 = 31.8,
+  # 13.5 / 0.58 = 23.3, 13.5 + 20 = 33.5, 0.5 + 28 + 5 = 33.5) = 33.5, so 35. The job protections below, the one
+  # main requires, passes only when every part passed; this job carries no condition, so that it cannot be skipped
+  # as a whole.
+  protection-parts:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - 1/4
+          - 2/4
+          - 3/4
+          - 4/4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,19 +197,32 @@ jobs:
       - name: Build the Python language image
         working-directory: bench/images
         run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: Break each protection and see a test fail
+      - name: Break each protection of this part and see a test fail
         working-directory: bench
-        run: python experiments/check_protections.py
+        run: python experiments/check_protections.py --part ${{ matrix.part }}
 
-  # Every test of the judge, of the vetting tool, of the formats of tasks and of the two converters that
-  # needs no image is run once with nothing taken out, and then against each second line of the protections
-  # in turn, in eight processes at once and the ones that need many readings within a fraction of a second
-  # on their own: a second line one of them catches is no second line. The job fails where a test fails
-  # with nothing taken out, where the tests cannot all be listed, or where a run ends otherwise than passed
-  # or failed. An ordinary run ends in less than half of the time limit.
+  protections:
+    runs-on: ubuntu-24.04
+    needs: protection-parts
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Pass only when every part passed
+        env:
+          RESULT: ${{ needs.protection-parts.result }}
+        run: |
+          echo "The parts ended: $RESULT"
+          test "$RESULT" = success
+
   second-lines:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # Every test of the judge, of the vetting tool, of the formats of tasks and of the two converters that
+    # needs no image is run once with nothing taken out, and then against each second line of the protections
+    # in turn, in eight processes at once and the ones that need many readings within a fraction of a second
+    # on their own: a second line one of them catches is no second line. The job fails where a test fails
+    # with nothing taken out, where the tests cannot all be listed, or where a run ends otherwise than passed
+    # or failed. An ordinary run ends in less than half of the time limit.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
