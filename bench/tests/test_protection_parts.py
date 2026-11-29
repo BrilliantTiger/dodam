@@ -369,8 +369,10 @@ def test_a_variant_whose_test_leaves_a_descendant_holding_the_output_is_given_up
 def job_block(name: str) -> str:
     text = CI.read_text(encoding="utf-8")
     jobs = text.split("\njobs:\n", 1)[1]
+    # a name that stood twice would let one of its two texts go unread: it stands exactly once
+    times = len(re.findall(rf"(?m)^  {re.escape(name)}:$", jobs))
+    assert times == 1, f"the job {name} stands {times} times in the workflow"
     found = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs)
-    assert found, f"the workflow has no job {name}"
     return found.group(1)
 
 
