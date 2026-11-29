@@ -4439,3 +4439,18 @@ def test_a_file_of_tests_whose_import_fails_is_the_judges_fault(tmp_path, top):
     with pytest.raises(judge_module.JudgeFault) as fault:
         judge_program(tmp_path, ECHO, tests)
     assert "test_broken.py" in str(fault.value)
+
+
+def test_side_branch_failure_one():
+    import os
+    assert os.environ.get("DODAM_SIDE_CASE") != "judge 1", "a case of a side branch: a test of share 1 of 2 fails"
+
+
+def test_side_branch_failure_five():
+    import os
+    assert os.environ.get("DODAM_SIDE_CASE") != "judge 2", "a case of a side branch: a test of share 2 of 2 fails"
+
+
+def test_side_branch_failure_alone():
+    import os
+    assert os.environ.get("DODAM_SIDE_CASE") != "alone", "a case of a side branch: a test of the part alone fails"
