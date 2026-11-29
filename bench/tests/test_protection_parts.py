@@ -246,6 +246,57 @@ def test_the_second_lines_alone_are_the_check_of_the_second_lines(monkeypatch):
     assert called == [True] and runs.unbroken == [] and runs.checked == []
 
 
+# --- the tool as the workflow runs it --------------------------------------------------------------------------------
+
+WORK_TEST = '''from pathlib import Path
+
+
+def test_a():
+    assert (Path(__file__).resolve().parents[1] / "work.py").read_text(encoding="utf-8") == "a = 1\\n"
+'''
+
+
+@pytest.fixture
+def small_bench(tmp_path):
+    """A bench folder of one entry, with the tool's own file in it: the entry's test passes as the code is and fails
+    with its variant in place. Its first test is in part 1 of 2, so part 2 of 2 holds nothing."""
+    bench = tmp_path / "bench"
+    (bench / "experiments").mkdir(parents=True)
+    (bench / "tests").mkdir()
+    (bench / "experiments" / "check_protections.py").write_bytes((BENCH / "experiments/check_protections.py").read_bytes())
+    (bench / "work.py").write_text("a = 1\n", encoding="utf-8")
+    (bench / "tests" / "test_work.py").write_text(WORK_TEST, encoding="utf-8")
+    (bench / "experiments" / "protections.toml").write_text(
+        '[[protection]]\nwhat = "made up"\nfile = "work.py"\ntests = ["tests/test_work.py::test_a"]\n'
+        '[[protection.change]]\nfind = "a = 1\\n"\nput = "a = 2\\n"\n', encoding="utf-8")
+    return bench
+
+
+AS_THE_WORKFLOW = [
+    (["--part", "1/1"], 0, "pinned", {"part": "1/1", "list": 1, "protections": 1, "pinned": 1, "not_pinned": []}),
+    ([], 0, "pinned", {"protections": 1, "pinned": 1, "not_pinned": []}),
+    (["--part", "2/2"], 1, "part 2/2 holds no entry of the list of 1: nothing is checked", None),
+    (["--part"], 2, "--part needs a part, written k/N, such as 2/3", None),
+    (["--part", "2"], 2, "--part takes k/N, two whole numbers without leading zeros, such as 2/3, not '2'", None),
+]
+
+
+@pytest.mark.parametrize("argv, code, said, summary", AS_THE_WORKFLOW, ids=[" ".join(a) or "nothing" for a, *_ in AS_THE_WORKFLOW])
+def test_the_tool_run_as_the_workflow_runs_it_answers_by_its_exit_code_and_in_its_own_words(small_bench, argv, code, said, summary):
+    """The tool's file, started as the workflow starts it, in a folder of one entry: what it returns, the last line it
+    writes to its error output, and its summary. A tool that stops on an exception instead answers with another code
+    and other words."""
+    done = subprocess.run([sys.executable, "experiments/check_protections.py", *argv], cwd=small_bench,
+                          capture_output=True, text=True, timeout=120)
+    last = (done.stderr.strip().splitlines() or [""])[-1]
+    assert (done.returncode, last.split()[0] if summary else last) == (code, said), done.stderr[-3000:]
+    if summary is None:
+        assert done.stdout == ""
+    else:
+        told = json.loads(done.stdout)
+        assert {key: told.get(key) for key in summary} == summary, told
+
+
 # --- a process that does not end -----------------------------------------------------------------------------------
 
 HOLDING_TEST = '''import os, subprocess, sys
@@ -328,6 +379,9 @@ def test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part():
     legs = legs_in_the_workflow()
     n = len(legs)
     assert n >= 2 and legs == [f"{k}/{n}" for k in range(1, n + 1)]
+    # four: with three, the second part was the longest job of a run of the automatic check (1,160 s against the
+    # attacks' 1,040 s); with four, the longest part took 891 s
+    assert legs == ["1/4", "2/4", "3/4", "4/4"]
     assert "    runs-on: ubuntu-24.04\n" in block
     assert "    strategy:\n      fail-fast: false\n      matrix:\n        part:\n" in block
     # the job carries no condition, so it cannot be skipped as a whole
