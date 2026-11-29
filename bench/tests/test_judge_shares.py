@@ -97,23 +97,55 @@ def test_a_test_keeps_its_share_when_tests_come_in_beside_it(examples):
     assert after["tests/test_b.py::test_new"] == [2]
 
 
-def test_the_two_shares_of_the_judges_file_run_each_of_its_tests_once_in_the_order_of_the_whole_file():
+def listed_to_run_alone() -> list[str]:
+    path = BENCH / "tests" / "run-alone.txt"
+    if not path.is_file():
+        return []
+    return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")]
+
+
+def test_the_two_shares_and_the_part_that_runs_alone_run_each_test_of_the_judges_file_once_in_its_order():
     whole = collect(BENCH, JUDGE)
     assert whole.returncode == 0, whole.stderr[-2000:]
     every = node_ids(whole)
     assert len(every) >= 300
-    shares = []
-    for k in (1, 2):
-        done = collect(BENCH, "--share", f"{k}/2", JUDGE)
+    parts = []
+    for asked in (("--share", "1/2"), ("--share", "2/2"), ("--alone",)):
+        done = collect(BENCH, *asked, JUDGE)
         assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
-        share = node_ids(done)
-        assert share, f"share {k}/2 holds no test"
-        # each share keeps the order the tests have in the whole file
-        assert [node for node in every if node in set(share)] == share
-        shares.append(share)
-    assert len(shares[0]) + len(shares[1]) == len(every)
-    assert set(shares[0]).isdisjoint(shares[1])
-    assert sorted(shares[0] + shares[1]) == sorted(every)
+        part = node_ids(done)
+        assert part, f"{' '.join(asked)} holds no test"
+        # each part keeps the order the tests have in the whole file
+        assert [node for node in every if node in set(part)] == part
+        parts.append(part)
+    assert sum(len(part) for part in parts) == len(every)
+    assert sorted(parts[0] + parts[1] + parts[2]) == sorted(every)
+    # the part that runs alone is exactly the cases the list names in this file
+    assert parts[2] == [node for node in every if node in set(listed_to_run_alone())]
+
+
+def test_every_case_listed_to_run_alone_is_a_test_of_the_file_and_stands_once():
+    listed = listed_to_run_alone()
+    assert listed and len(listed) == len(set(listed))
+    every = set(node_ids(collect(BENCH, JUDGE)))
+    assert [node for node in listed if node not in every] == []
+
+
+def test_a_case_the_list_names_leaves_its_share_and_runs_in_the_part_alone(examples):
+    (examples / "tests" / "run-alone.txt").write_text("# cases that run alone\ntests/test_a.py::test_two\n", encoding="utf-8")
+    shares = shares_of(examples)
+    assert "tests/test_a.py::test_two" not in shares
+    assert shares == {node: [k] for node, k in SHARES_OF_EXAMPLES.items() if node != "tests/test_a.py::test_two"}
+    done = collect(examples, "--alone", "tests")
+    assert done.returncode == 0 and node_ids(done) == ["tests/test_a.py::test_two"], done.stdout + done.stderr
+    # without a share and without --alone every test is collected, the listed one too
+    assert sorted(node_ids(collect(examples, "tests"))) == sorted(SHARES_OF_EXAMPLES)
+
+
+def test_the_part_alone_is_never_asked_together_with_a_share(examples):
+    done = collect(examples, "--alone", "--share", "1/2", "tests")
+    assert done.returncode == 4, done.stdout[-2000:] + done.stderr[-2000:]
+    assert "--alone and --share are two different parts: give one of them" in done.stderr, done.stderr[-2000:]
 
 
 REFUSED = [
@@ -182,7 +214,10 @@ def test_the_step_that_runs_the_tests_is_exactly_this_text():
         "          wait \"$second\"\n"
         "          judged_2=$?\n"
         "          echo \"The three processes ended: rest $rest, judge 1 $judged_1, judge 2 $judged_2\"\n"
-        "          [ \"$rest\" -eq 0 ] && [ \"$judged_1\" -eq 0 ] && [ \"$judged_2\" -eq 0 ]\n"
+        "          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv --alone --basetemp=\"$base/alone\" tests/test_cli_judge.py 2>&1 | sed -u \"s/^/alone| /\" )\n"
+        "          alone=$?\n"
+        "          echo \"The part alone ended: $alone\"\n"
+        "          [ \"$rest\" -eq 0 ] && [ \"$judged_1\" -eq 0 ] && [ \"$judged_2\" -eq 0 ] && [ \"$alone\" -eq 0 ]\n"
         "\n"
     ), step
 
