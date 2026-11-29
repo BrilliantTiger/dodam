@@ -265,7 +265,7 @@ def main(argv: list[str]) -> int:
     named = sorted({test for p in chosen for test in p["tests"]})
     started = time.monotonic()
     try:
-        whole = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *named], cwd=BENCH,
+        whole = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--durations=12", *named], cwd=BENCH,
                                capture_output=True, text=True, timeout=UNBROKEN_HANGS)
     except subprocess.TimeoutExpired as late:
         so_far = late.output or b""
@@ -278,6 +278,9 @@ def main(argv: list[str]) -> int:
         return 1
     unbroken = round(time.monotonic() - started, 1)
     print(f"{'nothing taken out':22}  {unbroken:6.1f}s  {len(named)} tests", file=sys.stderr, flush=True)
+    said = whole.stdout
+    if "slowest" in said:   # a side branch only: the slowest tests of the run with nothing taken out, as pytest gives them
+        print("SLOWEST " + said[said.index("slowest"):].split("\n\n")[0].replace("\n", "\nSLOWEST "), file=sys.stderr, flush=True)
     if whole.returncode != 0:
         # what failed is what the tests say, so it is shown as they say it
         print(whole.stdout[-20000:], file=sys.stderr, flush=True)
