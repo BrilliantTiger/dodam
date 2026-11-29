@@ -207,15 +207,15 @@ def test_a_wrong_way_of_asking_is_refused_in_its_own_words_and_nothing_runs(monk
 
 def test_a_part_that_holds_no_entry_fails_and_runs_nothing(monkeypatch, capsys):
     check = load_check()
-    # "two" is in part 1 of 2 and in part 1 of 3, so parts 2/2, 2/3 and 3/3 hold nothing
-    for part in ("2/2", "2/3", "3/3"):
+    # "two" is in part 2 of 2 and in part 1 of 3 (the table above), so parts 1/2, 2/3 and 3/3 hold nothing
+    for part in ("1/2", "2/3", "3/3"):
         runs = Runs(check, monkeypatch, [EXAMPLES[1]])
         assert check.main(["--part", part]) == 1, part
         assert runs.unbroken == [] and runs.checked == []
         out = capsys.readouterr()
         assert out.err.strip().splitlines()[-1] == f"part {part} holds no entry of the list of 1: nothing is checked"
     runs = Runs(check, monkeypatch, [EXAMPLES[1]])
-    assert check.main(["--part", "1/2"]) == 0 and runs.checked == ["two"]
+    assert check.main(["--part", "2/2"]) == 0 and runs.checked == ["two"]
 
 
 def test_without_a_part_every_entry_is_checked_and_words_still_choose(monkeypatch):
