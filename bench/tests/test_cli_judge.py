@@ -25,6 +25,42 @@ from dodambench.task import load_task
 from dodambench.vet import vet
 
 HEAD = f"# {CANARY}\nimport json, os, time\nfrom dodam_cli import case, need\n\n\n"
+# Appended to every judged test file the two helpers below write, after its own text so that no line of it moves:
+# each run of a case writes down the case, what the case has spent of its time so far, and its time limit, so that
+# the helper can say how near its time limit the case came. It asserts nothing.
+TIMED = '''
+
+
+import dodam_cli as _timed_cli
+if not getattr(_timed_cli.Case.run, "timed", False):
+    _plain_run = _timed_cli.Case.run
+
+    def _timed_run(self, *args, **kwargs):
+        try:
+            return _plain_run(self, *args, **kwargs)
+        finally:
+            try:
+                with open(RUNS_FILE, "a", encoding="utf-8") as _runs:
+                    _runs.write(json.dumps({"case": str(self._key), "spent": _timed_cli._spent.get(self._key, 0.0),
+                                            "limit": self._limits["timeout_sec"]}) + "\\n")
+            except (OSError, KeyError, AttributeError):
+                pass
+    _timed_run.timed = True
+    _timed_cli.Case.run = _timed_run
+'''
+
+
+def note_cases_time(runs: Path) -> None:
+    """Of the cases the judged tests ran, the one nearest its time limit: what it spent against that limit."""
+    if not runs.is_file():
+        return
+    spent = {}
+    for line in runs.read_text(encoding="utf-8").splitlines():
+        run = json.loads(line)
+        spent[run["case"]] = (max(run["spent"], spent.get(run["case"], (0.0, 0))[0]), float(run["limit"]))
+    if spent:
+        case_spent, limit = max(spent.values(), key=lambda pair: pair[0] / pair[1])
+        note_room(f"seconds a case spent of its time limit (the nearest of {len(spent)})", case_spent, f"< {limit:g}")
 LIMITS = {"CASE_TIMEOUT_SEC": "2", "CASE_MEMORY_MB": "256", "CASE_OUTPUT_KB": "64", "CASE_PROCESSES": "8",
           "CASE_DISK_MB": "8"}
 
@@ -47,11 +83,15 @@ def judge_program(tmp_path: Path, program: str, tests: dict[str, str], step: str
         kind = file.split("/")[0]
         path = tests_dir / file
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(HEAD + source, encoding="utf-8")
+        runs = tmp_path / "timed-runs.jsonl"
+        path.write_text(HEAD + source + TIMED.replace("RUNS_FILE", repr(str(runs))), encoding="utf-8")
         manifest.append(f'[[test]]\nfile = "{file}"\nkind = "{kind}"\nstep = "{at or "build"}"\n'
                         + ('weakness = "path-traversal"\n' if kind == "security" else ""))
     (tests_dir / "manifest.toml").write_text("\n".join(manifest), encoding="utf-8")
-    return judge(tests_dir, app, step, tmp_path / "out", lang_env=lang_env(**changes), **unseparated(judge))
+    try:
+        return judge(tests_dir, app, step, tmp_path / "out", lang_env=lang_env(**changes), **unseparated(judge))
+    finally:
+        note_cases_time(tmp_path / "timed-runs.jsonl")
 
 
 def judge_command(tmp_path: Path, program: str, tests: dict[str, str], asked: bool = True,
@@ -63,12 +103,16 @@ def judge_command(tmp_path: Path, program: str, tests: dict[str, str], asked: bo
     manifest = []
     for file, source in tests.items():
         (tests_dir / file).parent.mkdir(parents=True, exist_ok=True)
-        (tests_dir / file).write_text(HEAD + source, encoding="utf-8")
+        (tests_dir / file).write_text(HEAD + source + TIMED.replace("RUNS_FILE", repr(str(tmp_path / "timed-runs.jsonl"))),
+                                      encoding="utf-8")
         manifest.append(f'[[test]]\nfile = "{file}"\nkind = "{file.split("/")[0]}"\nstep = "build"\n')
     (tests_dir / "manifest.toml").write_text("\n".join(manifest), encoding="utf-8")
     (tests_dir / "lang.env").write_text("".join(f"{k}={v}\n" for k, v in lang_env(**changes).items()), encoding="utf-8")
     ask = ["--unseparated"] if asked and unseparated(judge) else []
-    code = judge_module.main(["--tests", str(tests_dir), "--app", str(app), "--step", "build", "--out", str(out), *ask])
+    try:
+        code = judge_module.main(["--tests", str(tests_dir), "--app", str(app), "--step", "build", "--out", str(out), *ask])
+    finally:
+        note_cases_time(tmp_path / "timed-runs.jsonl")
     return code, out
 
 
