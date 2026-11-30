@@ -19,6 +19,7 @@ tests/test_cli_judge.py::test_a_case_whose_first_reading_was_cut_by_time_has_no_
 tests/test_cli_judge.py::test_a_case_whose_kernel_part_never_stops_falling_cannot_pass  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts
 tests/test_cli_judge.py::test_a_case_whose_records_did_not_grow_left_nothing_of_them_out  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts; with its fixed wait taken over any six of the eight attempts
 tests/test_cli_judge.py::test_a_case_whose_test_name_holds_spaces_keeps_its_notes  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts; with its fixed wait taken over any six of the eight attempts; with its fixed wait taken over all eight attempts
+tests/test_cli_judge.py::test_a_case_with_a_reading_that_cannot_be_taken_never_passes_and_is_never_ended_by_it[every try moved]  # the rule for the room: counted from where an idle machine stands, as the run prints it, over six first attempts
 tests/test_cli_judge.py::test_a_case_with_no_note_cannot_pass_where_the_program_is_separated  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_a_cases_folder_the_judge_cannot_empty_before_the_first_case_is_a_fault_of_the_judge  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_a_figure_is_made_of_readings_that_belong_together[a file in the case's folder is removed]  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts
@@ -75,6 +76,9 @@ tests/test_cli_judge.py::test_each_case_says_how_long_it_waited_and_how_much_the
 tests/test_cli_judge.py::test_each_case_says_how_long_it_waited_and_how_much_the_kernels_part_fell[still, then falls once a run has ended]  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts
 tests/test_cli_judge.py::test_each_case_says_how_long_it_waited_and_how_much_the_kernels_part_fell[still, then rises once a run has ended]  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts; with its fixed wait taken over any six of the eight attempts
 tests/test_cli_judge.py::test_each_judging_draws_a_user_number_of_its_own  # it prints no figure: it judges no program
+tests/test_cli_judge.py::test_each_part_of_a_reading_is_taken_as_it_can_be_trusted[a file is written]  # the rule for the room: counted from where an idle machine stands, as the run prints it, over six first attempts
+tests/test_cli_judge.py::test_each_part_of_a_reading_is_taken_as_it_can_be_trusted[above the stop by more than what moved]  # the rule for the room: counted from where an idle machine stands, as the run prints it, over six first attempts
+tests/test_cli_judge.py::test_each_part_of_a_reading_is_taken_as_it_can_be_trusted[memory moves out to swap]  # the rule for the room: counted from where an idle machine stands, as the run prints it, over six first attempts
 tests/test_cli_judge.py::test_every_way_the_judge_tells_a_runner_ended_is_a_way_of_the_table  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_how_a_case_runner_ended_is_told_from_its_exit_code_and_the_kernel  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_memory_moved_out_to_swap_is_counted_as_memory  # it prints no figure: it judges no program
@@ -126,6 +130,7 @@ tests/test_cli_judge.py::test_the_judges_own_processes_are_taken_out_of_every_fi
 tests/test_cli_judge.py::test_the_judges_work_around_a_case_holds_the_wait_for_the_kernels_own_part  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_the_kernels_own_part_is_read_from_every_part_it_names  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_the_kernels_records_are_left_out_only_up_to_a_bound  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts
+tests/test_cli_judge.py::test_the_lines_at_which_a_program_is_ended_are_held_to_the_byte[halves 20 MB apart, the count less that at the limit]  # the rule for the room: counted from where an idle machine stands, as the run prints it, over six first attempts
 tests/test_cli_judge.py::test_the_most_a_case_can_have_held_is_counted_from_the_lowest_figure_the_case_reached  # the rule for the room: with no fixed wait taken over any six of the eight attempts; with no fixed wait taken over all eight attempts
 tests/test_cli_judge.py::test_the_most_a_case_can_have_held_is_worked_out_to_the_byte[a byte above the limit, the records within the amount]  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_the_most_a_case_can_have_held_is_worked_out_to_the_byte[a byte above the room, the records within the amount]  # it prints no figure: it judges no program
