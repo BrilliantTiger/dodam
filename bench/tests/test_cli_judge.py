@@ -27,8 +27,10 @@ from dodambench.vet import vet
 
 HEAD = f"# {CANARY}\nimport json, os, time\nfrom dodam_cli import case, need\n\n\n"
 # Appended to every judged test file the two helpers below write, after its own text so that no line of it moves:
-# each run of a case writes down the case, what the case has spent of its time so far, and its time limit, so that
-# the helper can say how near its time limit the case came. It asserts nothing.
+# each run of a case writes down the case, what the case has spent of its time so far, its time limit, and the
+# seconds the judge's own record of the case's time grew by in this run, so that the helper can say how near its time
+# limit the case came. The judge adds to that record only once a program it started has ended: a run that grew it by
+# nothing started no program. It asserts nothing.
 TIMED = '''
 
 
@@ -38,6 +40,7 @@ if not getattr(_timed_cli.Case.run, "timed", False):
 
     def _timed_run(self, *args, **kwargs):
         result = None
+        _before = _timed_cli._spent.get(self._key, 0.0)
         try:
             result = _plain_run(self, *args, **kwargs)
             return result
@@ -47,7 +50,8 @@ if not getattr(_timed_cli.Case.run, "timed", False):
                     _runs.write(json.dumps({"case": str(self._key), "spent": _timed_cli._spent.get(self._key, 0.0),
                                             "limit": self._limits["timeout_sec"],
                                             "ended_by_time": getattr(result, "limit", None) == "time",
-                                            "ended_for_memory": getattr(result, "limit", None) == "memory"}) + "\\n")
+                                            "ended_for_memory": getattr(result, "limit", None) == "memory",
+                                            "seconds": _timed_cli._spent.get(self._key, 0.0) - _before}) + "\\n")
             except (OSError, KeyError, AttributeError):
                 pass
     _timed_run.timed = True
@@ -56,27 +60,32 @@ if not getattr(_timed_cli.Case.run, "timed", False):
 
 
 def note_cases_time(runs: Path, wait_after_memory: float = 0.0) -> None:
-    """Of the cases the judged tests ran, the one nearest its time limit: what it spent against that limit. A case
-    that a run of it was ended for time is left out: its test makes it run into its limit on purpose. A run ended for
-    memory may wait a fixed time of the program's own before it is gone (the patient program's 8 seconds): that wait
-    is where an idle machine stands, and the line says it ("from")."""
+    """Of the cases the judged tests ran, the one nearest its time limit: what it spent against that limit. A run in
+    which the judge started no program, which the judge's record of the case's time shows by not growing, is no
+    figure, and a case all of whose runs are such prints none. A case that a run of it was ended for time is left
+    out: its test makes it run into its limit on purpose. A run ended for memory may wait a fixed time of the
+    program's own before it is gone (the patient program's 8 seconds): that wait is where an idle machine stands
+    for a run whose own seconds, as the judge's record shows them, are at least that wait, and the line says it
+    ("from"). So the starting point is a sum of runs' own seconds, never above the time the case spent."""
     if not runs.is_file():
         return
     spent, ended, waits = {}, set(), {}
     for line in runs.read_text(encoding="utf-8").splitlines():
         run = json.loads(line)
-        spent[run["case"]] = (max(run["spent"], spent.get(run["case"], (0.0, 0))[0]), float(run["limit"]))
+        case = run["case"]
         if run.get("ended_by_time"):
-            ended.add(run["case"])
-        if run.get("ended_for_memory"):
-            waits[run["case"]] = waits.get(run["case"], 0.0) + wait_after_memory
+            ended.add(case)
+        if run["seconds"] <= 0:
+            continue
+        spent[case] = (max(run["spent"], spent.get(case, (0.0, 0))[0]), float(run["limit"]))
+        if run.get("ended_for_memory") and wait_after_memory and run["seconds"] >= wait_after_memory:
+            waits[case] = waits.get(case, 0.0) + wait_after_memory
     figures = {case: (used, limit, waits.get(case, 0.0)) for case, (used, limit) in spent.items()
                if case not in ended and waits.get(case, 0.0) < limit}
     if figures:
         used, limit, start = max(figures.values(), key=lambda f: max(f[0] - f[2], 0) / (f[1] - f[2]))
         line = f"< {limit:g}" + (f" (from {start:g})" if start else "")
         note_room(f"seconds a case spent of its time limit (the nearest of {len(figures)})", used, line)
-
 
 LIMITS = {"CASE_TIMEOUT_SEC": "2", "CASE_MEMORY_MB": "256", "CASE_OUTPUT_KB": "64", "CASE_PROCESSES": "8",
           "CASE_DISK_MB": "8"}
@@ -1819,7 +1828,7 @@ def test_a_case_with_a_reading_that_cannot_be_taken_never_passes_and_is_never_en
     result, seen = judge_measured(tmp_path, WAYS[way], slow=SLOWER.get(way, 0.0), records_mb=RECORDS_OF.get(way, 10),
                                   patient=True)
     assert seen["limit"] is None and seen["out"] == "fine\n", f"the program was ended on such a reading: {seen}"
-    note_room("tries", seen["tries"], ">= 20")
+    note_room("tries", seen["tries"], ">= 20", no_figure_because="a count its program caps by design")
     assert seen["tries"] >= 20, f"the program ended before the readings this needs: {seen}"
     case = the_case(result)
     assert case["outcome"] == judge_module.UNMEASURED, case
@@ -1857,7 +1866,7 @@ def test_each_part_of_a_reading_is_taken_as_it_can_be_trusted(tmp_path, change):
     cap_mb, memory_mb = LIMITS_OF.get(change, (4096, "256"))
     result, seen = judge_measured(tmp_path, code, cap_mb=cap_mb, memory_mb=memory_mb, records_mb=RECORDS_OF.get(change, 10),
                                   patient=True)
-    note_room("tries", seen["tries"], ">= 20")
+    note_room("tries", seen["tries"], ">= 20", no_figure_because="a count its program caps by design")
     assert seen["tries"] >= 20, f"the program ended before the readings this needs: {seen}"
     case = the_case(result)
     if expected == "memory":
@@ -1928,7 +1937,7 @@ def test_the_readings_that_could_not_decide_are_counted_exactly(tmp_path):
     of a line the figure lay, those cut by time among them; its outcome in the result says the latter
     too. The step's count in the result is the sum of these over its cases."""
     result, seen = judge_measured(tmp_path, COUNTED, patient=True)
-    note_room("tries", seen["tries"], ">= 60")
+    note_room("tries", seen["tries"], ">= 60", no_figure_because="a count its program caps by design")
     assert seen["tries"] >= 60, f"the program ended before the readings this needs: {seen}"
     assert (seen["late"], seen["undecided"]) == (2, 3), seen
     case = the_case(result)
@@ -2025,7 +2034,7 @@ def test_no_case_passes_holding_more_than_its_limit_and_the_amount_left_out_what
     for seen in (over_seen, honest_seen):
         # the readings this needs are those of the run the way happens in
         if seen["limit"] != "memory":
-            note_room("tries in the run", seen["run_tries"], ">= 60")
+            note_room("tries in the run", seen["run_tries"], ">= 60", no_figure_because="a count its program caps by design")
         assert seen["limit"] == "memory" or seen["run_tries"] >= 60, f"the program ended before the readings this needs: {seen}"
     # the most the honest twin can have held is the largest of its readings, while it held its 40 MB with
     # every record that stood, less the amount left out; never the last of them
@@ -2171,7 +2180,7 @@ def test_records_that_stand_count_against_the_room_below_the_cap(tmp_path):
     container of 1,024 MB, cannot show that the container keeps 128 MB of room below its cap: it is
     unmeasured, not passed, and nothing is ended for it."""
     result, seen = judge_measured(tmp_path, way(takes(40)), cap_mb=1024, memory_mb="2048", records_mb=750, patient=True)
-    note_room("tries", seen["tries"], ">= 20")
+    note_room("tries", seen["tries"], ">= 20", no_figure_because="a count its program caps by design")
     assert seen["limit"] is None and seen["tries"] >= 20, seen
     assert the_case(result)["outcome"] == judge_module.UNMEASURED, the_case(result)
 
@@ -3368,7 +3377,8 @@ def number(name):
     finally:
         helper.kill()
         helper.wait()
-    note_room("seconds", answer["seconds"], "> 3")
+    note_room("seconds", answer["seconds"], "> 3",
+              no_figure_because="a lower line on a wait the test makes itself: a busy machine only lengthens it")
     assert answer["seconds"] > 3, f"writing the waiting pages took {answer['seconds']:.2f} s, not more than 3"
     assert answer["charged"] == mb, f"the figure was read before it stood still: {answer['charged'] / mb:.2f} MB, after {answer['seconds']:.2f} s"
 

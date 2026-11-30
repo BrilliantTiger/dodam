@@ -891,7 +891,8 @@ def wait_ready(tmp_path, within=10.0):
     end = time.monotonic() + within
     while not (tmp_path / "ready").exists() and time.monotonic() < end:
         time.sleep(0.05)
-    note_room("seconds until the stand-in was ready", time.monotonic() - (end - within), f"< {within:g}")
+    if (tmp_path / "ready").exists():
+        note_room("seconds until the stand-in was ready", time.monotonic() - (end - within), f"< {within:g}")
 
 
 def test_a_timeout_asks_harbor_to_stop_and_ends_its_whole_process_group(tmp_path):
@@ -2479,8 +2480,10 @@ def appears(path, within=10.0):
     end = time.monotonic() + within
     while not path.exists() and time.monotonic() < end:
         time.sleep(0.01)
+    if not path.exists():
+        return False
     note_room("seconds until the file appeared", time.monotonic() - (end - within), f"< {within:g}")
-    return path.exists()
+    return True
 
 
 

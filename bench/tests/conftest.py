@@ -19,11 +19,17 @@ def note_figures(what: str, **figures: float) -> None:
 ROOM: list[str] = []
 
 
-def note_room(figure: str, measured: float, line: str) -> None:
+NO_FIGURE_OF_ROOM = " | no figure of room: "
+
+
+def note_room(figure: str, measured: float, line: str, no_figure_because: str | None = None) -> None:
     """Keep what a test that leans on time measured, beside the line it is held to. It asserts nothing: it is
-    printed when the run ends, so that every run shows how much room each such test had."""
+    printed when the run ends, so that every run shows how much room each such test had. A line that shows no room,
+    such as a count its program caps by design, says so where the test prints it, and why: the check at the end of
+    a part and whoever counts the room read that from the line itself."""
     test = os.environ.get("PYTEST_CURRENT_TEST", "?").rsplit(" (", 1)[0]
-    ROOM.append(f"{test} | {figure} | {measured:.3f} | {line}")
+    ROOM.append(f"{test} | {figure} | {measured:.3f} | {line}"
+                + (f"{NO_FIGURE_OF_ROOM}{no_figure_because}" if no_figure_because else ""))
 
 
 SHARE = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
@@ -89,11 +95,12 @@ def pytest_runtest_logreport(report) -> None:
 
 def pytest_sessionfinish(session, exitstatus) -> None:
     """In the judge's parts, a test of the judge's file that passed and printed no figure, and that the list of cases
-    that run alone does not name with a reason, fails the run: the figures of the room close their class only so."""
+    that run alone does not name with a reason, fails the run: the figures of the room close their class only so. A
+    line that says it is no figure of room is none."""
     config = session.config
     if not (config.getoption("--alone") or config.getoption("--share") is not None):
         return
-    noted = {line.split(" | ", 1)[0] for line in ROOM}
+    noted = {line.split(" | ", 1)[0] for line in ROOM if NO_FIGURE_OF_ROOM not in line}
     listed = listed_alone()
     silent = sorted(node for node in PASSED
                     if node.split("::", 1)[0] == JUDGES_FILE and node not in noted and node not in listed)
