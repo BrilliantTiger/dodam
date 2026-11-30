@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import CANARY, note_room, unseparated
+from conftest import ROOM as FIGURES_OF_ROOM
 from dodambench import judge as judge_module
 from dodambench.convert import to_harbor, verifier_env
 from dodambench.judge import judge
@@ -131,6 +132,56 @@ def judge_command(tmp_path: Path, program: str, tests: dict[str, str], asked: bo
     finally:
         note_cases_time(tmp_path / "timed-runs.jsonl")
     return code, out
+
+
+def noted_from(tmp_path: Path, records: list[dict], wait_after_memory: float = 0.0) -> list[str]:
+    """What the helper notes of runs written down as the recorder appended to the judged tests writes them, without
+    the test's name. The lines are taken out of the run's figures again: the test that asks measures nothing."""
+    runs = tmp_path / "written-runs.jsonl"
+    runs.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    before = len(FIGURES_OF_ROOM)
+    note_cases_time(runs, wait_after_memory)
+    noted = [line.split(" | ", 1)[1] for line in FIGURES_OF_ROOM[before:]]
+    del FIGURES_OF_ROOM[before:]
+    return noted
+
+
+def written_run(case: str, seconds: float, spent: float, limit: float, *, memory: bool = False) -> dict:
+    return {"case": case, "spent": spent, "limit": limit, "ended_by_time": False, "ended_for_memory": memory,
+            "seconds": seconds}
+
+
+def test_a_run_in_which_the_judge_started_no_program_gives_no_figure_of_its_case(tmp_path):
+    """A run of which the judge's own record holds no time started no program: nothing of it is a figure. A case all
+    of whose runs are such prints none; a case with one run that started a program is judged by that run."""
+    assert noted_from(tmp_path, [written_run("none started", 0.0, 0.0, 2)]) == []
+    assert noted_from(tmp_path, [written_run("none started", 0.0, 0.0, 2), written_run("one started", 0.0, 0.0, 2),
+                                 written_run("one started", 0.5, 0.5, 2)]) == \
+        ["seconds a case spent of its time limit (the nearest of 1) | 0.500 | < 2"]
+
+
+def test_a_wait_after_memory_counts_only_for_a_run_the_judges_record_shows_lasted_it(tmp_path):
+    """The patient program's 8 seconds are where an idle machine stands only in a run that lasted them: of two runs
+    ended for memory, one of 0.2 seconds and one of 8.3, the line starts from 8, never above the time measured."""
+    noted = noted_from(tmp_path, [written_run("case", 0.2, 0.2, 24, memory=True), written_run("case", 8.3, 8.5, 24, memory=True)],
+                       wait_after_memory=8.0)
+    assert noted == ["seconds a case spent of its time limit (the nearest of 1) | 8.500 | < 24 (from 8)"]
+    noted = noted_from(tmp_path, [written_run("case", 8.1, 8.1, 24, memory=True), written_run("case", 8.2, 16.3, 24, memory=True)],
+                       wait_after_memory=8.0)
+    assert noted == ["seconds a case spent of its time limit (the nearest of 1) | 16.300 | < 24 (from 16)"]
+
+
+def test_a_case_whose_command_is_not_there_prints_no_figure_of_its_time(tmp_path):
+    """A program that is not there is the program's failure, and the judge started nothing: the recorder appended to
+    the judged test writes the run down with no time of it, and the case prints no figure."""
+    before = len(FIGURES_OF_ROOM)
+    result = judge_program(tmp_path, "print('ok')\n", {"functional/test_gone.py": (
+        "def test_gone():\n    with case() as c:\n        r = c.run([])\n"
+        "        assert r.exit_code is None and r.limit is None and r.seconds == 0.0, r\n")},
+        RUN_CMD=str(tmp_path / "no-such-program"))
+    assert outcomes(result) == {"test_gone": "passed"}, result["report"]
+    assert [json.loads(line).get("seconds") for line in (tmp_path / "timed-runs.jsonl").read_text().splitlines()] == [0.0]
+    assert FIGURES_OF_ROOM[before:] == []
 
 
 def outcomes(result: dict) -> dict[str, str]:

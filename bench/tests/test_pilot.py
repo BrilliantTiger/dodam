@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import note_room
+from conftest import ROOM, note_room
 from dodambench import pilot
 from dodambench.convert import to_harbor
 from dodambench.task import load_task
@@ -2481,6 +2481,16 @@ def appears(path, within=10.0):
         time.sleep(0.01)
     note_room("seconds until the file appeared", time.monotonic() - (end - within), f"< {within:g}")
     return path.exists()
+
+
+
+def test_a_wait_for_a_file_or_a_stand_in_that_never_comes_gives_no_figure(tmp_path):
+    """A figure of how long a wait took stands only where what it waited for came: a file that never appears, and a
+    stand-in that is never ready, give none."""
+    before = len(ROOM)
+    assert appears(tmp_path / "never", within=0.05) is False
+    wait_ready(tmp_path, within=0.05)
+    assert ROOM[before:] == []
 
 
 SIGHTED_HARBOR = """#!{python}

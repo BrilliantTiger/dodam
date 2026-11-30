@@ -189,6 +189,32 @@ def test_a_test_of_the_judges_file_that_prints_no_figure_fails_its_part_unless_i
         assert said not in done.stdout + done.stderr
 
 
+NO_FIGURE_OF_ROOM = '''from conftest import note_room
+
+
+def test_with_a_figure():
+    note_room("seconds", 0.5, "< 2")
+
+
+def test_with_no_figure_of_room():
+    note_room("tries", 20, ">= 20", no_figure_because="a count its program caps by design")
+'''
+
+
+def test_a_test_of_the_judges_file_whose_every_line_says_it_is_no_figure_of_room_fails_its_part(examples, tmp_path):
+    """A line can say where the test prints it that it is no figure of room: the line is printed with that, and a test
+    of the judge's file that prints only such lines has printed no figure, as the check at the end of a part reads."""
+    (examples / "tests" / "test_cli_judge.py").write_text(NO_FIGURE_OF_ROOM, encoding="utf-8")
+    done = ran(examples, "--share", "1/1", f"--basetemp={tmp_path / 'one'}", "tests/test_cli_judge.py")
+    out = done.stdout + done.stderr
+    assert done.returncode == 1, out[-2000:]
+    assert ("ROOM tests/test_cli_judge.py::test_with_no_figure_of_room | tries | 20.000 | >= 20"
+            " | no figure of room: a count its program caps by design") in done.stdout.splitlines(), out[-2000:]
+    assert ("a test of the judge's file printed no figure and is listed nowhere with a reason: "
+            "tests/test_cli_judge.py::test_with_no_figure_of_room") in out, out[-2000:]
+    assert "listed nowhere with a reason: tests/test_cli_judge.py::test_with_a_figure" not in out, out[-2000:]
+
+
 def test_a_case_listed_to_run_alone_without_its_reason_is_refused(judges_file):
     (judges_file / "tests" / "run-alone.txt").write_text("tests/test_cli_judge.py::test_without_a_figure\n", encoding="utf-8")
     done = collect(judges_file, "--alone", "tests")
