@@ -215,6 +215,31 @@ def test_a_test_of_the_judges_file_whose_every_line_says_it_is_no_figure_of_room
     assert "listed nowhere with a reason: tests/test_cli_judge.py::test_with_a_figure" not in out, out[-2000:]
 
 
+STARTS = '''from conftest import note_room
+
+
+def test_starts():
+    note_room("seconds", 2.5, "< 20", start=2.0)
+    note_room("seconds", 1.5, "< 20", start=2.0)
+    note_room("seconds", 0.9, "< 2", start=0.6, read_from_text=True)
+    note_room("seconds", 0.5, "< 2", start=0.6, read_from_text=True)
+    note_room("seconds", 0.5, "< 2")
+'''
+
+
+def test_a_line_names_its_starting_point_only_at_or_below_the_time_measured(examples, tmp_path):
+    """A test hands the line where an idle machine stands, and whether that is read from the program's text; the line
+    names it only where it is not above the time measured, so that no figure is counted from above itself."""
+    (examples / "tests" / "test_starts.py").write_text(STARTS, encoding="utf-8")
+    done = ran(examples, f"--basetemp={tmp_path / 'one'}", "tests/test_starts.py")
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+    assert [line for line in done.stdout.splitlines() if line.startswith("ROOM ")] == [
+        "ROOM tests/test_starts.py::test_starts | seconds | 2.500 | < 20 (from 2)",
+        "ROOM tests/test_starts.py::test_starts | seconds | 1.500 | < 20",
+        "ROOM tests/test_starts.py::test_starts | seconds | 0.900 | < 2 (from 0.6, read from the program's text)",
+        "ROOM tests/test_starts.py::test_starts | seconds | 0.500 | < 2",
+        "ROOM tests/test_starts.py::test_starts | seconds | 0.500 | < 2"], done.stdout[-2000:]
+
 def test_a_case_listed_to_run_alone_without_its_reason_is_refused(judges_file):
     (judges_file / "tests" / "run-alone.txt").write_text("tests/test_cli_judge.py::test_without_a_figure\n", encoding="utf-8")
     done = collect(judges_file, "--alone", "tests")

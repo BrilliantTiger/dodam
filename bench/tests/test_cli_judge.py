@@ -143,20 +143,20 @@ def judge_command(tmp_path: Path, program: str, tests: dict[str, str], asked: bo
     return code, out
 
 
-def noted_from(tmp_path: Path, records: list[dict], wait_after_memory: float = 0.0) -> list[str]:
+def noted_from(tmp_path: Path, records: list[dict], wait_after_memory: float = 0.0, wait_in_text: float = 0.0) -> list[str]:
     """What the helper notes of runs written down as the recorder appended to the judged tests writes them, without
     the test's name. The lines are taken out of the run's figures again: the test that asks measures nothing."""
     runs = tmp_path / "written-runs.jsonl"
     runs.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     before = len(FIGURES_OF_ROOM)
-    note_cases_time(runs, wait_after_memory)
+    note_cases_time(runs, wait_after_memory, **({"wait_in_text": wait_in_text} if wait_in_text else {}))
     noted = [line.split(" | ", 1)[1] for line in FIGURES_OF_ROOM[before:]]
     del FIGURES_OF_ROOM[before:]
     return noted
 
 
-def written_run(case: str, seconds: float, spent: float, limit: float, *, memory: bool = False) -> dict:
-    return {"case": case, "spent": spent, "limit": limit, "ended_by_time": False, "ended_for_memory": memory,
+def written_run(case: str, seconds: float, spent: float, limit: float, *, memory: bool = False, time: bool = False) -> dict:
+    return {"case": case, "spent": spent, "limit": limit, "ended_by_time": time, "ended_for_memory": memory,
             "seconds": seconds}
 
 
@@ -178,6 +178,28 @@ def test_a_wait_after_memory_counts_only_for_a_run_the_judges_record_shows_laste
     noted = noted_from(tmp_path, [written_run("case", 8.1, 8.1, 24, memory=True), written_run("case", 8.2, 16.3, 24, memory=True)],
                        wait_after_memory=8.0)
     assert noted == ["seconds a case spent of its time limit (the nearest of 1) | 16.300 | < 24 (from 16)"]
+
+
+def test_a_wait_in_the_programs_text_is_printed_as_read_from_it_once_for_each_run_that_started_a_program(tmp_path):
+    """A program that sleeps by its own text, as the test that writes it says, waits that long in every run the judge
+    started: the line starts there and says that the start is read from the program's text."""
+    noted = noted_from(tmp_path, [written_run("case", 0.3125, 0.3125, 2), written_run("case", 0.3125, 0.625, 2),
+                                  written_run("case", 0.0, 0.625, 2)], wait_in_text=0.3)
+    assert noted == ["seconds a case spent of its time limit (the nearest of 1) | 0.625 | < 2 (from 0.6, read from the program's text)"]
+
+
+def test_a_timer_of_the_judge_that_ran_out_is_the_time_its_case_had_left_when_the_run_began(tmp_path):
+    """For a run the judge ended at its timer, the timer it set is what the case had left of its limit when that run
+    began; a run that started no program set none."""
+    runs = tmp_path / "written-runs.jsonl"
+    runs.write_text("".join(json.dumps(record) + "\n" for record in [
+        written_run("test_t.py::test_first", 2.03125, 2.03125, 2, time=True),
+        written_run("test_t.py::test_first", 0.0, 2.03125, 2, time=True),
+        written_run("test_t.py::test_other", 0.5, 0.5, 3), written_run("test_t.py::test_other", 2.75, 3.25, 3, time=True)]),
+        encoding="utf-8")
+    assert timers_run_out(runs) == 4.5
+    assert timers_run_out(runs, "test_other") == 2.5
+    assert timers_run_out(tmp_path / "no-runs.jsonl") == 0.0
 
 
 def test_a_case_whose_command_is_not_there_prints_no_figure_of_its_time(tmp_path):
