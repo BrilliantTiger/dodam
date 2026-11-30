@@ -170,3 +170,4 @@ tests/test_cli_judge.py::test_when_no_new_process_can_be_made_every_process_is_s
 tests/test_cli_judge.py::test_who_decides_a_case_after_its_runners_ended_is_told_from_this_runners_own_records[ended after deciding one, then once before the other]  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_who_decides_a_case_after_its_runners_ended_is_told_from_this_runners_own_records[left undecided, then ended while it ran again]  # it prints no figure: it judges no program
 tests/test_cli_judge.py::test_who_decides_a_case_after_its_runners_ended_is_told_from_this_runners_own_records[one passed and the other left undecided, then ended while it ran again]  # it prints no figure: it judges no program
+tests/test_cli_judge.py::test_side_branch_failure_alone  # a case of a side branch
