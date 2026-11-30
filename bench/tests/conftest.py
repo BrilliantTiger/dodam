@@ -42,11 +42,23 @@ def pytest_addoption(parser) -> None:
 
 
 def listed_alone() -> set[str]:
-    """The cases that run alone: one node id a line in run-alone.txt beside this file; # begins a comment."""
+    """The cases that run alone: in run-alone.txt beside this file, one a line, its node id and after "  # " its
+    reason; a line that begins with # is a comment. A line that names no reason is refused."""
     if not ALONE.is_file():
         return set()
-    return {line.strip() for line in ALONE.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.startswith("#")}
+    listed = set()
+    for line in ALONE.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        node, _, reason = line.partition("  # ")
+        if not reason.strip():
+            raise pytest.UsageError(f"every case listed to run alone names its reason after '  # ': {line.strip()!r}")
+        listed.add(node.strip())
+    return listed
+
+
+JUDGES_FILE = "tests/test_cli_judge.py"
+PASSED: set[str] = set()
 
 
 def share_asked(config) -> tuple[int, int] | None:
@@ -66,6 +78,29 @@ def pytest_configure(config) -> None:
     share_asked(config)   # a malformed share is refused before anything is collected
     if config.getoption("--alone") and config.getoption("--share") is not None:
         raise pytest.UsageError("--alone and --share are two different parts: give one of them")
+    if config.getoption("--alone") or config.getoption("--share") is not None:
+        listed_alone()    # a list whose line names no reason is refused before anything is collected
+
+
+def pytest_runtest_logreport(report) -> None:
+    if report.when == "call" and report.passed:
+        PASSED.add(report.nodeid)
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:
+    """In the judge's parts, a test of the judge's file that passed and printed no figure, and that the list of cases
+    that run alone does not name with a reason, fails the run: the figures of the room close their class only so."""
+    config = session.config
+    if not (config.getoption("--alone") or config.getoption("--share") is not None):
+        return
+    noted = {line.split(" | ", 1)[0] for line in ROOM}
+    listed = listed_alone()
+    silent = sorted(node for node in PASSED
+                    if node.split("::", 1)[0] == JUDGES_FILE and node not in noted and node not in listed)
+    if silent:
+        for node in silent:
+            print(f"a test of the judge's file printed no figure and is listed nowhere with a reason: {node}", flush=True)
+        session.exitstatus = 1
 
 
 def pytest_collection_modifyitems(config, items) -> None:
