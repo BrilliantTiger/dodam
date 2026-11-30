@@ -22,12 +22,17 @@ ROOM: list[str] = []
 NO_FIGURE_OF_ROOM = " | no figure of room: "
 
 
-def note_room(figure: str, measured: float, line: str, no_figure_because: str | None = None) -> None:
+def note_room(figure: str, measured: float, line: str, no_figure_because: str | None = None, *,
+              start: float = 0.0, read_from_text: bool = False) -> None:
     """Keep what a test that leans on time measured, beside the line it is held to. It asserts nothing: it is
     printed when the run ends, so that every run shows how much room each such test had. A line that shows no room,
     such as a count its program caps by design, says so where the test prints it, and why: the check at the end of
-    a part and whoever counts the room read that from the line itself."""
+    a part and whoever counts the room read that from the line itself. `start` is where an idle machine stands, a
+    wait made from the very value that makes it, and `read_from_text` says that it is only read from a program's
+    text; the line names it ("from") only where it is not above the time measured."""
     test = os.environ.get("PYTEST_CURRENT_TEST", "?").rsplit(" (", 1)[0]
+    if start and start <= measured:
+        line += f" (from {start:g}" + (", read from the program's text" if read_from_text else "") + ")"
     ROOM.append(f"{test} | {figure} | {measured:.3f} | {line}"
                 + (f"{NO_FIGURE_OF_ROOM}{no_figure_because}" if no_figure_because else ""))
 

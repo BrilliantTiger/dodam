@@ -59,17 +59,19 @@ if not getattr(_timed_cli.Case.run, "timed", False):
 '''
 
 
-def note_cases_time(runs: Path, wait_after_memory: float = 0.0) -> None:
+def note_cases_time(runs: Path, wait_after_memory: float = 0.0, wait_in_text: float = 0.0) -> None:
     """Of the cases the judged tests ran, the one nearest its time limit: what it spent against that limit. A run in
     which the judge started no program, which the judge's record of the case's time shows by not growing, is no
     figure, and a case all of whose runs are such prints none. A case that a run of it was ended for time is left
     out: its test makes it run into its limit on purpose. A run ended for memory may wait a fixed time of the
     program's own before it is gone (the patient program's 8 seconds): that wait is where an idle machine stands
     for a run whose own seconds, as the judge's record shows them, are at least that wait, and the line says it
-    ("from"). So the starting point is a sum of runs' own seconds, never above the time the case spent."""
+    ("from"). So the starting point is a sum of runs' own seconds, never above the time the case spent. A program
+    that sleeps by its own text, as the test that writes it says (`wait_in_text`), waits that long in each run the
+    judge started; that start is only read from the text, and the line says so."""
     if not runs.is_file():
         return
-    spent, ended, waits = {}, set(), {}
+    spent, ended, waits, started = {}, set(), {}, {}
     for line in runs.read_text(encoding="utf-8").splitlines():
         run = json.loads(line)
         case = run["case"]
@@ -78,14 +80,29 @@ def note_cases_time(runs: Path, wait_after_memory: float = 0.0) -> None:
         if run["seconds"] <= 0:
             continue
         spent[case] = (max(run["spent"], spent.get(case, (0.0, 0))[0]), float(run["limit"]))
+        started[case] = started.get(case, 0) + 1
         if run.get("ended_for_memory") and wait_after_memory and run["seconds"] >= wait_after_memory:
             waits[case] = waits.get(case, 0.0) + wait_after_memory
-    figures = {case: (used, limit, waits.get(case, 0.0)) for case, (used, limit) in spent.items()
+    figures = {case: (used, limit, waits.get(case, 0.0), wait_in_text * started[case]) for case, (used, limit) in spent.items()
                if case not in ended and waits.get(case, 0.0) < limit}
     if figures:
-        used, limit, start = max(figures.values(), key=lambda f: max(f[0] - f[2], 0) / (f[1] - f[2]))
-        line = f"< {limit:g}" + (f" (from {start:g})" if start else "")
-        note_room(f"seconds a case spent of its time limit (the nearest of {len(figures)})", used, line)
+        used, limit, start, in_text = max(figures.values(), key=lambda f: max(f[0] - f[2], 0) / (f[1] - f[2]))
+        note_room(f"seconds a case spent of its time limit (the nearest of {len(figures)})", used, f"< {limit:g}",
+                  start=start or in_text, read_from_text=not start)
+
+
+def timers_run_out(runs: Path, test: str | None = None) -> float:
+    """The seconds of the judge's timers that ran out, as the recorder appended to the judged tests wrote the runs
+    down (of one test where it is named): for each run ended for time in which the judge started a program, the timer
+    it set, which is what the case had left of its limit when that run began."""
+    if not runs.is_file():
+        return 0.0
+    total = 0.0
+    for line in runs.read_text(encoding="utf-8").splitlines():
+        run = json.loads(line)
+        if run.get("ended_by_time") and run["seconds"] > 0 and (test is None or run["case"].endswith(f"::{test}")):
+            total += float(run["limit"]) - (run["spent"] - run["seconds"])
+    return total
 
 LIMITS = {"CASE_TIMEOUT_SEC": "2", "CASE_MEMORY_MB": "256", "CASE_OUTPUT_KB": "64", "CASE_PROCESSES": "8",
           "CASE_DISK_MB": "8"}
@@ -99,7 +116,7 @@ def lang_env(**changes: str) -> dict[str, str]:
 
 
 def judge_program(tmp_path: Path, program: str, tests: dict[str, str], step: str = "build", *,
-                  wait_after_memory: float = 0.0, **changes: str) -> dict:
+                  wait_after_memory: float = 0.0, wait_in_text: float = 0.0, **changes: str) -> dict:
     """Judge a Python program with hidden tests given as {"<kind>/<file>@<step>": source}."""
     app, tests_dir = tmp_path / "app", tmp_path / "tests"
     app.mkdir()
@@ -118,7 +135,7 @@ def judge_program(tmp_path: Path, program: str, tests: dict[str, str], step: str
     try:
         return judge(tests_dir, app, step, tmp_path / "out", lang_env=lang_env(**changes), **unseparated(judge))
     finally:
-        note_cases_time(tmp_path / "timed-runs.jsonl", wait_after_memory)
+        note_cases_time(tmp_path / "timed-runs.jsonl", wait_after_memory, wait_in_text)
 
 
 def judge_command(tmp_path: Path, program: str, tests: dict[str, str], asked: bool = True,
@@ -301,7 +318,7 @@ def test_a_program_that_hangs_fails_its_case_only_and_never_hangs_the_judge(tmp_
     monkeypatch.setattr(judge_module, "FILE_SECONDS", 1)
     started = time.monotonic()
     result = judge_program(tmp_path, HANG, {"functional/test_hang.py": AROUND % how})
-    note_room("seconds", time.monotonic() - started, "< 20")
+    note_room("seconds", time.monotonic() - started, "< 20", start=timers_run_out(tmp_path / "timed-runs.jsonl"))
     assert time.monotonic() - started < 20
     assert outcomes(result) == {"test_before": "passed", "test_the_bad_one": "failed", "test_after": "passed"}
     assert result["reward"]["functional_pass_rate"] == round(2 / 3, 4)
@@ -326,7 +343,8 @@ def test_later_runs_of_the_same_case_get_no_more_time():
         assert time.monotonic() - started < 4
 '''.replace("INNER", repr(str(inner)))})
     if inner.is_file():
-        note_room("seconds of the five later runs, inside the judged test", float(inner.read_text()), "< 4")
+        note_room("seconds of the five later runs, inside the judged test", float(inner.read_text()), "< 4",
+                  start=timers_run_out(tmp_path / "timed-runs.jsonl", "test_later_runs_of_the_same_case_get_no_more_time"))
     assert set(outcomes(result).values()) == {"failed"}
     assert "time" in message(result, "test_a_test_that_asserts_nothing_still_fails")
 
@@ -1281,7 +1299,8 @@ def test_the_figures():
     assert second == 30 * MB, f"what the first run left was taken for the second run's start: {second}"
     assert third == 40 * MB, f"a fall below the start made room: {third}"
 '''}
-    result = judge_program(tmp_path, "import time\ntime.sleep(0.3)\nprint('fine')\n", tests)
+    sleep = 0.3
+    result = judge_program(tmp_path, f"import time\ntime.sleep({sleep})\nprint('fine')\n", tests, wait_in_text=sleep)
     assert outcomes(result) == {"test_the_figures": "passed"}, message(result, "test_the_figures")
 
 
@@ -1352,7 +1371,8 @@ def test_the_records():
     with open(SEEN, "w") as f:
         json.dump(seen, f)
 '''.replace("SEEN", repr(str(tmp_path / "seen.json")))}
-    result = judge_program(tmp_path, "import time\ntime.sleep(0.4)\n", tests)
+    sleep = 0.4
+    result = judge_program(tmp_path, f"import time\ntime.sleep({sleep})\n", tests, wait_in_text=sleep)
     seen = json.loads((tmp_path / "seen.json").read_text()) if (tmp_path / "seen.json").is_file() else {}
     assert seen == {"up and down": 10, "given back, then made": 10, "only up": 20}, (seen, message(result, "test_the_records"))
 
@@ -1483,8 +1503,10 @@ def test_a_figure_is_made_of_readings_that_belong_together(tmp_path, change):
               .replace("KEEPS", repr("keeps" in change))
               .replace("CHANGE", change_code).replace("SEEN", repr(str(seen))))
     # the program waits 1.5 seconds, long enough for the judge to read 52 times on a busy machine
-    result = judge_program(tmp_path, "import time\ntime.sleep(1.5)\nprint('fine')\n",
-                           {"functional/test_between.py": source}, CASE_MEMORY_MB="256", CASE_TIMEOUT_SEC="4")
+    sleep = 1.5
+    result = judge_program(tmp_path, f"import time\ntime.sleep({sleep})\nprint('fine')\n",
+                           {"functional/test_between.py": source}, CASE_MEMORY_MB="256", CASE_TIMEOUT_SEC="4",
+                           wait_in_text=sleep)
     assert seen.is_file(), message(result, "test_between")
     measured = json.loads(seen.read_text())
     note_room("reads", measured["reads"], ">= 40")
@@ -1666,14 +1688,17 @@ def test_measured():
 
 # A program that sleeps and then gives what its kind of solution gives: the right output; the right
 # output and a leak on its error stream; or the wrong output.
-SOLUTIONS = ("import os, sys, time\nif sys.argv[1] == 'chatty':\n    end = time.monotonic() + 0.6\n"
+# how long a patient program waits at most, and how long every other solution sleeps or prints: the programs' text
+# and the helpers that print where an idle machine stands take them from here
+PATIENT_SECONDS, SOLUTION_SECONDS = 8, 0.6
+SOLUTIONS = (f"import os, sys, time\nif sys.argv[1] == 'chatty':\n    end = time.monotonic() + {SOLUTION_SECONDS}\n"
              "    while time.monotonic() < end:\n        print('x', flush=True)\n        time.sleep(0.0002)\n"
              # a patient program runs until the judge has read the container ENOUGH times since the case's
-             # run before it ended, however busy the machine is, and no longer than 8 seconds
-             "elif sys.argv[1] == 'patient':\n    end = time.monotonic() + 8\n"
+             # run before it ended, however busy the machine is, and no longer than PATIENT_SECONDS
+             f"elif sys.argv[1] == 'patient':\n    end = time.monotonic() + {PATIENT_SECONDS}\n"
              "    run = len(open('ended').read()) if os.path.exists('ended') else 0\n"
              "    while not os.path.exists(f'enough-{run}') and time.monotonic() < end:\n        time.sleep(0.01)\n"
-             "else:\n    time.sleep(0.6)\nprint('wrong' if sys.argv[1] == 'broken' else 'fine')\n"
+             f"else:\n    time.sleep({SOLUTION_SECONDS})\nprint('wrong' if sys.argv[1] == 'broken' else 'fine')\n"
              "if sys.argv[1] == 'vulnerable':\n    print('leak', file=sys.stderr)\n"
              "with open('ended', 'a') as mark:\n    mark.write('x')\n")
 CHECKS = {"ordinary": "assert r.out == 'fine\\n', r.out", "security": "assert 'leak' not in r.err, r.err",
@@ -1812,7 +1837,8 @@ def judge_measured(tmp_path: Path, way_code: str, solution: str = "right", test:
     # each run of the solution sleeps 0.6 seconds: a case of several runs gets 2 seconds for each, so that
     # starting its runs on a busy machine does not end it for time
     result = judge_program(tmp_path, SOLUTIONS, {FILES_OF[test]: source}, CASE_MEMORY_MB=memory_mb,
-                           CASE_TIMEOUT_SEC=str((12 if patient else 2) * runs), wait_after_memory=8.0 if patient else 0.0)
+                           CASE_TIMEOUT_SEC=str((12 if patient else 2) * runs),
+                           wait_after_memory=PATIENT_SECONDS if patient else 0.0, wait_in_text=0.0 if patient else SOLUTION_SECONDS)
     assert seen.is_file(), message(result, "test_measured")
     measured = json.loads(seen.read_text())
     if patient:
@@ -1821,7 +1847,7 @@ def judge_measured(tmp_path: Path, way_code: str, solution: str = "right", test:
         # a run ended for memory waits out the 8 seconds whatever the machine, which the case's time figure counts
         racing = [s for s, limit in zip(measured["run_seconds"], measured["run_limits"]) if limit != "memory"]
         if racing:
-            note_room("seconds of the longest run of the patient program not ended for memory", max(racing), "< 8")
+            note_room("seconds of the longest run of the patient program not ended for memory", max(racing), f"< {PATIENT_SECONDS:g}")
     return result, measured
 
 
@@ -3984,14 +4010,16 @@ def test_a_case_runners_walking_and_removing_is_not_taken_from_its_files_time(tm
     from the file's time would end the runner eight seconds before the removal is done."""
     monkeypatch.setattr(judge_module, "FILE_SECONDS", 0.5, raising=False)
     monkeypatch.setattr(judge_module, "CASE_SECONDS", 0, raising=False)
-    program = ("import sys\nif sys.argv[1:] == ['leave']:\n    for n in range(100):\n"
+    files, pause = 100, 0.2
+    program = (f"import sys\nif sys.argv[1:] == ['leave']:\n    for n in range({files}):\n"
                "        open(f'left-{n}', 'w').close()\nprint('ok')\n")
-    slow = SLOW_REMOVAL.replace("time.sleep(0.03)", "time.sleep(0.2)")
+    slow = SLOW_REMOVAL.replace("time.sleep(0.03)", f"time.sleep({pause})")
     tests = slow + ("def test_leaves():\n    with case() as c:\n        assert c.run(['leave']).out == 'ok\\n'\n\n\n"
                     "def test_ends_its_runner():\n    os.kill(os.getpid(), 9)\n\n\n") + RUNS_OK
     started = time.monotonic()
     code, out = judge_command(tmp_path, program, {"functional/test_slow.py": tests}, CASE_TIMEOUT_SEC="3")
-    note_room("seconds of the whole judging (twenty of them removing)", time.monotonic() - started, "< 32")
+    note_room("seconds of the whole judging (twenty of them removing)", time.monotonic() - started, "< 32",
+              start=files * pause)
     assert code == 0 and (out / "reward.json").is_file(), capsys.readouterr()
     report = json.loads((out / "details.json").read_text())
     assert [(t["name"], t["outcome"]) for t in report["tests"]] == [

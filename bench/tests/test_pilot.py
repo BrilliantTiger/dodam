@@ -896,24 +896,26 @@ def wait_ready(tmp_path, within=10.0):
 
 
 def test_a_timeout_asks_harbor_to_stop_and_ends_its_whole_process_group(tmp_path):
-    started = time.monotonic()
-    code = pilot.run_subprocess(start_stand_in(tmp_path, "polite"), dict(os.environ), tmp_path / "h.log", 2.0,
+    started, timeout = time.monotonic(), 2.0
+    code = pilot.run_subprocess(start_stand_in(tmp_path, "polite"), dict(os.environ), tmp_path / "h.log", timeout,
                                 grace=10.0, term_grace=2.0)
     assert code == pilot.TIMEOUT_RETURNCODE
     assert (tmp_path / "stopped-politely").exists()  # Harbor gets the chance to clean up first
     assert gone(int((tmp_path / "child.pid").read_text()))
-    note_room("seconds", time.monotonic() - started, "< 20")
+    # the runner's timer ran out: where an idle machine stands
+    note_room("seconds", time.monotonic() - started, "< 20", start=timeout)
     assert time.monotonic() - started < 20
     assert "time limit" in (tmp_path / "h.log").read_text()
 
 
 def test_a_harbor_that_ignores_the_stop_is_killed_with_its_group(tmp_path):
-    started = time.monotonic()
-    code = pilot.run_subprocess(start_stand_in(tmp_path, "stubborn"), dict(os.environ), tmp_path / "h.log", 2.0,
-                                grace=1.0, term_grace=1.0)
+    started, timeout, grace, term_grace = time.monotonic(), 2.0, 1.0, 1.0
+    code = pilot.run_subprocess(start_stand_in(tmp_path, "stubborn"), dict(os.environ), tmp_path / "h.log", timeout,
+                                grace=grace, term_grace=term_grace)
     assert code == pilot.TIMEOUT_RETURNCODE
     assert gone(int((tmp_path / "child.pid").read_text()))
-    note_room("seconds", time.monotonic() - started, "< 20")
+    # the runner's timer and the two waits it gives a Harbor that ignores the stop ran out: where an idle machine stands
+    note_room("seconds", time.monotonic() - started, "< 20", start=timeout + grace + term_grace)
     assert time.monotonic() - started < 20
 
 
