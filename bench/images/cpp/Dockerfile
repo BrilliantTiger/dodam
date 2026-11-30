@@ -9,7 +9,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       g++=4:14.2.0-1 g++-14=14.2.0-19 cmake=3.31.6-2 make=4.4.1-2 \
       libsqlite3-dev=3.46.1-7+deb13u2 libssl-dev=3.5.7-1~deb13u3 libjsoncpp-dev=1.9.6-3 \
-      uuid-dev=2.41.5-0+deb13u1 zlib1g-dev=1:1.3.dfsg+really1.3.1-1+b1 \
+      uuid-dev=2.41.5-0+deb13u1 zlib1g-dev=1:1.3.dfsg+really1.3.1-1+deb13u1 \
       python3=3.13.5-1 python3-venv=3.13.5-1 \
  && rm -rf /var/lib/apt/lists/*
 
