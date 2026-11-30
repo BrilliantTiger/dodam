@@ -97,11 +97,21 @@ def test_a_test_keeps_its_share_when_tests_come_in_beside_it(examples):
     assert after["tests/test_b.py::test_new"] == [2]
 
 
-def listed_to_run_alone() -> list[str]:
+def lines_to_run_alone() -> list[str]:
     path = BENCH / "tests" / "run-alone.txt"
     if not path.is_file():
         return []
     return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")]
+
+
+def listed_to_run_alone() -> list[str]:
+    return [line.split("  # ", 1)[0].strip() for line in lines_to_run_alone()]
+
+
+def test_every_case_listed_to_run_alone_names_its_reason():
+    lines = lines_to_run_alone()
+    assert lines and all("  # " in line and line.split("  # ", 1)[1].strip() for line in lines), \
+        [line for line in lines if "  # " not in line]
 
 
 def test_the_two_shares_and_the_part_that_runs_alone_run_each_test_of_the_judges_file_once_in_its_order():
@@ -132,7 +142,7 @@ def test_every_case_listed_to_run_alone_is_a_test_of_the_file_and_stands_once():
 
 
 def test_a_case_the_list_names_leaves_its_share_and_runs_in_the_part_alone(examples):
-    (examples / "tests" / "run-alone.txt").write_text("# cases that run alone\ntests/test_a.py::test_two\n", encoding="utf-8")
+    (examples / "tests" / "run-alone.txt").write_text("# cases that run alone\ntests/test_a.py::test_two  # a reason\n", encoding="utf-8")
     shares = shares_of(examples)
     assert "tests/test_a.py::test_two" not in shares
     assert shares == {node: [k] for node, k in SHARES_OF_EXAMPLES.items() if node != "tests/test_a.py::test_two"}
@@ -140,6 +150,50 @@ def test_a_case_the_list_names_leaves_its_share_and_runs_in_the_part_alone(examp
     assert done.returncode == 0 and node_ids(done) == ["tests/test_a.py::test_two"], done.stdout + done.stderr
     # without a share and without --alone every test is collected, the listed one too
     assert sorted(node_ids(collect(examples, "tests"))) == sorted(SHARES_OF_EXAMPLES)
+
+
+JUDGES_FILE = '''from conftest import note_room
+
+
+def test_with_a_figure():
+    note_room("seconds", 0.5, "< 2")
+
+
+def test_without_a_figure():
+    pass
+'''
+
+
+@pytest.fixture
+def judges_file(examples):
+    """The examples' folder with a file named as the judge's tests: one test prints a figure, one does not."""
+    (examples / "tests" / "test_cli_judge.py").write_text(JUDGES_FILE, encoding="utf-8")
+    return examples
+
+
+def ran(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args], cwd=cwd,
+                          capture_output=True, text=True, timeout=300)
+
+
+def test_a_test_of_the_judges_file_that_prints_no_figure_fails_its_part_unless_it_is_listed_with_a_reason(judges_file, tmp_path):
+    said = "a test of the judge's file printed no figure and is listed nowhere with a reason: tests/test_cli_judge.py::test_without_a_figure"
+    done = ran(judges_file, "--share", "1/1", f"--basetemp={tmp_path / 'one'}", "tests/test_cli_judge.py")
+    assert done.returncode == 1, done.stdout[-2000:] + done.stderr[-2000:]
+    assert said in done.stdout + done.stderr, done.stdout[-2000:] + done.stderr[-2000:]
+    (judges_file / "tests" / "run-alone.txt").write_text(
+        "tests/test_cli_judge.py::test_without_a_figure  # it prints no figure\n", encoding="utf-8")
+    for asked in (("--share", "1/1"), ("--alone",)):
+        done = ran(judges_file, *asked, f"--basetemp={tmp_path / asked[0].strip('-')}", "tests/test_cli_judge.py")
+        assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+        assert said not in done.stdout + done.stderr
+
+
+def test_a_case_listed_to_run_alone_without_its_reason_is_refused(judges_file):
+    (judges_file / "tests" / "run-alone.txt").write_text("tests/test_cli_judge.py::test_without_a_figure\n", encoding="utf-8")
+    done = collect(judges_file, "--alone", "tests")
+    assert done.returncode == 4, done.stdout[-2000:] + done.stderr[-2000:]
+    assert "every case listed to run alone names its reason after '  # ': 'tests/test_cli_judge.py::test_without_a_figure'" in done.stderr, done.stderr[-2000:]
 
 
 def test_the_part_alone_is_never_asked_together_with_a_share(examples):
