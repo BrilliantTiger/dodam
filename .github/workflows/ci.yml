@@ -237,3 +237,75 @@ jobs:
       - name: Take out each second line and run every test of the judge and of the vetting tool
         working-directory: bench
         run: python experiments/check_protections.py --second-lines
+
+  language-images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Every language image is built, one after the other, and the judge's tests that need that image run in it. The
+    # judge refuses some calls of the program it judges, and what a runtime does then differs between the languages,
+    # so a change of the judge or of an image shows here in each of the seven. In each image a program of the
+    # language copies a file, sends one over a local socket, copies one connection into another and serves one
+    # through the web framework of the language's prepared web solutions, and the library calls that are pinned as
+    # failing still fail; a helper of a task is named like no module of that image's Python for the judge; and in
+    # the Java image a served program makes its temporary files where a Python one does, beside the Python image
+    # built before it. An image that does not build, a test that fails and a test that is skipped are each written
+    # down with the image's name, the next image is built all the same, and the job fails at the end naming every
+    # image that failed. A build's whole output is printed when it fails.
+    # The line for job times: over the job's first attempts the median takes at most 0.42 of the time limit and the
+    # largest at most 0.58. Beyond that the limit holds room for one test that does not end: a judging in an image is
+    # given up after at most 20 minutes, and the test fails in its own words. So the limit is the smallest multiple of
+    # 5 minutes at least the median over 0.42, the largest over 0.58, and the largest and 20. Over six first attempts
+    # on side runs of 30 November 2026 (342 to 461 s): max(6.29 / 0.42 = 14.98, 7.68 / 0.58 = 13.25, 7.68 + 20 =
+    # 27.68) = 27.68, so 30.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Build each language's image and run the judge's tests in it
+        working-directory: bench
+        run: |
+          failed=()
+          for lang in python typescript java csharp go rust cpp; do
+            echo "::group::The $lang image"
+            echo "Disk left before the build: $(df -B1M --output=avail / | tail -1 | tr -d ' ') MB"
+            start=$SECONDS
+            if docker build --progress=plain -f "images/$lang/Dockerfile" -t "dodam-bench/$lang:dev" images > "build-$lang.log" 2>&1; then
+              echo "Built in $((SECONDS - start)) s, $(docker image inspect --format '{{.Size}}' "dodam-bench/$lang:dev") bytes"
+              tests=("tests/test_cli_runtimes.py::test_each_runtime_copies_sends_relays_and_serves_a_file_whole_under_the_judges_filter[$lang]"
+                     "tests/test_cli_runtimes.py::test_no_helper_may_be_named_like_a_module_of_the_judges_python[$lang]")
+              if [ "$lang" = java ]; then
+                tests+=("tests/test_cli_runtimes.py::test_a_served_java_program_makes_its_temporary_files_where_a_python_one_does")
+              fi
+              start=$SECONDS
+              set +e
+              python -m pytest -q -p no:cacheprovider -rs --durations=0 "${tests[@]}" > "tests-$lang.log" 2>&1
+              code=$?
+              set -e
+              cat "tests-$lang.log"
+              echo "Tested in $((SECONDS - start)) s"
+              if [ "$code" -ne 0 ]; then
+                failed+=("The judge's tests failed in the $lang image.")
+              elif grep -q "skipped" "tests-$lang.log"; then
+                failed+=("A test was skipped in the $lang image, in the job that is there to run it.")
+              fi
+            else
+              cat "build-$lang.log"
+              failed+=("The $lang image did not build.")
+            fi
+            echo "Disk left after the $lang image: $(df -B1M --output=avail / | tail -1 | tr -d ' ') MB"
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            for line in "${failed[@]}"; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+          echo "All seven images were built, and the judge's tests passed in each."
