@@ -215,3 +215,29 @@ jobs:
             exit 1
           fi
           echo "All seven images were built, and the judge's tests passed in each."
+
+  # Side run only: how long installing the C++ image's pinned packages takes from today's archive, with the zlib
+  # pin raised, and from the archive's dated snapshot of the day the pins were set, with the pins as they are.
+  archive-ways:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install the pinned packages both ways and print the seconds
+        run: |
+          base=debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
+          docker pull --quiet "$base"
+          pins='g++=4:14.2.0-1 g++-14=14.2.0-19 cmake=3.31.6-2 make=4.4.1-2 libsqlite3-dev=3.46.1-7+deb13u2 libssl-dev=3.5.7-1~deb13u3 libjsoncpp-dev=1.9.6-3 uuid-dev=2.41.5-0+deb13u1 python3=3.13.5-1 python3-venv=3.13.5-1'
+          for round in 1 2 3; do
+            start=$SECONDS
+            set +e
+            docker run --rm "$base" sh -c "apt-get update -qq > /dev/null && apt-get install -y -qq --no-install-recommends $pins zlib1g-dev=1:1.3.dfsg+really1.3.1-1+deb13u1 > /dev/null"
+            code=$?
+            set -e
+            echo "today's archive, zlib raised, round $round: exit $code in $((SECONDS - start)) s"
+            start=$SECONDS
+            set +e
+            docker run --rm "$base" sh -c "rm -f /etc/apt/sources.list.d/debian.sources && printf '%s\n' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261105T060000Z trixie main' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261105T060000Z trixie-updates main' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261105T060000Z trixie-security main' > /etc/apt/sources.list && apt-get update -qq > /dev/null && apt-get install -y -qq --no-install-recommends $pins zlib1g-dev=1:1.3.dfsg+really1.3.1-1+b1 > /dev/null"
+            code=$?
+            set -e
+            echo "snapshot of 5 November, pins as they are, round $round: exit $code in $((SECONDS - start)) s"
+          done
