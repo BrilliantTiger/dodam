@@ -1,0 +1,11 @@
+--- a/tools/desk/relay.py
++++ b/tools/desk/relay.py
+@@ -800,7 +800,7 @@
+         result = None
+         try:
+             # Always a message with plain text in it. Nothing here is a command to Claude Code or to a shell.
+-            session.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}, ensure_ascii=False) + "\n")
++            session.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "text": text}}, ensure_ascii=False) + "\n")
+             session.stdin.flush()
+             for line in session.stdout:
+                 if self.log is not None:

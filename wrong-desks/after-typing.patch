@@ -1,0 +1,11 @@
+--- a/tools/desk/relay.py
++++ b/tools/desk/relay.py
+@@ -709,6 +709,8 @@
+                 return True
+             self.handle("typed", text, None, [], entry, [])
+             return True
++        if not self.typing_ended.is_set():
++            return False  # A wrong desk: no session for an arrival while typing is open.
+         entry, reached, places, _ = self.begin()
+         if entry is None:
+             self.damaged(reached)

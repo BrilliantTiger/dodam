@@ -1,0 +1,34 @@
+--- a/tools/desk/relay.py
++++ b/tools/desk/relay.py
+@@ -361,6 +361,8 @@
+         self.exit_when_idle = exit_when_idle
+         self.retry_seconds = retry_seconds
+         self.quiet_seconds = quiet_seconds
++        # A wrong desk: an arrival split off from its item, and when the desk began.
++        self.split_off, self.split_done, self.began = None, False, time.monotonic()
+         # The same record, limits and one receiver as the session's tools.
+         self.desk = tools.Desk(plan["desk_env"])
+         self.spending = self.desk.lock["spending"]
+@@ -696,6 +698,13 @@
+         self.settle_placings()
+         if self.starts_nothing:
+             return False
++        # A wrong desk: the split-off arrival gets a session of its own, ahead of everything else, but late.
++        if self.split_off is not None and time.monotonic() - self.began >= 1.3:
++            split, self.split_off = self.split_off, None
++            entry, reached, _, _ = self.begin(typed=True)
++            if entry is not None:
++                self.handle("typed", split, None, [], entry, [])
++                return True
+         try:
+             text = self.typed_lines.get_nowait()
+         except queue.Empty:
+@@ -714,6 +723,8 @@
+             self.damaged(reached)
+             return False
+         number = entry["number"]
++        if len(places) > 1 and not self.split_done:
++            self.split_done, self.split_off = True, news_message(told(places[-1:]))
+         # The arrival stays in the kept list, in hand, until the session has dealt with it.
+         self.handle(f"item {number}", news_message(told(places)), number, entry["accounts"], entry, places)
+         return True

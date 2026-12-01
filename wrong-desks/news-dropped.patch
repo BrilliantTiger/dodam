@@ -1,0 +1,11 @@
+--- a/tools/desk/relay.py
++++ b/tools/desk/relay.py
+@@ -599,6 +599,8 @@
+         then does it leave the file. A stop between the two leaves it there, and the next placing or start counts it,
+         once: the record keeps the names of the placings it counted.
+         """
++        if self.typing_ended.is_set():
++            return 0  # A wrong desk: news after typing has ended is dropped.
+         events, malformed = read_events(output)
+         if malformed:
+             self.show(f"relay: {malformed} arrival(s) without an account's numeric id or in the wrong shape were not handled")

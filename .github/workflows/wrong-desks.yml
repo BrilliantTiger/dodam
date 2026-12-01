@@ -1,0 +1,57 @@
+# The test of fresh sessions against four wrong desks, on main, on the mended head and, for the last desk, on the
+# first head of the change; on a side branch only. Each job checks out one head whole, puts one wrong desk in place
+# (a small patch of the relay, kept beside this file) and runs only that test.
+name: wrong-desks
+on: push
+permissions:
+  contents: read
+jobs:
+  desk:
+    name: ${{ matrix.desk }} on ${{ matrix.head }}
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        include:
+          - {desk: split-late, head: main, ref: 5479f2fb78a3224d9039b73216b93f9f7d39cb02}
+          - {desk: split-late, head: mended, ref: 96b7992e5ddb97366c00b2a7a2386dae57979b63}
+          - {desk: after-typing, head: main, ref: 5479f2fb78a3224d9039b73216b93f9f7d39cb02}
+          - {desk: after-typing, head: mended, ref: 96b7992e5ddb97366c00b2a7a2386dae57979b63}
+          - {desk: news-dropped, head: main, ref: 5479f2fb78a3224d9039b73216b93f9f7d39cb02}
+          - {desk: news-dropped, head: mended, ref: 96b7992e5ddb97366c00b2a7a2386dae57979b63}
+          - {desk: no-content, head: main, ref: 5479f2fb78a3224d9039b73216b93f9f7d39cb02}
+          - {desk: no-content, head: mended, ref: 96b7992e5ddb97366c00b2a7a2386dae57979b63}
+          - {desk: no-content, head: first, ref: 189db7cdc06e1c13b661b035914e0d9930200bd2}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+          path: head
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: side
+      - name: Put the wrong desk in place
+        working-directory: head
+        run: |
+          git apply "../side/wrong-desks/${{ matrix.desk }}.patch"
+          git diff --stat
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the pinned test runner
+        working-directory: head/bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Run the test of fresh sessions against the wrong desk
+        working-directory: head/bench
+        run: |
+          set +e
+          python -m pytest -q -p no:cacheprovider tests/test_desk_lock.py -k test_every_item_gets_a_fresh_session_that_hears_of_that_item_only
+          code=$?
+          if [ "$code" = 0 ]; then verdict=passes; else verdict="fails (pytest exit $code)"; fi
+          echo "verdict: the test of ${{ matrix.head }} with the wrong desk ${{ matrix.desk }} $verdict"
+          exit "$code"
