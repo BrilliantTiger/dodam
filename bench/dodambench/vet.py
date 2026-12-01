@@ -21,7 +21,6 @@ import stat
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -32,7 +31,7 @@ from .convert import to_harbor, verifier_env
 from .judge import (LEFT_BEHIND, OUTCOMES, UNMEASURED, UNMEASURED_REASONS, JudgeFault, judge, names_of_tests,
                     reward_of)
 from .languages import LANGUAGES, Language
-from .places import output_problem
+from .places import output_problem, work_folder
 from .task import (PROCESS_CAP, Task, TaskError, TestFile, cases_mount, container_memory_mb, load_task,
                    materialize, task_problems)
 
@@ -480,7 +479,7 @@ def judge_in_image(image: str, tests_dir: Path, solution_dir: Path, out_dir: Pat
 def vet_in_image(task: Task, lang: str, out_dir: Path, image: str) -> list[dict]:
     results = []
     room = container_room(task, machine_memory_mb())
-    with tempfile.TemporaryDirectory(prefix="dodam-vet-") as work:
+    with work_folder(task, prefix="dodam-vet-") as work:
         harbor = to_harbor(task, lang, Path(work), image)
         for step in task.steps:
             for variant in task.solutions_for(lang, step.name):
@@ -569,7 +568,7 @@ def vet(task: Task, lang: str, out_dir: Path | str, cache_root: Path = SCAFFOLD_
     # on this machine the pinned dependency folders are the prepared scaffold's, not the image's
     lang_env["DEPS_DIR"] = str(scaffold) if scaffold and language.deps_links else ""
     results = []
-    with tempfile.TemporaryDirectory(prefix="dodam-vet-") as work:
+    with work_folder(task, prefix="dodam-vet-") as work:
         tests_dir = Path(work) / "tests"
         shutil.copytree(task.root / "tests", tests_dir, ignore=COPY_IGNORE)
         for step in task.steps:

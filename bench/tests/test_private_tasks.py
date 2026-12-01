@@ -626,7 +626,11 @@ def test_the_week_s_reading_stands_once_for_the_measurement_and_in_no_cell(tmp_p
 
 def test_a_batch_without_a_visibility_from_before_the_mark_is_private_unless_its_task_is_public(tmp_path):
     from dodambench import pilot_record
-    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO, visibility=None, marked=False))
+    batches = private_batches(in_private(tmp_path), TRIO, visibility=None, marked=False)
+    try:
+        data = pilot_record.collect(batches)
+    except pilot_record.RecordError as err:
+        pytest.fail(f"batches from before the mark were refused: {err}")
     assert data["visibility"] == "private" and "task" not in data
 
 
