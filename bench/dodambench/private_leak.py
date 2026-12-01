@@ -313,6 +313,9 @@ class Private:
                 self.part.not_read["names_not_decoded"] += 1
                 continue
             try:
+                if not entry.is_file(follow_symlinks=False):
+                    # a named pipe, a socket or a device: opening it may wait for ever, so it is not opened
+                    raise OSError("not a file")
                 data = path.read_bytes()
             except OSError:
                 self.part.not_read["files_not_read"] += 1
@@ -404,6 +407,10 @@ class Public:
                     if entry.is_symlink():
                         data = os.fsencode(os.readlink(entry.path))
                         self._piece(part, data, name, link=True)
+                    elif not entry.is_file(follow_symlinks=False):
+                        # a named pipe, a socket or a device: opening it may wait for ever, so it is not opened
+                        part.not_read["files_not_read"] += 1
+                        continue
                     else:
                         data = Path(entry.path).read_bytes()
                         self._piece(part, data, name, measured=not is_ignored(name))
@@ -651,6 +658,8 @@ def main(argv: list[str] | None = None) -> int:
         p.error("give --private, or --try-id, or --try-name")
     if a.try_name is not None and (not a.try_name or "/" in a.try_name or a.try_name in (".", "..")):
         p.error("--try-name takes a file's name, without a folder")
+    if a.try_id is not None and not a.try_id:
+        p.error("--try-id takes a task's id")
     try:
         if a.try_id is not None or a.try_name is not None:
             said, key = ((try_id(a.public, a.try_id), "id_stands_in_public") if a.try_id is not None

@@ -26,6 +26,7 @@ from typing import Iterable
 
 from dodambench.languages import LANGUAGES
 from dodambench.places import disagreement
+from dodambench.private_leak import ID_WORD
 
 SCHEMA = 2
 STATUSES = ("ok", "failed", "stopped", "skipped")
@@ -267,7 +268,8 @@ def collect(batch_dirs: Iterable[Path], not_counted: Iterable[Path] = ()) -> dic
     if len(forms) > 1:
         raise RecordError("public and private batches never go into one record")
     if forms == {"private"}:
-        return checked_form(collect_private(batch_dirs, not_counted))
+        data = checked_form(collect_private(batch_dirs, not_counted))
+        return naming_no_task(data, task_ids(batch_dirs + not_counted))
     batches, runs, other_batches, others = [], [], [], []
     for folder in batch_dirs:
         batch, batch_runs = read_batch(Path(folder))
@@ -346,9 +348,27 @@ PRIVATE_FORM = {
     **{f"{leaf}.*": VALUES for leaf in _COUNTED_BY_VALUE},
     **{f".cells.*.{leaf}": TASKS for leaf in _CELL_LEAVES},
 }
+# What a key may be where the table says "*", as a pattern of the whole key. The tool holds every such key to it
+# before it writes; a key of another kind stops the record. A value that was not given is counted under
+# NOT_GIVEN, and the pilot writes "agent default" as the model asked for when none was asked for.
+NOT_GIVEN = "not recorded"
+CELL_KEY = re.compile("|".join(re.escape(key) for key in ("measurement", *LANGUAGES)))  # a language, or the whole
+VERSION_KEY = re.compile(rf"(?:{VERSION.pattern})|{NOT_GIVEN}")
+MODEL_KEY = re.compile(rf"(?:{MODEL.pattern})|agent default|{NOT_GIVEN}")
+NUMBER_KEY = re.compile(rf"-?[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?|{NOT_GIVEN}")
+PRIVATE_FORM_KEYS = {
+    ".cells.*": CELL_KEY,
+    ".run.claude_code_pinned.*": VERSION_KEY, ".run.claude_code_observed.*": VERSION_KEY,
+    ".run.models.*": MODEL_KEY, ".run.model_asked_for.*": MODEL_KEY,
+    ".run.stop_at_weekly_percent.*": NUMBER_KEY, ".run.stop_at_five_hour_percent.*": NUMBER_KEY,
+    ".run.guard_agent_minutes_per_five_hours.*": NUMBER_KEY,
+}
+NOT_OF_ITS_KIND = "a key of the leaf {} of the public form is not of the kind its table gives; nothing was written"
+NAMES_A_TASK = "the public form names a task it was read from; nothing was written"
 
 
 _FORM_PLACES = [tuple(key.split(".")[1:]) for key in PRIVATE_FORM]
+_KEY_KINDS = {tuple(key.split(".")[1:]): kind for key, kind in PRIVATE_FORM_KEYS.items()}
 
 
 def _form_leaves(obj, place: tuple = ()):
@@ -362,26 +382,58 @@ def _form_leaves(obj, place: tuple = ()):
         yield place
 
 
-def _in_table(place: tuple) -> bool:
-    return any(len(line) == len(place) and all(a in ("*", b) for a, b in zip(line, place)) for line in _FORM_PLACES)
+def _lines_of(place: tuple) -> list[tuple]:
+    """The lines of the table that have the place's shape, a "*" standing for any key."""
+    return [line for line in _FORM_PLACES
+            if len(line) == len(place) and all(a in ("*", b) for a, b in zip(line, place))]
+
+
+def _of_its_kind(line: tuple, place: tuple) -> bool:
+    """Whether every key of the place that stands where the line has "*" is of the kind the table gives there."""
+    return all(a != "*" or bool(_KEY_KINDS.get(line[:n + 1]) and _KEY_KINDS[line[:n + 1]].fullmatch(b))
+               for n, (a, b) in enumerate(zip(line, place)))
 
 
 def _shown(place: tuple) -> str:
-    """The place as the table writes it: a key that the table matches by "*" (a language, a model, a version) is
-    written "*", so the refusal names the place and never a value."""
+    """The place as the table writes it: a key is written only where a line of the table names it by its letters;
+    every other key (a language, a model, a version, or one the table does not know) is written "*", so that a
+    refusal names the place and never a key or a value taken from data."""
     shown: list[str] = []
     for n, key in enumerate(place):
-        starred = any(len(line) > n and line[n] == "*" and list(line[:n]) == shown for line in _FORM_PLACES)
-        shown.append("*" if starred else key)
+        named = key == "[]" or any(len(line) > n and line[n] == key != "*" and list(line[:n]) == shown
+                                   for line in _FORM_PLACES)
+        shown.append(key if named else "*")
     return "." + ".".join(shown)
 
 
 def checked_form(data: dict) -> dict:
-    """The public form of private tasks, after every leaf was matched against the table; a leaf the table does
-    not name stops the record, and nothing is written."""
+    """The public form of private tasks, after every leaf was matched against the table: a leaf the table does
+    not name, or a key of a kind other than the one its table gives, stops the record, and nothing is written."""
     for place in _form_leaves(data):
-        if not _in_table(place):
+        lines = _lines_of(place)
+        if not lines:
             raise RecordError(f"the leaf {_shown(place)} of the public form is not in its table; nothing was written")
+        if not any(_of_its_kind(line, place) for line in lines):
+            raise RecordError(NOT_OF_ITS_KIND.format(_shown(place)))
+    return data
+
+
+def task_ids(batch_dirs: Iterable[Path]) -> set[str]:
+    """The id of the task of every batch given, as its summary says it."""
+    ids = set()
+    for folder in batch_dirs:
+        task = json.loads((Path(folder) / "summary.json").read_text(encoding="utf-8")).get("task")
+        if isinstance(task, str) and task:
+            ids.add(task)
+    return ids
+
+
+def naming_no_task(data: dict, ids: set[str]) -> dict:
+    """The public form, after the whole text that would be written (keys and values alike) was searched for the id
+    of every task it was read from, as a word; one found stops the record, and the message does not name it."""
+    text = to_text(data)
+    if any(re.search(ID_WORD.format(re.escape(task)), text) for task in ids):
+        raise RecordError(NAMES_A_TASK)
     return data
 
 
@@ -480,15 +532,19 @@ def _weekly(run: dict, when: str):
 def collect_private(batch_dirs: list[Path], not_counted: list[Path] = ()) -> dict:
     """The public form of a measurement of private tasks: the leaves of the run, and one cell for each language
     run by at least MIN_PRIVATE_TASKS tasks and one for the measurement made of those languages' runs."""
-    batches, entries, others = [], [], 0
+    batches, entries, others, other_stamps = [], [], 0, set()
     for folder in batch_dirs:
         batch, batch_runs = read_batch(Path(folder))
         batches.append((batch, batch_runs))
         entries += [(batch["task"], run) for run in batch_runs]
     for folder in not_counted:
-        others += len(read_batch(Path(folder))[1])
+        batch, batch_runs = read_batch(Path(folder))
+        others += len(batch_runs)
+        other_stamps.add(batch["started_utc"])
     if not entries:
         raise RecordError("no run was read")
+    if {batch["started_utc"] for batch, _ in batches} & other_stamps:
+        raise RecordError("a batch is given both as counted and as not counted")
     pairs = [(task, run["language"]) for task, run in entries]
     if len(set(pairs)) != len(pairs):
         raise RecordError("a language was run on one task in more than one of the batches")
@@ -529,34 +585,38 @@ def collect_private(batch_dirs: list[Path], not_counted: list[Path] = ()) -> dic
             "visibility": "private", "run": run, "cells": cells}
 
 
-def _leaves(obj, where: str = ""):
+def _leaves(obj, where: str = "", keys: tuple = ()):
+    """Every piece of text: where it stands, the keys of its place, whether it is a key, and the text."""
     if isinstance(obj, dict):
         for key, value in obj.items():
-            yield f"{where}.{key} (name)", key
-            yield from _leaves(value, f"{where}.{key}")
+            yield f"{where}.{key} (name)", keys + (str(key),), True, key
+            yield from _leaves(value, f"{where}.{key}", keys + (str(key),))
     elif isinstance(obj, list):
         for n, value in enumerate(obj):
-            yield from _leaves(value, f"{where}[{n}]")
+            yield from _leaves(value, f"{where}[{n}]", keys + ("[]",))
     elif isinstance(obj, str):
-        yield where, obj
+        yield where, keys, False, obj
 
 
-def problems(data, local_names: Iterable[str] = ()) -> list[str]:
-    """Every piece of text in a data file that could be a local detail: a path, an address, or a local name."""
+def problems(data, local_names: Iterable[str] = (), shown=None) -> list[str]:
+    """Every piece of text in a data file that could be a local detail: a path, an address, or a local name.
+    `shown` writes the place of each in what is printed (the public form of private tasks writes it as its table
+    does); by default the place is written as it stands."""
     names = [n.lower() for n in local_names if isinstance(n, str) and len(n) >= 3]
     found = []
-    for where, text in _leaves(data):
+    for where, keys, is_key, text in _leaves(data):
+        place = where if shown is None else shown(keys) + (" (name)" if is_key else "")
         low = text.lower()
         if where.endswith(".judge_said"):
             if not SAID.fullmatch(text):
-                found.append(f"{where}: not one plain sentence about one request")
+                found.append(f"{place}: not one plain sentence about one request")
         elif where == ".what":
             if not re.fullmatch(r"[A-Za-z ,']{1,120}", text):
-                found.append(f"{where}: not plain words")
+                found.append(f"{place}: not plain words")
         elif PATH_LIKE.search(text) or "/" in text or not PLAIN.fullmatch(text):
-            found.append(f"{where}: text that is not a plain name, version or time")
+            found.append(f"{place}: text that is not a plain name, version or time")
         if any(n in low for n in names):
-            found.append(f"{where}: carries a local name")
+            found.append(f"{place}: carries a local name")
     return found
 
 
@@ -588,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
     except (RecordError, OSError, ValueError) as err:
         print(f"pilot_record: {err}", file=sys.stderr)
         return 1
-    found = problems(data, local_names())
+    found = problems(data, local_names(), _shown if data.get("visibility") == "private" else None)
     if found:
         print("pilot_record: nothing was written; the values hold local details:", file=sys.stderr)
         for line in found:

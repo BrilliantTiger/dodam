@@ -472,7 +472,7 @@ def judge_in_image(image: str, tests_dir: Path, solution_dir: Path, out_dir: Pat
         # what the container left, if anything: a container that left nothing is read below
         subprocess.run(["docker", "cp", f"{name}:/logs/verifier/.", str(out_dir)], capture_output=True)
     finally:
-        subprocess.run(["docker", "rm", "--force", name], capture_output=True)
+        remove_container(name, task)
     return read_judging(out_dir, task, step, ended, timeout, separated=True)
 
 
@@ -528,6 +528,28 @@ def room_of(bounds: tuple[int, ...], limit_mb: int) -> float | None:
 
 
 PRIVATE_IN_AN_IMAGE = "a private task is judged only in its language's image; it is never judged on this machine"
+CONTAINER_LEFT = ("the judging container {} of a private task could not be removed; it may still hold the task's "
+                  "hidden tests and the solution")
+
+
+def remove_container(name: str, task: Task) -> None:
+    """Remove one judging container. For a private task the result is read: a container that may still stand
+    holds the task's hidden tests and the solution, so the vetting stops and names it, whatever the judging
+    said. It counts as gone when its removal succeeded, or when the container program then lists no container
+    of that name. A public task's removal is not read, as before."""
+    if not task_is_private(task):
+        subprocess.run(["docker", "rm", "--force", name], capture_output=True)
+        return
+    try:
+        if subprocess.run(["docker", "rm", "--force", name], capture_output=True).returncode == 0:
+            return
+        listed = subprocess.run(["docker", "ps", "--all", "--quiet", "--filter", f"name=^{name}$"],
+                                capture_output=True, text=True)
+        if listed.returncode == 0 and not listed.stdout.strip():
+            return
+    except OSError:
+        pass
+    raise VetError({"file": "vet", "key": "container", "message": CONTAINER_LEFT.format(name)})
 
 
 def judged_here_problem(task: Task, image: str | None) -> str | None:

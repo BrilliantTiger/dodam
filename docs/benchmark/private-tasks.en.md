@@ -21,13 +21,15 @@ tests, so that the two are not mixed.
   refuses a task whose marks disagree before it writes anything.
 - The tools are told where it is only by the command they are given: a task's folder, or `--private` followed
   by the private checkout's root. No environment variable, setting file or default names the place.
-- What a tool makes of a private task goes to three places and no other: the private checkout that holds the
-  task, its temporary work folders too; a temporary folder the tool itself makes and removes; and five fields of
-  each run in the pilot's five-hour guard file, which stands beside the token because it must count every run of
-  the account (described below). The one thing that leaves is the public form of a measurement's records,
-  described below.
-- Nothing else of a private task goes anywhere: not its text, tests, test names, solutions or file names. A
-  session that has seen private tasks writes elsewhere only counts, and yes or no.
+- What each tool does with the bytes of a private task, and where they stand while it does, is said row by row in
+  the table under "What the tools do with a private task", each row with the test that holds it or the words
+  "not held".
+- No tool writes a file of a private task into a public checkout or into a folder that is in neither checkout
+  (`test_a_private_task_s_output_goes_only_to_its_own_private_checkout`, `test_every_tool_by_field_and_place`).
+- The one thing that goes to the public repository is the public form of a measurement's records, described
+  below (`test_the_form_s_table_names_every_leaf_with_its_kind`,
+  `test_a_form_that_names_a_task_is_refused_and_the_id_is_not_printed`).
+- A session that has seen private tasks writes elsewhere only counts, and yes or no.
 
 ## Adding a private task
 
@@ -40,8 +42,8 @@ tests, so that the two are not mixed.
    test file's name the same way before the task is committed:
    `python -m dodambench.private_leak --public <public checkout> --try-name <name>` says whether a file of that
    name stands in the public checkout's folder (ignored files too), its index or any tree of its git store, and a
-   name that stands is not taken. An id or a test file's name that stands in public before its task is made would
-   make every later answer of the leak check "yes".
+   name that stands is not taken. An empty id or name is refused. An id or a test file's name that stands in
+   public before its task is made would make every later answer of the leak check "yes".
 2. Check its format, from the public checkout's `bench` folder:
    `python -m dodambench.task <private checkout>/tasks/<id>` for the one task, or
    `python -m dodambench.task --all --private <private checkout>` for every task of both places. Without
@@ -71,8 +73,9 @@ whose id is the id of a public task.
 
 ## What the tools do with a private task
 
-Each tool treats it exactly as a public task, through the same code, with two differences: where its output may
-go, and that the vetting judges it in its language image only. The converter (the harness's task), the vetting
+Each tool treats it exactly as a public task, through the same code, with four differences: where its output may
+go; that the vetting judges it in its language image only; that the pilot's guard file holds five fields of its
+run; and that the vetting stops when the removal of a container that judged it cannot be confirmed. The converter (the harness's task), the vetting
 (its results) and the pilot (its batch, and in it the harness's task and the harness's own folder of the run)
 write what they make of a private task inside the private checkout that holds the task. The vetting's temporary
 work folder for a private task stands there too,
@@ -87,20 +90,34 @@ The pilot's five-hour guard is one file per user, beside the token and outside t
 must count every run of the account: it cannot leave a private run out without counting less. Of a run of a
 private task it holds five fields and nothing else: the entry's own random id, when the run started, when it
 ended, the agent's seconds, and the longest time the run could take. It holds neither the batch's stamp, nor the
-language, nor the process; no id, name, path or text of the task. The entry leaves the file when it can no longer
+language, nor the pilot's process id; no id, name, path or text of the task. The entry leaves the file when it can no longer
 count, as every entry does.
 
 The vetting judges a private task only in its language image. On this machine its solutions would be built in a
 folder beside the dependency folders of the scaffold cache, which stands inside the public checkout, and what a
 build writes there has not been measured; so `--unseparated` refuses a private task before it makes anything.
 
-What the tools do not hold. The harness names its containers and networks after the task's folder, so while a
-private task runs, the container machine holds names that carry its id. The tools remove the containers and
-networks of a run and nothing else. What a run leaves in the container machine (images, a build cache) and what
-the harness itself puts into the system's temporary folder have not been measured. The guard's file, which
-every session of the user can read, tells that a run of some private task ran, when, for how long, and the
-longest time it was allowed. Keeping these from the sessions that must not see private tasks belongs to their
-confinement, which is not built.
+Where the bytes of a private task stand while the tools work. Each row is one thing a tool does with them; a row
+that no test holds says "not held".
+
+| What a tool does | Which bytes | Where | For how long | Who takes them away | Held by |
+|---|---|---|---|---|---|
+| The converter, the vetting and the pilot write what they make of the task | the harness's task (statements, environment, hidden tests, solutions), the vetting's results, the pilot's batch with its records and the harness's folder of the run | the folder given, which must lie inside the private checkout that holds the task (its ignored `out/` folder) | until someone removes them | whoever works in the private checkout | `test_a_private_task_s_output_goes_only_to_its_own_private_checkout`, `test_the_harness_s_folders_of_a_private_task_stand_in_its_private_checkout` |
+| The vetting makes a temporary work folder | the harness's task | the private checkout's ignored `out/work/` folder | while the vetting runs | the vetting, at its end, also when it fails; a run that is cut off leaves it there | `test_the_vetting_s_work_folder_of_a_private_task_stands_in_its_private_checkout` |
+| The pilot enters each run in its five-hour guard file | five fields: the entry's random id, when the run started, when it ended, the agent's seconds, the longest time the run could take | the guard's file, one per user, beside the token, outside both checkouts | until five hours after the run's end, or, when no end was recorded, after its start and its longest time | the pilot, at its first write after that | `test_the_guard_s_entry_of_a_private_run_holds_five_fields_when_entered_and_when_ended`, `test_the_guard_s_file_holds_nothing_of_the_private_task` |
+| Each write of the guard's file goes through a temporary file | the same five fields, with the file's other entries | beside the guard's file, under a name that carries the pilot's process id | from its making to its rename; a pilot killed hard between the two leaves it | the rename; one left by a killed pilot only a later pilot with the same process id takes away | not held (the lock file beside it holds no byte) |
+| The vetting judges each solution in a container | copies of the task's hidden tests, with the judge, and of the one solution | a container of the container machine, named `dodam-vet-` and twelve random hexadecimal characters, which carry no id | while that solution is judged | the vetting, which reads the result of the removal: when the removal cannot be confirmed, the vetting stops, names the container and ends with an exit code that is not zero, whatever the judging said | `test_a_judging_container_of_a_private_task_that_cannot_be_removed_stops_the_vetting` |
+| The pilot runs the harness, whose containers solve and judge the task | the task's statement and environment, and, once the agent has ended, its hidden tests | containers and networks of the container machine, whose names begin with the task's id (its first 32 characters) | while the run lasts | the pilot removes the containers and networks of the run and counts what stays (`containers_left` in the record); it does not start the task while containers of an earlier run of it still stand | `test_containers_left_after_harbor_exits_on_its_own_are_removed`, `test_containers_that_stay_after_harbor_exits_on_its_own_stop_the_batch`, `test_leftover_containers_of_another_language_of_the_task_keep_a_run_from_starting` (on a public task, through the same code) |
+| The solving agent is given the statement and the environment | the statement of each step and the task's environment | the agent's container; the agent works on the statement, so the statement goes to the model that solves, as every task's statement does | as long as the model's service keeps what it is sent | nobody here | not held |
+| A run leaves things behind | images built from the task's environment and a build cache; what the harness itself puts into the system's temporary folder | the container machine; the system's temporary folder | not measured | nobody | not held, not measured |
+| The format check and the vetting say what they find | the task's own diagnostics and results, by file, step and solution | the terminal of the session that runs them | that session | that session | not held |
+| The leak check reads every private file | the files of every private task | the leak check's own memory; it prints counts and its answer only | while it runs | its end | `test_the_tool_prints_counts_and_its_answer_and_no_figure_of_a_private_file` |
+| The record tool writes the public form of a measurement | sums and counts per language and for the whole measurement, never by task | `bench/records` of the public repository | for good | nobody | `test_the_form_s_table_names_every_leaf_with_its_kind`, `test_a_form_that_names_a_task_is_refused_and_the_id_is_not_printed` |
+
+The rows that say "not held", and the guard's file, which every session of the user can read (it tells that a
+run of some private task ran, when, for how long, and the longest time it was allowed), are what the confinement
+of the sessions that must not see private tasks has to cover; it is not built. Who can read a container while it
+runs, and what stays in the container machine after a run, are still open and are argued on 3 December 2026.
 
 ## What a record may hold
 
@@ -108,21 +125,32 @@ The full records of a measurement of private tasks — by task, by step and by t
 repository, in its `records/` folder.
 
 The public record, which goes to `bench/records`, is made by the record tool. It reads a private batch only from
-inside a private checkout. One table in the tool names every leaf of the public form and its kind. Before the
-tool writes a public record of private tasks it matches every leaf against the table; a leaf that matches no
-line stops it: nothing is written, it exits with 1, and its message names the leaf's place in the form, never its
-value. The tests hold each leaf's kind. No leaf is a list, so the order of the batches and the tasks' ids change
-no byte. The kinds:
+inside a private checkout. One table in the tool names every leaf of the public form and its kind. For every "*"
+in it (the name of a cell, and the key of each of the seven counts by value) the table also says, as a pattern,
+what a key there may be: a cell is one of the measurement's languages or the whole measurement; the agent
+program's two versions are versions; the models asked for and the models that ran are models' names; the two
+stops and the guard's minutes are numbers; a value that was not given is counted as "not recorded", and the model
+asked for is "agent default" when none was asked for. Before the tool writes a public record of private tasks it
+matches every leaf against the table: a leaf that matches no line, or a key that is not of the kind its line
+gives, stops it. Then it searches the whole text it would write, keys and values alike, for the id of every task
+of the batches it read, as a word; an id found stops it too. Stopped, it writes nothing and exits with 1. No
+refusal about the form shows a value, or a key that the table does not name by its letters: such a key is
+written "*", and the message about an id does not show the id. The tests hold each leaf's kind. No leaf is a
+list, so the order of the batches and the tasks' ids change no byte. The kinds:
 
 - Leaves of the run, one value for the whole measurement. A count for each distinct value: the agent
   program's pinned and observed versions, the models asked for and the models that ran, the stops on the weekly
   and five-hour readings, the guard's minutes. A sum or a count over all batches: how many batches, how many
-  starts were not counted, how many languages were left out. The measurement's own reading and clock: its first
+  starts were not counted, how many languages were left out. The starts not counted are counted over every batch
+  given as not counted, of any language and with no floor of three tasks, so that with one such batch the number
+  is that one task's number of starts; a batch given both as counted and as not counted is refused. The measurement's own reading and clock: its first
   date, the week's reading before its first run and the one after its last; a reading stands once, for the
   measurement, never for a language. No smallest, largest, first, last or middle of a figure that belongs to a
   run or a batch is given, and no list: it would be one task's. The count of batches and the counts for each
   distinct value take only the batches and the runs of the cell of the whole measurement, so that the runs of
-  a left-out language cannot be counted by taking one from the other. Two batches that started in the same
+  a left-out language cannot be counted by taking one from the other: a batch whose runs are all in a left-out
+  language is counted in none of them. The date and the week's readings are the measurement's own, and they may
+  come from such a batch when it is the first or the last by time. Two batches that started in the same
   second are refused, since which came first would hang on the order they were given in.
 - Leaves of a cell, each a sum over the tasks of that cell: how many tasks and runs, the statuses as counts,
   the rewards, the failed tests by kind (functional, boundary, security), the times, turns, tokens and cost,
@@ -174,13 +202,18 @@ private file, also when it fails. The answer is one of three:
 - something stands in public: a count that decides is above zero; it exits with 1;
 - nothing stands in public: only when it read everything it listed; it exits with 0;
 - it could not say: something it listed was not read — a file or a folder it could not open, a name that is not
-  UTF-8, a link inside a private task (which it does not follow) — or there is nothing to answer over: no private
+  UTF-8, a link inside a private task (which it does not follow), something that is neither a file, a folder nor
+  a link (a named pipe, a socket, a device, which it does not open, since opening one may wait for ever) — or
+  there is nothing to answer over: no private
   task, no tasks folder, a private side that is not the root of a private checkout, a public side that is not
   the root of a public checkout or that holds the marker, one folder for both, or no public file; or the range
-  could not be read. It prints a count for each kind of reason and no name, and exits with 2.
+  could not be read, which is also so when a path in the range holds a line feed, since the range's listing then
+  falls into pieces. It prints a count for each kind of reason and no name, and exits with 2.
 
-Whether a folder is the root of a checkout it asks the same function every tool asks, before it reads anything:
-given a folder inside a checkout, it never answers over that part.
+Whether a folder is the root of a public or of a private checkout it asks, before it reads anything, the two
+functions of the tools' places module that answer that; the format check asks the second of them of the folder
+given after `--private`, and the converter, the vetting and the pilot ask the module's other two questions,
+which checkouts hold a path. Given a folder inside a checkout, the leak check never answers over that part.
 
 Canaries, ids, whole files, paths and test files' names are searched in every part. A file that is not UTF-8 text is searched as
 bytes and, where it decodes as UTF-16, as that text; such files are counted, and they do not by themselves make
