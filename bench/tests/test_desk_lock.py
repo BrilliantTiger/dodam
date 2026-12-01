@@ -1433,6 +1433,95 @@ def test_every_item_gets_a_fresh_session_that_hears_of_that_item_only(place, new
     assert {(m["item"], m["accounts"]) for m in messages if m["message"]["content"] == "a typed line"} == {(None, None)}
 
 
+# --- How the wait for the three sessions ends: one test for each way out ------------------------
+
+
+def the_three_marks() -> dict:
+    return {"what was typed": lambda text: text == "a typed line", "item 7": lambda text: "item 7" in text, "item 8": lambda text: "item 8" in text}
+
+
+def a_trace(message, process: int) -> str:
+    """A line of the record as the stand-in for Claude Code notes it: the message it read, and its process."""
+    return json.dumps({"type": "user", "message": message, "process": process}) + "\n"
+
+
+class StandInRelay:
+    """In place of the relay, for the tests of run_relay_until_heard. Like the relay it reads what is typed in a thread
+    of its own. When the typed line has come it writes the given lines into the record, as sessions would have. It
+    returns at once when told to, and otherwise when that thread has ended, or after `limit` seconds. What the reading
+    raised into that thread is kept by name, so that a test can say it, and is not raised again."""
+
+    def __init__(self, got: Path, lines: list[str], returns: bool = False, limit: float = 20.0):
+        self.got, self.lines, self.returns, self.limit = got, lines, returns, limit
+        self.typed, self.shown = None, io.StringIO()
+        self.raised: list[str] = []
+        self.typing_ended = threading.Event()
+        self.reader: threading.Thread | None = None
+
+    def read_typed(self) -> None:
+        try:
+            for line in self.typed:
+                if line == "a typed line\n":
+                    with open(self.got, "a", encoding="utf-8") as handle:
+                        handle.write("".join(self.lines))
+        except Exception as error:  # What would have fallen into the relay's own thread.
+            self.raised.append(type(error).__name__)
+            return
+        self.typing_ended.set()
+
+    def run(self) -> int:
+        self.reader = threading.Thread(target=self.read_typed, daemon=True)
+        self.reader.start()
+        if self.returns:
+            return 1
+        self.reader.join(timeout=self.limit)
+        return 0
+
+
+def wait_with_a_stand_in(place, monkeypatch, lines: list[str], bound: float, returns: bool = False):
+    stand_in = StandInRelay(place.copy.parent / "got.jsonl", lines, returns=returns)
+    monkeypatch.setitem(globals(), "a_relay", lambda place: stand_in)
+    code, messages, shown, waited = run_relay_until_heard(place, "a typed line\n", the_three_marks(), bound)
+    return stand_in, waited
+
+
+THE_THREE_TRACES = [a_trace({"role": "user", "content": "a typed line"}, 101), a_trace({"role": "user", "content": "News on item 7."}, 102),
+                    a_trace({"role": "user", "content": "News on item 8."}, 103)]  # fmt: skip
+
+
+def test_the_wait_for_the_sessions_ends_when_every_session_left_its_trace(place, monkeypatch):
+    stand_in, waited = wait_with_a_stand_in(place, monkeypatch, THE_THREE_TRACES, bound=20.0)
+    assert waited.get("why") == "every session left its trace", f"the wait ended on the three traces without saying so: {waited}"
+    assert waited["missing"] == [] and waited["used"] < 20.0
+    assert stand_in.typing_ended.is_set() and stand_in.raised == []
+
+
+def test_the_wait_for_the_sessions_ends_at_its_bound_and_names_what_is_missing(place, monkeypatch):
+    stand_in, waited = wait_with_a_stand_in(place, monkeypatch, THE_THREE_TRACES[:1], bound=1.0)
+    assert waited.get("why") == "the bound passed", f"the wait ended at its bound without saying so: {waited}"
+    assert waited["missing"] == ["item 7", "item 8"] and waited["used"] >= 1.0
+    assert stand_in.typing_ended.is_set() and stand_in.raised == []
+
+
+def test_the_wait_for_the_sessions_ends_at_once_when_the_relay_has_returned(place, monkeypatch):
+    stand_in, waited = wait_with_a_stand_in(place, monkeypatch, [], bound=15.0, returns=True)
+    stand_in.reader.join(timeout=5.0)
+    assert not stand_in.reader.is_alive(), "the test went on reading the record after the relay had returned"
+    assert waited.get("why") == "the relay returned", f"the wait ended when the relay returned without saying so: {waited}"
+    assert waited["missing"] == ["item 7", "item 8", "what was typed"]
+
+
+# Lines that a wrong desk could have a session note: a message without a text, a message that is not an object, a
+# text that is not a string.
+@pytest.mark.parametrize("message", [{"role": "user", "text": "News on item 7."}, "News on item 7.", {"role": "user", "content": 7}])
+def test_the_wait_for_the_sessions_ends_when_a_line_of_the_record_cannot_be_read(place, monkeypatch, message):
+    stand_in, waited = wait_with_a_stand_in(place, monkeypatch, THE_THREE_TRACES[:1] + [a_trace(message, 102)], bound=15.0)
+    assert stand_in.raised == [], f"the reading of the record raised into the relay's thread: {stand_in.raised}"
+    assert stand_in.typing_ended.is_set(), "what was typed did not end"
+    assert waited.get("why") == "a line of the record could not be read", f"the wait ended on a line it could not read without saying so: {waited}"
+    assert waited["used"] < 15.0
+
+
 def test_the_watcher_is_started_again_only_after_the_session_dealt_with_the_news(place):
     watcher(place, [event(7)])
     run_relay(place)
