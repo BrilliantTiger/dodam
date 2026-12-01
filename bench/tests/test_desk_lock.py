@@ -11,7 +11,6 @@ import fcntl
 import importlib.util
 import io
 import json
-import math
 import os
 import re
 import stat
@@ -1339,66 +1338,99 @@ print(json.dumps({"events": json.loads((here / "events.json").read_text())}), fl
 
 
 def bound_for_the_three_sessions() -> float:
-    """How long the test below waits for its three sessions, worked out backwards from one false failure in 1,000 jobs.
+    """How long the test below waits for its three sessions: the project's working line for a mended timed test.
 
-    Between the moment typing begins and the third session's trace stand, in the late case:
-    - 2.0 s of waits that are asked for: the main loop's tick of 0.4 s before the typed line's session (the typed
-      line's own timer of 0.3 s runs inside it) and once more after the watcher's report is taken, the late watcher's
-      second and its read every 0.1 s, and this test's read every 0.1 s;
-    - 4 processes started: the watcher and three sessions;
-    - 16 wake-ups: the two ticks, the typed line's timer, the late watcher's read, its second and the end of its run
-      seen by the relay, this test's read, and for each session its read of the message, then for the first two
-      the relay's reads of its two lines and of its end.
-    Each of those 20 is taken as late by an exponential delay with the scale of a slow runner, 0.20 s, which is the
-    working figure of the project's measuring of timing room (a start was once seen 0.64 s late). The test runs
-    twice in a job, so each run may fail falsely once in 2,000: the bound is the asked waits and the point that the
-    sum of the 20 delays passes once in 2,000. That comes to 9.61 s. The project's working line for a mended timed
-    test (twice the work and 1 s for each process started) gives 8.0 s; the larger stands.
+    The work is the waits that are asked for on the path from the moment typing begins to the third session's trace,
+    in the late case, each on its worst branch: a timer that can miss a tick counts the whole tick, and a wait that
+    polls counts its largest step.
+    - 0.3 s: the typed line's timer (tools/desk/relay.py:425).
+    - 0.4 s: the main loop's tick after that timer (relay.py:1124-1125). The loop's first pass finds nothing to start
+      and waits a whole tick; a timer later than the end of that tick leaves the typed line's session to the next.
+    - 0.1 s: the late watcher's read of the record (bench/tests/test_desk_lock.py:1334, in LATE_WATCHER above).
+    - 1.0 s: the late watcher's second (test_desk_lock.py:1335).
+    - 0.4 s: the main loop's tick after the watcher's report is taken (relay.py:1124-1125).
+    - 0.05 s: the largest step of the wait for item 7's session to end, before item 8's can start (relay.py:862: a
+      wait for a process with a time limit sleeps in steps that double up to 0.05 s).
+    - 0.1 s: this test's read of the record (test_desk_lock.py:1420, in run_relay_until_heard below).
+    That is 2.35 s. The relay's watching thread asks for no wait on the path: it waits for the watcher's output and end
+    without a step (relay.py:1042) and takes the report as soon as it has it (relay.py:1050).
+    The processes started on the path are 4: the watcher's first run (relay.py:1038) and the three sessions
+    (relay.py:777). Two things run beside the path and are not counted: the end of the typed line's session, which
+    comes while the late watcher waits, and the watcher's second run, which starts after the report was taken.
+    The wake-ups, named for the record and counted in no number: the typed line's timer; the main loop at the end of
+    each of its two ticks; the late watcher after the read that finds the typed line's trace, and after its second;
+    the relay's watching thread at the watcher's output and end; each of the three sessions at its message; the relay
+    at the two lines of item 7's session; that session at the end of its input, and the relay at that session's end;
+    this test's read that finds the third trace.
+    The bound is twice the work and 1 s for each process started, with at least 2 s of room: 2 x 2.35 + 4 = 8.70 s.
+    What is not known: the tail of delays on the runners has not been measured, so this bound is not shown to meet the
+    project's target of one false failure in 1,000 jobs for all timed tests together. Trial runs check the room the
+    bound leaves; they are not where it came from.
     """
-    asked, starts, wake_ups, scale, share = 2.0, 4, 16, 0.20, 1 / 2000
-
-    def passes(seconds: float) -> float:
-        # The chance that the sum of the delays passes these seconds: a gamma tail with a whole shape.
-        y, events = seconds / scale, starts + wake_ups
-        return math.exp(-y) * sum(y**k / math.factorial(k) for k in range(events))
-
-    low, high = 0.0, 100.0
-    for _ in range(100):
-        middle = (low + high) / 2
-        low, high = (middle, high) if passes(middle) > share else (low, middle)
-    return max(asked + high, 2 * asked + starts * 1.0)
+    work = 0.3 + 0.4 + 0.1 + 1.0 + 0.4 + 0.05 + 0.1
+    starts = 4
+    return max(2 * work + starts * 1.0, work + 2.0)
 
 
 def run_relay_until_heard(place, typed: str, heard: dict, bound: float):
     """Run the relay as run_relay does, but keep what is typed open until every session named in `heard` has left
-    its trace (the message the stand-in for Claude Code noted), or until the bound has passed.
+    its trace (the message the stand-in for Claude Code noted).
 
     The end of what is typed is what lets the relay end once it is idle; given only after the traces, the relay
-    cannot end before the sessions started. It reads the stand-in's record at most ten times a second.
+    cannot end before the sessions started. The wait has four ways out, and each ends what is typed and leaves its
+    reason in waited["why"]: every session left its trace; the bound passed; the relay returned, after which nothing
+    here reads on; a line of the record could not be read as this test reads it. Nothing is raised into the relay's
+    thread. The record is read at most ten times a second.
     """
     got = place.copy.parent / "got.jsonl"
-    waited = {"missing": sorted(heard), "used": None}
+    waited = {"missing": sorted(heard), "used": None, "why": "the relay returned"}
+    returned, started, ended = threading.Event(), threading.Event(), threading.Event()
 
     def contents() -> list[str]:
         # Only whole lines: a line still being written has no line end yet.
         lines = got.read_text(encoding="utf-8").split("\n")[:-1] if got.exists() else []
-        return [json.loads(line)["message"]["content"] for line in lines if line.strip()]
+        texts = [json.loads(line)["message"]["content"] for line in lines if line.strip()]
+        if not all(isinstance(text, str) for text in texts):
+            raise TypeError("the text of a message is not a string")
+        return texts
 
     class Typing:
         def __iter__(self):
+            started.set()
             start = time.monotonic()
-            yield from io.StringIO(typed)
-            while True:
-                seen, used = contents(), time.monotonic() - start
-                missing = [name for name, mark in sorted(heard.items()) if not any(mark(text) for text in seen)]
-                if not missing or used >= bound:
-                    break
-                time.sleep(0.1)
-            waited["missing"], waited["used"] = missing, used
+            missing, why = sorted(heard), "what was typed was not read to its end"
+            try:
+                yield from io.StringIO(typed)
+                while True:
+                    if returned.is_set():
+                        why = "the relay returned"
+                        break
+                    try:
+                        seen = contents()
+                        missing = [name for name, mark in sorted(heard.items()) if not any(mark(text) for text in seen)]
+                    except (OSError, ValueError, KeyError, TypeError):
+                        why = "a line of the record could not be read"
+                        break
+                    if not missing:
+                        why = "every session left its trace"
+                        break
+                    if time.monotonic() - start >= bound:
+                        why = "the bound passed"
+                        break
+                    returned.wait(timeout=0.1)
+            finally:
+                waited["missing"], waited["used"], waited["why"] = missing, time.monotonic() - start, why
+                ended.set()
 
     running = a_relay(place)
     running.typed = Typing()
-    code = running.run()
+    try:
+        code = running.run()
+    finally:
+        returned.set()
+    if started.is_set():
+        # The reading ends at its next look, within one step of 0.1 s; the bound only keeps this from hanging.
+        ended.wait(timeout=bound)
     messages = [json.loads(line) for line in got.read_text().splitlines()] if got.exists() else []
     return code, messages, running.shown.getvalue(), waited
 
@@ -1410,12 +1442,14 @@ def test_every_item_gets_a_fresh_session_that_hears_of_that_item_only(place, new
     if news == "late":
         (folder / "watch.py").write_text(LATE_WATCHER, encoding="utf-8")
     bound = bound_for_the_three_sessions()
-    assert round(bound, 2) == 9.61
+    assert round(bound, 2) == 8.70
     heard = {"what was typed": lambda text: text == "a typed line", "item 7": lambda text: "item 7" in text, "item 8": lambda text: "item 8" in text}
     code, messages, shown, waited = run_relay_until_heard(place, "a typed line\n", heard, bound)
-    assert waited["used"] is not None, "the relay ended before the test stopped typing"
-    note_seconds(f"desk: every item gets a fresh session, news {news}", waited=waited["used"], bound=bound, share_percent=100 * waited["used"] / bound)
-    assert waited["missing"] == [], f"in {bound:.2f} s no session left a trace for: {', '.join(waited['missing'])}"
+    if waited["used"] is not None:
+        note_seconds(f"desk: every item gets a fresh session, news {news}", waited=waited["used"], bound=bound, share_percent=100 * waited["used"] / bound)
+    assert waited["why"] == "every session left its trace", (
+        f"the wait for the sessions ended because {waited['why']}, with a bound of {bound:.2f} s; no trace from: {', '.join(waited['missing']) or 'none missing'}"
+    )
     by_process = {}
     for message in messages:
         by_process.setdefault(message["process"], []).append(message["message"]["content"])
