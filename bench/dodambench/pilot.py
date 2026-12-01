@@ -39,6 +39,7 @@ from typing import Callable, Iterable
 from .convert import to_harbor
 from .harbor_patch import HarborSetupError, check as harbor_setup_check
 from .languages import LANGUAGES
+from .places import output_problem
 from .proctable import ProcessTableWatch, process_table
 from .task import load_task
 
@@ -1311,6 +1312,9 @@ def run_pilot(task_path: Path, languages: list[str], out_root: Path, token_file:
     if not max_agent_minutes_per_5h > 0:
         raise PilotError(f"the five-hour guard must allow some agent minutes, not {max_agent_minutes_per_5h:g}")
     task = load_task(Path(task_path))
+    refused = output_problem(task, out_root, "pilot's output")
+    if refused:
+        raise PilotError(refused)
     for lang in languages:
         if lang not in LANGUAGES or lang not in task.languages:
             raise PilotError(f"task {task.id} does not run in {lang}")
@@ -1331,7 +1335,8 @@ def run_pilot(task_path: Path, languages: list[str], out_root: Path, token_file:
     batch.mkdir(parents=True, exist_ok=True)
     windows = load_state(out_root)
     guard = Guard(guard_path(token_file))
-    summary = {"timestamp": timestamp, "task": task.id, "languages": languages, "claude_code_pinned": claude_version,
+    summary = {"timestamp": timestamp, "task": task.id, "visibility": task.meta.get("visibility"),
+               "languages": languages, "claude_code_pinned": claude_version,
                "model": model or "agent default", "agent_hosts": list(allow_hosts), "time_limit_seconds": timeout,
                "limits": {"max_five_hour_percent": max_five_hour, "max_weekly_percent": max_weekly,
                           "wait_for_reset": wait_for_reset,

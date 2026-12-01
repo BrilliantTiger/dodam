@@ -391,6 +391,8 @@ if __name__ == "__main__":
 '''
 RENAMED = (PROGRAM.replace("balance_of", "month_sum").replace("entries", "rows").replace("total", "acc")
            .replace("amount", "cents").replace("read_rows", "load_rows").replace("source", "handle"))
+_PARTS = PROGRAM.lstrip().split("\n\n\n")
+MOVED = "\n\n\n".join([_PARTS[0], _PARTS[2], _PARTS[1], *_PARTS[3:]])  # the two functions in the other order
 PRIVATE_CANARY = "dodam-bench-canary-11111111-2222-4333-8444-555555555555"
 
 
@@ -445,7 +447,9 @@ def test_a_clean_public_tree_holds_nothing_of_the_private_tasks(places):
     ("notes.md", f"see {PRIVATE_CANARY}\n", "canaries"),
     ("copy.py", PROGRAM.lstrip(), "whole_files"),
     ("renamed.py", RENAMED, "code_files"),
+    ("moved.py", MOVED, "code_files"),
     ("statement.md", EDITED, "prose_files"),
+    ("notes.txt", "the task ledger-stand-in, told in other words\n", "ids"),
 ])
 def test_each_kind_of_copy_in_the_tree_is_found_and_counted(places, rel, text, kind):
     hidden, public = places

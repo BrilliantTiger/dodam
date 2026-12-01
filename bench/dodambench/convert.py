@@ -11,6 +11,7 @@ import stat
 from pathlib import Path
 
 from .languages import DEPS_DIR, LANGUAGES, Language
+from .places import output_problem
 from .task import CLI_LIMIT_KEYS, PROCESS_CAP, Task, cases_mount, materialize, validate
 
 JUDGE_SOURCE = Path(__file__).with_name("judge.py")
@@ -169,6 +170,9 @@ def to_harbor(task: Task, lang_key: str, out_root: Path | str, image: str | None
         raise ConversionError("; ".join(problems))
     if lang_key not in task.languages:
         raise ConversionError(f"task {task.id} does not run in {lang_key}")
+    refused = output_problem(task, out_root, "Harbor task")
+    if refused:
+        raise ConversionError(refused)
     lang = LANGUAGES[lang_key]
     out = Path(out_root) / f"{task.id}__{lang_key}"
     if out.exists():

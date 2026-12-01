@@ -20,6 +20,7 @@ import json
 import re
 import socket
 import sys
+import tomllib
 from pathlib import Path
 from typing import Iterable
 
@@ -258,7 +259,14 @@ def read_batch(batch_dir: Path) -> tuple[dict, list[dict]]:
 
 def collect(batch_dirs: Iterable[Path], not_counted: Iterable[Path] = ()) -> dict:
     """The data file: the batches in time order and one run per language, in the order of the language list.
-    Starts that are not counted among the runs come apart from them, in time order, with their batches."""
+    Starts that are not counted among the runs come apart from them, in time order, with their batches.
+    Batches of private tasks get the private form; public and private batches never go into one file."""
+    batch_dirs, not_counted = list(batch_dirs), list(not_counted)
+    forms = {form_of(Path(folder)) for folder in batch_dirs + not_counted}
+    if len(forms) > 1:
+        raise RecordError("public and private batches never go into one record")
+    if forms == {"private"}:
+        return collect_private(batch_dirs, not_counted)
     batches, runs, other_batches, others = [], [], [], []
     for folder in batch_dirs:
         batch, batch_runs = read_batch(Path(folder))
@@ -286,6 +294,121 @@ def collect(batch_dirs: Iterable[Path], not_counted: Iterable[Path] = ()) -> dic
     return {"schema": SCHEMA, "what": "measured values of pilot runs, copied field by field from the pilot's records",
             "task": tasks.pop(), "date_utc": batches[0]["started_utc"][:10], "batches": batches, "runs": runs,
             "batches_not_counted": other_batches, "starts_not_counted": others}
+
+
+# --- private tasks ---------------------------------------------------------------------------------------------
+# A private task is kept out of the public repository. Its full records stay in the private repository; the
+# public form holds, per language, numbers summed over the private tasks of one measurement, and what
+# describes the runs (versions, model, readings, guard, watch, scan). No task, step or test is named, no
+# label stands for a task, and a measurement of fewer than MIN_PRIVATE_TASKS tasks gets no public form: its
+# numbers would be those of one or two tasks.
+
+PUBLIC_TASKS = Path(__file__).resolve().parents[1] / "tasks"
+MIN_PRIVATE_TASKS = 3
+FAILED_KINDS = ("functional", "boundary", "security")
+
+
+def is_public_task(task) -> bool:
+    """A task of this repository's bench/tasks whose task.toml says it is public."""
+    if not isinstance(task, str) or not NAME.fullmatch(task):
+        return False
+    try:
+        meta = tomllib.loads((PUBLIC_TASKS / task / "task.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return False
+    return meta.get("visibility") == "public"
+
+
+def form_of(batch_dir: Path) -> str:
+    """"public" or "private". A batch is public only when its task is a public task of this repository: a
+    summary without a visibility of a task that is not public gets the private form."""
+    summary = json.loads((batch_dir / "summary.json").read_text(encoding="utf-8"))
+    said, public = summary.get("visibility"), is_public_task(summary.get("task"))
+    if said not in (None, "public", "private"):
+        raise RecordError("a batch's visibility is neither public nor private")
+    if said == "public" and not public:
+        raise RecordError("a batch says its task is public, but it is not a public task of this repository")
+    return "public" if public and said != "private" else "private"
+
+
+def _sum(values, places: int = 3):
+    known = [v for v in values if v is not None]
+    return round(sum(known), places) if known else None
+
+
+def _language_sums(lang: str, entries: list[tuple[str, dict]]) -> dict:
+    runs = [run for _, run in entries]
+    steps = [step for run in runs for step in run["steps"]]
+    detailed = [run["failed_checks"] for run in runs if run["failed_checks"] is not None]
+    before = [run["weekly"]["before"]["percent"] for run in runs if run["weekly"]["before"]]
+    after = [run["weekly"]["after"]["percent"] for run in runs if run["weekly"]["after"]]
+    watches = [run["process_watch"] for run in runs if run["process_watch"]]
+    return {
+        "language": lang,
+        "tasks": len({task for task, _ in entries}),
+        "runs": len(runs),
+        "statuses": {status: sum(run["status"] == status for run in runs) for status in STATUSES},
+        "reward_sum": _sum(run["reward"] for run in runs),
+        "failed_tests": {kind: sum(check["kind"] == kind for checks in detailed for check in checks)
+                         for kind in FAILED_KINDS},
+        "runs_without_test_details": len(runs) - len(detailed),
+        "wall_seconds": _sum(run["wall_seconds"] for run in runs),
+        "harbor_wall_seconds": _sum(run["harbor_wall_seconds"] for run in runs),
+        "agent_seconds": _sum(step["agent_seconds"] for step in steps),
+        "judge_seconds": _sum(step["judge_seconds"] for step in steps),
+        "turns": _sum(run["turns"] for run in runs),
+        "tokens": {name: _sum(run["tokens"][name] for run in runs)
+                   for name in ("input", "cache_read", "cache_creation", "output")},
+        "cost_usd_as_the_cli_counts_it": _sum((run["cost_usd_as_the_cli_counts_it"] for run in runs), 6),
+        "claude_code_pinned": sorted({run["claude_code"]["pinned"] for run in runs}),
+        "claude_code_observed": sorted({run["claude_code"]["observed"] for run in runs}),
+        "models": sorted({run["model"] for run in runs}),
+        "weekly_percent": {"lowest_before": min((p for p in before if p is not None), default=None),
+                           "highest_after": max((p for p in after if p is not None), default=None)},
+        "windows_not_reported": sorted({w for run in runs for w in (run["windows_not_reported"] or [])}),
+        "limit_events": _sum(run["limit_events"] for run in runs),
+        "limit_events_using_extra_usage": _sum(run["limit_events_using_extra_usage"] for run in runs),
+        "guard_limit_minutes": sorted({run["guard"]["limit_minutes"] for run in runs if run["guard"]}),
+        "process_watch": None if not watches else {
+            "readings": _sum(w["readings"] for w in watches),
+            "readings_with_the_token": _sum(w["readings_with_the_token"] for w in watches),
+            "processes_with_the_token": _sum(w["processes_with_the_token"] for w in watches),
+            "all_clean": all(w["clean"] for w in watches)},
+        "leak_scan": {"hits": _sum(run["leak_scan"]["hits"] for run in runs),
+                      "unchecked": _sum(run["leak_scan"]["unchecked"] for run in runs),
+                      "all_clean": all(run["leak_scan"]["clean"] for run in runs)},
+        "containers_left": _sum(run["containers_left"] for run in runs),
+        "judge_environment_problems": _sum(run["judge_environment_problems"] for run in runs),
+        "agent_errors": _sum(run["agent_errors"] for run in runs),
+        "missing_steps": _sum(run["missing_steps"] for run in runs),
+        "run_errors": sum(bool(run["run_error"]) for run in runs),
+    }
+
+
+def collect_private(batch_dirs: list[Path], not_counted: list[Path] = ()) -> dict:
+    """The public form of a measurement of private tasks: sums per language, in the order of the language list."""
+    started, entries, others = [], [], 0
+    for folder in batch_dirs:
+        batch, batch_runs = read_batch(Path(folder))
+        started.append(batch["started_utc"])
+        entries += [(batch["task"], run) for run in batch_runs]
+    for folder in not_counted:
+        others += len(read_batch(Path(folder))[1])
+    if not entries:
+        raise RecordError("no run was read")
+    pairs = [(task, run["language"]) for task, run in entries]
+    if len(set(pairs)) != len(pairs):
+        raise RecordError("a language was run on one task in more than one of the batches")
+    if len({task for task, _ in entries}) < MIN_PRIVATE_TASKS:
+        raise RecordError(f"a public record of private tasks needs at least {MIN_PRIVATE_TASKS} of them in one "
+                          f"measurement: with fewer, its numbers are those of one or two tasks")
+    langs = [lang for lang in LANGUAGES if any(run["language"] == lang for _, run in entries)]
+    started.sort()
+    return {"schema": SCHEMA, "what": "measured values of pilot runs of private tasks, summed per language",
+            "visibility": "private", "date_utc": started[0][:10], "measurements_started_utc": started,
+            "batches": len(started), "starts_not_counted": others,
+            "languages": [_language_sums(lang, [(t, r) for t, r in entries if r["language"] == lang])
+                          for lang in langs]}
 
 
 def _leaves(obj, where: str = ""):
@@ -355,7 +478,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(to_text(data), encoding="utf-8")
-    print(f"pilot_record: {len(data['runs'])} runs written, {len(data['starts_not_counted'])} starts not counted")
+    if data.get("visibility") == "private":
+        print(f"pilot_record: sums of {sum(lang['runs'] for lang in data['languages'])} runs of private tasks "
+              f"written, {data['starts_not_counted']} starts not counted")
+    else:
+        print(f"pilot_record: {len(data['runs'])} runs written, {len(data['starts_not_counted'])} starts not counted")
     return 0
 
 

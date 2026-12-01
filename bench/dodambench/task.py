@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .judge import BUILD_SECONDS, CASE_ENTRIES, CASES_DIR, JUDGE_ROOM_MB, build_seconds, step_terms, tests_in
 from .languages import LANGUAGES
+from .places import MARKER, place_problems
 
 DOMAINS = {"web", "cli", "data", "net", "sys"}
 KINDS = {"new", "add-feature", "schema-change", "concurrency", "package-lure"}
@@ -390,7 +391,7 @@ def task_problems(task: Task) -> list[dict]:
 
     found += _variant_problems(task, names)
     if task.manifest_problem:
-        return found
+        return found + place_problems(task)
     listed = set()
     manifest = "tests/manifest.toml"
     for i, t in enumerate(task.tests):
@@ -427,7 +428,7 @@ def task_problems(task: Task) -> list[dict]:
                 rel = path.relative_to(task.root / "tests").as_posix()
                 if rel not in listed:
                     found.append(problem(manifest, "test", f"tests/{rel} is not listed in tests/manifest.toml"))
-    return found
+    return found + place_problems(task)
 
 
 def validate(task: Task) -> list[str]:
@@ -1034,11 +1035,77 @@ def render(problems: list[dict]) -> str:
                    else f"{d['message']}\n" for d in problems)
 
 
+PUBLIC_TASKS = Path(__file__).resolve().parents[1] / "tasks"
+
+
+def _checked(root: Path) -> dict:
+    """One task of a listing: its id, whether it passes and its problems."""
+    try:
+        task = load_task(root)
+    except TaskError as exc:
+        return {"task": root.name, "ok": False,
+                "problems": [{"severity": "error", "file": "task.toml", "key": "", "message": str(exc)}]}
+    problems = diagnostics(task)
+    return {"task": task.id, "ok": not problems, "problems": problems}
+
+
+def _listed(folder: Path) -> list[dict]:
+    return [_checked(root) for root in sorted(folder.iterdir()) if (root / "task.toml").is_file()] \
+        if folder.is_dir() else []
+
+
+def check_every_task(private: Path | None) -> tuple[dict, int]:
+    """Every public task and, when the private place is given, every private task. A private place is
+    the root of a checkout of the private repository; without it the report says that it was not given."""
+    public = _listed(PUBLIC_TASKS)
+    hidden = None
+    if private is not None:
+        if not (private / MARKER).is_file():
+            return {"ok": False, "problems": [{"severity": "error", "file": MARKER, "key": "",
+                                               "message": f"the private place has no {MARKER} at its root"}]}, 2
+        hidden = _listed(private / "tasks")
+        ids = {entry["task"] for entry in public}
+        for entry in hidden:
+            if entry["task"] in ids:
+                entry["problems"].append({"severity": "error", "file": "task.toml", "key": "id",
+                                          "message": f"the id {entry['task']} is also the id of a public task"})
+                entry["ok"] = False
+    ok = all(entry["ok"] for entry in public + (hidden or []))
+    return {"ok": ok, "public": public, "private": hidden}, 0 if ok else 1
+
+
+def _every_task_text(report: dict) -> str:
+    if "public" not in report:
+        return render(report["problems"])
+    lines = []
+    for place in ("public", "private"):
+        entries = report[place]
+        if entries is None:
+            lines.append(f"{place} tasks: not given\n")
+            continue
+        lines.append(f"{place} tasks: {len(entries)} checked, {sum(not e['ok'] for e in entries)} with problems\n")
+        lines += [f"{place} {e['task']}: {line}" for e in entries for line in render(e["problems"]).splitlines(True)]
+    return "".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Check a source task against the format rules. Prints JSON.")
-    p.add_argument("task", type=Path)
+    p.add_argument("task", type=Path, nargs="?")
     p.add_argument("--text", action="store_true", help="print the lines a person reads instead of JSON")
+    p.add_argument("--all", action="store_true",
+                   help="check every task of the public repository and, with --private, of the private one")
+    p.add_argument("--private", type=Path,
+                   help="the root of a checkout of the private repository, for --all; never a default")
     a = p.parse_args(argv)
+    if a.all == (a.task is not None) or (a.private is not None and not a.all):
+        p.error("name one task, or give --all (and --private for the private tasks)")
+    if a.all:
+        report, code = check_every_task(a.private)
+        if a.text:
+            sys.stdout.write(_every_task_text(report))
+        else:
+            print(json.dumps(report, indent=1, ensure_ascii=False))
+        return code
     try:
         task = load_task(a.task)
     except TaskError as exc:

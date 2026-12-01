@@ -32,6 +32,7 @@ from .convert import to_harbor, verifier_env
 from .judge import (LEFT_BEHIND, OUTCOMES, UNMEASURED, UNMEASURED_REASONS, JudgeFault, judge, names_of_tests,
                     reward_of)
 from .languages import LANGUAGES, Language
+from .places import output_problem
 from .task import (PROCESS_CAP, Task, TaskError, TestFile, cases_mount, container_memory_mb, load_task,
                    materialize, task_problems)
 
@@ -538,6 +539,9 @@ def vet(task: Task, lang: str, out_dir: Path | str, cache_root: Path = SCAFFOLD_
     problems = task_problems(task)
     if problems:
         raise VetError(problems)
+    refused = output_problem(task, out_dir, "vetting")
+    if refused:
+        raise VetError({"file": "vet", "key": "out", "message": refused})
     if lang not in LANGUAGES or lang not in task.languages:
         raise VetError({"file": "vet", "key": "lang",
                         "message": f"{lang} is not a language of the task {task.id}: "
