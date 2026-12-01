@@ -26,7 +26,7 @@ def weekly(pct):
 
 def record(lang="go", **changes):
     rec = {
-        "language": lang, "task": "web-demo", "image": f"dodam-bench/{lang}:dev",
+        "language": lang, "task": "web-signup", "image": f"dodam-bench/{lang}:dev",
         "harbor_job": f"{HOME}/bench/out/pilot/20261117T114041Z/{lang}/jobs/pilot-{lang}-20261117T114041Z",
         "harbor_returncode": 0, "wall_seconds": 186.2, "time_limit_seconds": 10800.0,
         "claude_code_version": {"pinned": "2.1.326", "observed": "2.1.326"}, "model": "claude-sonnet-5-5",
@@ -70,7 +70,7 @@ def write_batch(root: Path, stamp: str, records: list[dict], details: dict | Non
             folder = run / "jobs" / f"pilot-{rec['language']}-{stamp}" / rec["trial"] / "steps" / step / "verifier"
             folder.mkdir(parents=True)
             (folder / "details.json").write_text(json.dumps({"step": step, "tests": tests}), encoding="utf-8")
-    summary = {"timestamp": stamp, "task": "web-demo", "languages": [r["language"] for r in records],
+    summary = {"timestamp": stamp, "task": "web-signup", "languages": [r["language"] for r in records],
                "claude_code_pinned": "2.1.326", "model": "agent default", "agent_hosts": ["api.anthropic.com"],
                "limits": {"max_five_hour_percent": 50.0, "max_weekly_percent": 50.0, "wait_for_reset": False,
                           "five_hour_guard": {"max_agent_minutes": 30.0, "note": "a guard"}},
@@ -133,7 +133,7 @@ def test_the_batches_come_out_in_time_order_and_the_runs_in_the_order_of_the_lan
     data = pilot_record.collect([late, early])
     assert [b["started_utc"] for b in data["batches"]] == ["2026-11-17T08:05:56Z", "2026-11-17T11:40:41Z"]
     assert [r["language"] for r in data["runs"]] == ["python", "java", "cpp"]
-    assert data["task"] == "web-demo" and data["date_utc"] == "2026-11-17"
+    assert data["task"] == "web-signup" and data["date_utc"] == "2026-11-17"
     assert data["batches"][0]["guard_agent_minutes_per_five_hours"] == 30.0
     assert data["batches"][0]["stop_at_weekly_percent"] == 50.0
 
