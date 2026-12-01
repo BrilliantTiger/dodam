@@ -25,8 +25,7 @@ ON_PUBLIC = "a private task must not stand in the public repository"
 MUST_SAY = 'a task of the private repository must say visibility = "private"'
 IN_NEITHER = "a private task must stand in a checkout of the private repository"
 BAD_FIELD = "visibility must be one of ['private', 'public']"
-OUTPUT = ("of a private task is written only inside the private checkout that holds the task, or in a temporary "
-          "folder that the tool makes and removes")
+OUTPUT = "of a private task is written only inside the private checkout that holds the task"
 
 
 def git(folder: Path, *args: str) -> str:
@@ -272,8 +271,8 @@ def test_every_tool_by_field_and_place(cli_task_dir, tmp_path, field, place, too
         assert listing(public) == before
 
 
-# Where a private task's outputs may go: inside the private checkout that holds it, or a temporary folder of the
-# tool's own; nowhere else.
+# Where a private task's outputs may go: inside the private checkout that holds it, its work folders too; nowhere
+# else.
 OUTPUTS = {"its own private checkout": WRITTEN, "neither place": [OUTPUT], "another private checkout": [OUTPUT]}
 
 
@@ -293,18 +292,68 @@ def test_a_private_task_s_output_goes_only_to_its_own_private_checkout(cli_task_
         assert not out.exists()
 
 
-def test_the_vetting_s_own_temporary_folder_is_allowed_for_a_private_task(cli_task_dir, tmp_path, monkeypatch):
+def work_folders_of_the_vetting(task: Path, tmp_path: Path, monkeypatch, image: bool) -> list[Path]:
+    """The work folders the vetting made for one task: where it put the harness's task (in an image) or the
+    solutions it built (without one). Each is gone when the vetting ends."""
     from dodambench import vet as vetting
-    task, _ = placed(cli_task_dir, "cli-demo", "private", "under a marker", tmp_path)
+    used = []
+    real_harbor, real_materialize = vetting.to_harbor, vetting.materialize
+
+    def to_harbor_seen(task, lang, out_root, *args, **kwargs):
+        used.append(Path(out_root))
+        return real_harbor(task, lang, out_root, *args, **kwargs)
+
+    def materialize_seen(task, variant, dest, *args, **kwargs):
+        used.append(Path(dest).parents[2])
+        return real_materialize(task, variant, dest, *args, **kwargs)
+    monkeypatch.setattr(vetting, "to_harbor", to_harbor_seen)
+    monkeypatch.setattr(vetting, "materialize", materialize_seen)
     monkeypatch.setattr(vetting, "machine_memory_mb", lambda: 8192)
 
     def judged_in_image(*args, **kwargs):
         raise vetting.JudgeFault("a stand-in container")
     monkeypatch.setattr(vetting, "judge_in_image", judged_in_image)
-    out = task.parents[1] / "out" / "vet"
-    results = vet(load_task(task), "python", out, image="dodam-bench/python:dev")
-    assert results and all(r.get("judge_fault") for r in results)
-    assert (out / "vet.json").is_file()
+    out = (task.parents[1] / "out" / "vet") if task.parents[1].joinpath(MARKER).is_file() else tmp_path / "vet-out"
+    if image:
+        results = vet(load_task(task), "python", out, image="dodam-bench/python:dev")
+    else:
+        results = vet(load_task(task), "python", out, **unseparated(vet))
+    assert results and used
+    assert [folder for folder in used if folder.exists()] == []
+    return [folder.resolve() for folder in used]
+
+
+@pytest.mark.parametrize("image", [True, False], ids=["in an image", "without an image"])
+def test_the_vetting_s_work_folder_of_a_private_task_stands_in_its_private_checkout(cli_task_dir, tmp_path,
+                                                                                     monkeypatch, image):
+    task, _ = placed(cli_task_dir, "cli-demo", "private", "under a marker", tmp_path)
+    own = (task.parents[1] / "out").resolve()
+    used = work_folders_of_the_vetting(task, tmp_path, monkeypatch, image)
+    assert [folder for folder in used if own not in folder.parents] == []
+
+
+@pytest.mark.parametrize("image", [True, False], ids=["in an image", "without an image"])
+def test_the_vetting_s_work_folder_of_a_public_task_stands_in_the_system_s_temporary_folder(cli_task_dir, tmp_path,
+                                                                                            monkeypatch, image):
+    import tempfile
+    task, _ = placed(cli_task_dir, "cli-demo", "public", "in neither", tmp_path)
+    system = Path(tempfile.gettempdir()).resolve()
+    used = work_folders_of_the_vetting(task, tmp_path, monkeypatch, image)
+    assert [folder for folder in used if system not in folder.parents] == []
+
+
+def test_the_harness_s_folders_of_a_private_task_stand_in_its_private_checkout(tmp_path):
+    from test_pilot import FakeRunner, pilot, pilot_args
+    task, _ = placed(web_stand_in(tmp_path), "web-stand-in", "private", "under a marker", tmp_path)
+    own = task.parents[1].resolve()
+    out = task.parents[1] / "out" / "pilot"
+    runner = FakeRunner()
+    pilot.run_pilot(runner=runner, **pilot_args(tmp_path, task_path=task, out_root=out))
+    record = json.loads((out / "20261117T070000Z" / "python" / "record.json").read_text())
+    assert own in Path(record["harbor_job"]).resolve().parents
+    harnessed = [cmd for cmd, _ in runner.calls if "-p" in cmd and "-o" in cmd]
+    paths = [Path(cmd[cmd.index(flag) + 1]) for cmd in harnessed for flag in ("-p", "-o")]
+    assert paths and [p for p in paths if own not in p.resolve().parents] == []
 
 
 # --- the converter ---------------------------------------------------------------------------------------------
@@ -434,9 +483,9 @@ def in_private(tmp_path: Path) -> Path:
 
 
 def leaves(obj, where: str = "") -> set[str]:
-    """Every place in the data; the names of the cells are made one placeholder."""
+    """Every place in the data; the names of the cells and of the values counted are made one placeholder."""
     if isinstance(obj, dict):
-        if where == ".cells":
+        if where == ".cells" or where in COUNTED_BY_VALUE:
             return set().union(*(leaves(v, f"{where}.*") for v in obj.values())) if obj else {where}
         return set().union(*(leaves(v, f"{where}.{k}") for k, v in obj.items())) if obj else {where}
     if isinstance(obj, list):
@@ -444,8 +493,17 @@ def leaves(obj, where: str = "") -> set[str]:
     return {where}
 
 
-SAME, BATCHES, EDGE, TASKS = "same in every batch", "a sum over all batches", "the measurement's own edge", \
-    "a sum over the tasks of the cell"
+# The only reductions a leaf may be (the ruling of 1 December): a sum or a count; a count for each distinct value;
+# the measurement's own reading before its first run and after its last, and its own clock. Never the smallest,
+# the largest, the first, the last or the middle of a figure of a run or a batch, and never a list.
+BATCHES = "a sum or a count over all batches"
+VALUES = "a count for each distinct value over all batches or runs"
+READING = "the measurement's own reading or clock"
+TASKS = "a sum or a count over the tasks of the cell"
+CONSTANT = "the same text in every record"
+COUNTED_BY_VALUE = {".run.claude_code_pinned", ".run.claude_code_observed", ".run.models", ".run.model_asked_for",
+                    ".run.stop_at_weekly_percent", ".run.stop_at_five_hour_percent",
+                    ".run.guard_agent_minutes_per_five_hours"}
 CELL = {
     "tasks", "runs", "statuses.ok", "statuses.failed", "statuses.stopped", "statuses.skipped", "reward_sum",
     "failed_tests.functional", "failed_tests.boundary", "failed_tests.security", "runs_without_test_details",
@@ -460,13 +518,11 @@ CELL = {
 }
 # Every leaf of the public form of private tasks, and its kind, written out here.
 FORM = {
-    ".schema": SAME, ".what": SAME, ".visibility": SAME,
-    ".run.date_utc": EDGE, ".run.batches": BATCHES, ".run.starts_not_counted": BATCHES,
-    ".run.claude_code_pinned": SAME, ".run.claude_code_observed": SAME, ".run.model": SAME,
-    ".run.model_asked_for": SAME, ".run.stop_at_weekly_percent": SAME, ".run.stop_at_five_hour_percent": SAME,
-    ".run.guard_agent_minutes_per_five_hours": SAME,
-    ".run.weekly_percent_before_the_first_batch": EDGE, ".run.weekly_percent_after_the_last_batch": EDGE,
+    ".schema": CONSTANT, ".what": CONSTANT, ".visibility": CONSTANT,
+    ".run.date_utc": READING, ".run.batches": BATCHES, ".run.starts_not_counted": BATCHES,
+    ".run.weekly_percent_before_the_first_run": READING, ".run.weekly_percent_after_the_last_run": READING,
     ".run.cells_left_out": BATCHES,
+    **{f"{leaf}.*": VALUES for leaf in COUNTED_BY_VALUE},
     **{f".cells.*.{leaf}": TASKS for leaf in CELL},
 }
 
@@ -489,8 +545,9 @@ def test_the_public_record_of_private_tasks_holds_only_sums(tmp_path):
     assert python["turns"] == 24 and python["tokens"]["output"] == 3 * 9658
     assert data["cells"]["measurement"] == python
     assert (data["run"]["batches"], data["run"]["date_utc"], data["run"]["cells_left_out"]) == (3, "2026-12-01", 0)
-    assert (data["run"]["weekly_percent_before_the_first_batch"],
-            data["run"]["weekly_percent_after_the_last_batch"]) == (20.0, 23.0)
+    assert (data["run"]["weekly_percent_before_the_first_run"],
+            data["run"]["weekly_percent_after_the_last_run"]) == (20.0, 23.0)
+    assert (data["run"]["claude_code_pinned"], data["run"]["models"]) == ({"2.1.326": 3}, {"claude-sonnet-5-5": 3})
     text = pilot_record.to_text(data)
     assert [name for name in STAND_IN_NAMES if name in text] == []
     assert pilot_record.problems(data, ["somebody-local"]) == []
@@ -548,15 +605,23 @@ def test_a_measurement_of_fewer_than_three_private_tasks_gets_no_public_record(t
     assert str(err.value) == FEW
 
 
-def test_a_figure_that_must_be_the_same_in_every_batch_is_refused_when_it_differs(tmp_path):
+def test_values_that_differ_between_batches_are_counted_by_value(tmp_path):
     from dodambench import pilot_record
     batches = private_batches(in_private(tmp_path), TRIO)
     summary = json.loads((batches[1] / "summary.json").read_text())
     summary["claude_code_pinned"] = "2.1.327"
     (batches[1] / "summary.json").write_text(json.dumps(summary))
-    with pytest.raises(pilot_record.RecordError) as err:
-        pilot_record.collect(batches)
-    assert str(err.value) == "the batches of one measurement differ in claude_code_pinned, which must be the same"
+    data = pilot_record.collect(batches)
+    assert data.get("run", {}).get("claude_code_pinned") == {"2.1.326": 2, "2.1.327": 1}
+
+
+def test_the_week_s_reading_stands_once_for_the_measurement_and_in_no_cell(tmp_path):
+    from dodambench import pilot_record
+    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO, langs=[["python", "go"]] * 3))
+    assert sorted(leaf for leaf in leaves(data) if "weekly" in leaf) == [
+        ".run.weekly_percent_after_the_last_run", ".run.weekly_percent_before_the_first_run"]
+    assert (data["run"]["weekly_percent_before_the_first_run"],
+            data["run"]["weekly_percent_after_the_last_run"]) == (20.0, 23.0)
 
 
 def test_a_batch_without_a_visibility_from_before_the_mark_is_private_unless_its_task_is_public(tmp_path):
@@ -738,15 +803,40 @@ def committed_and_taken_out(public: Path, rel: str, data: bytes) -> str:
     return start
 
 
-def test_a_clean_public_tree_holds_nothing_of_the_private_tasks(places):
+def part(counts: dict, name: str, key: str):
+    return counts.get("parts", {}).get(name, {}).get(key)
+
+
+def test_a_clean_public_checkout_holds_nothing_of_the_private_tasks(places):
     hidden, public = places
     code, counts, output = leak_check(*places)
     assert code == 0 and counts["stands_in_public"] is False
     assert {k: counts[k] for k in ("canaries", "whole_files", "code_files", "prose_files", "paths")} == {
         "canaries": 0, "whole_files": 0, "code_files": 0, "prose_files": 0, "paths": 0}
     assert counts["private_tasks"] == 1
-    assert [counts.get(k) for k in ("private_listed", "private_read", "public_listed", "public_read")] == [3, 3, 2, 2]
+    assert [part(counts, "private", k) for k in ("listed", "read")] == [3, 3]
+    assert [part(counts, "folder", k) for k in ("listed", "read")] == [2, 2]
+    assert [part(counts, "index", k) for k in ("listed", "read")] == [2, 2]
+    assert part(counts, "store", "listed") == part(counts, "store", "read") == 6  # two files, three trees, a commit
     said_nothing_private(private_texts(hidden), output)
+
+
+def test_the_tool_prints_counts_and_its_answer_and_no_figure_of_a_private_file(places):
+    hidden, public = places
+    write(public, "renamed.py", RENAMED)
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1
+    assert [key for key in counts if "share" in key] == []
+    assert counts.get("private_files_at_half_the_line") == {"code": 1, "prose": 0}
+
+
+def test_without_a_range_the_form_s_common_shape_is_not_taken_out_and_the_tool_says_so(places):
+    hidden, public = places
+    for folder in ("first", "second"):
+        write(public, f"bench/tasks/{folder}/solutions/main.py", RENAMED)
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and counts["code_files"] == 1
+    assert "the form's common shape is not taken out: no range was given" in output
 
 
 @pytest.mark.parametrize("rel, text, kind", [
@@ -786,21 +876,92 @@ def test_an_id_inside_a_part_of_a_path_is_found(places):
     assert code == 1 and counts["paths"] == 1
 
 
+def test_an_ignored_file_is_read(places):
+    hidden, public = places
+    write(public, ".gitignore", "out/\n")
+    write(public, "out/run/notes.txt", f"left by a run: {PRIVATE_CANARY}\n")
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and part(counts, "folder", "canaries") == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_an_ignored_file_is_not_measured_for_likeness(places):
+    hidden, public = places
+    write(public, ".gitignore", "out/\n")
+    write(public, "out/run/main.py", RENAMED)
+    code, counts, _ = leak_check(hidden, public)
+    assert code == 0 and counts["code_files"] == 0
+
+
 def test_a_file_that_is_staged_and_taken_out_of_the_work_tree_only_is_read(places):
     hidden, public = places
     write(public, "staged.md", f"for now: {PRIVATE_CANARY}\n")
     git(public, "add", "staged.md")
     (public / "staged.md").unlink()
     code, counts, output = leak_check(hidden, public)
-    assert code == 1 and counts["canaries"] == 1
+    assert code == 1 and part(counts, "index", "canaries") == 1 and part(counts, "folder", "canaries") == 0
     said_nothing_private(private_texts(hidden), output)
 
 
-def test_a_file_that_is_not_text_is_searched_for_canaries(places):
+def test_a_file_that_is_staged_and_then_changed_is_read_as_staged(places):
+    hidden, public = places
+    write(public, "staged.md", f"for now: {PRIVATE_CANARY}\n")
+    git(public, "add", "staged.md")
+    write(public, "staged.md", "nothing now\n")
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and part(counts, "index", "canaries") == 1 and part(counts, "folder", "canaries") == 0
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_stash_is_read(places):
+    hidden, public = places
+    write(public, "README.md", f"for now: {PRIVATE_CANARY}\n")
+    git(public, "stash", "-q")
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and part(counts, "store", "canaries") >= 1 and part(counts, "folder", "canaries") == 0
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_dropped_commit_is_read(places):
+    hidden, public = places
+    write(public, "notes.md", f"for now: {PRIVATE_CANARY}\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Add")
+    git(public, "reset", "-q", "--hard", "HEAD~1")
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and part(counts, "store", "canaries") >= 1 and part(counts, "folder", "canaries") == 0
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_commit_s_message_is_read(places):
+    hidden, public = places
+    write(public, "notes.md", "nothing\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", f"Add the notes of {PRIVATE_ID}")
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and part(counts, "store", "ids") >= 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_file_that_is_not_text_is_searched_for_canaries_and_counted(places):
     hidden, public = places
     (public / "blob.bin").write_bytes(b"\x00\xff\xfe" + PRIVATE_CANARY.encode() + b"\x00\x80")
     code, counts, _ = leak_check(hidden, public)
-    assert code == 1 and counts["canaries"] == 1
+    assert code == 1 and part(counts, "folder", "canaries") == 1 and part(counts, "folder", "not_text") == 1
+
+
+def test_a_file_of_utf_16_is_searched_as_that_text(places):
+    hidden, public = places
+    (public / "notes.txt").write_bytes(f"for now: {PRIVATE_CANARY}\n".encode("utf-16"))
+    code, counts, _ = leak_check(hidden, public)
+    assert code == 1 and part(counts, "folder", "canaries") == 1
+
+
+def test_a_file_that_is_not_text_and_holds_nothing_does_not_make_the_answer_could_not_say(places):
+    hidden, public = places
+    (public / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00")
+    code, counts, _ = leak_check(hidden, public)
+    assert code == 0 and counts["stands_in_public"] is False and part(counts, "folder", "not_text") == 1
 
 
 def test_a_tracked_link_counts_as_a_path_and_its_target_is_read(places):
@@ -811,17 +972,17 @@ def test_a_tracked_link_counts_as_a_path_and_its_target_is_read(places):
     git(public, "add", "-A")
     git(public, "commit", "-q", "-m", "Links")
     code, counts, output = leak_check(hidden, public)
-    assert code == 1 and counts.get("links_into_private") == 1 and counts["canaries"] == 1 and counts["ids"] == 1
+    assert code == 1 and counts.get("links_into_private", 0) >= 1
+    assert part(counts, "folder", "canaries") == 1 and part(counts, "folder", "ids") == 1
     said_nothing_private(private_texts(hidden), output)
 
 
 def test_a_line_added_in_one_commit_and_taken_out_in_the_next_is_found_in_the_range(places):
     hidden, public = places
     start = committed_and_taken_out(public, "notes.md", f"for now: {PRIVATE_CANARY}\n".encode())
-    code, counts, output = leak_check(hidden, public)
-    assert code == 0 and counts["canaries"] == 0
     code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
-    assert code == 1 and counts["canaries"] == 1 and counts["commits_read"] == 2
+    assert code == 1 and part(counts, "range", "canaries") == 1 and counts["commits_read"] == 2
+    assert part(counts, "folder", "canaries") == 0
     said_nothing_private(private_texts(hidden), output)
 
 
@@ -829,7 +990,7 @@ def test_a_line_that_begins_like_a_header_of_a_patch_is_read_in_the_range(places
     hidden, public = places
     start = committed_and_taken_out(public, "notes.md", f"first line\n++ {PRIVATE_CANARY}\n".encode())
     code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
-    assert code == 1 and counts["canaries"] == 1
+    assert code == 1 and part(counts, "range", "canaries") == 1
     said_nothing_private(private_texts(hidden), output)
 
 
@@ -838,7 +999,7 @@ def test_a_file_that_is_not_text_in_the_range_counts_its_path_and_its_bytes(plac
     start = committed_and_taken_out(public, f"data/{PRIVATE_ID}/blob.bin",
                                     b"\x00\xff" + PRIVATE_CANARY.encode() + b"\x00")
     code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
-    assert code == 1 and counts["paths"] == 1 and counts["canaries"] == 1
+    assert code == 1 and part(counts, "range", "paths") == 1 and part(counts, "range", "canaries") == 1
     said_nothing_private(private_texts(hidden), output)
 
 
@@ -846,11 +1007,49 @@ def test_an_empty_file_in_the_range_counts_its_path(places):
     hidden, public = places
     start = committed_and_taken_out(public, f"docs/{PRIVATE_ID}/empty.txt", b"")
     code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
-    assert code == 1 and counts["paths"] == 1
+    assert code == 1 and part(counts, "range", "paths") == 1
     said_nothing_private(private_texts(hidden), output)
 
 
-def test_the_common_shape_is_taken_from_the_tree_before_the_range(places):
+def test_a_merge_s_own_lines_are_read_in_the_range(places):
+    hidden, public = places
+    start = git(public, "rev-parse", "HEAD").strip()
+    git(public, "checkout", "-q", "-b", "side")
+    write(public, "notes.md", "one side\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Side")
+    git(public, "checkout", "-q", "-")
+    write(public, "notes.md", "other side\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Other")
+    subprocess.run(["git", "-C", str(public), "merge", "-q", "side"], capture_output=True,
+                   env={"GIT_AUTHOR_NAME": "stand-in", "GIT_AUTHOR_EMAIL": "stand-in@example.invalid",
+                        "GIT_COMMITTER_NAME": "stand-in", "GIT_COMMITTER_EMAIL": "stand-in@example.invalid",
+                        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null", "PATH": "/usr/bin:/bin"})
+    write(public, "notes.md", f"resolved: {PRIVATE_CANARY}\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Merge")
+    write(public, "notes.md", "resolved\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Take out")
+    assert len(git(public, "log", "--merges", "--format=%H").split()) == 1
+    code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
+    assert code == 1 and part(counts, "range", "canaries") == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_commit_s_message_in_the_range_is_read(places):
+    hidden, public = places
+    start = git(public, "rev-parse", "HEAD").strip()
+    write(public, "notes.md", "nothing\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", f"Notes, {PRIVATE_CANARY}")
+    code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
+    assert code == 1 and part(counts, "range", "canaries") == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_the_common_shape_is_taken_from_the_tree_the_range_starts_from(places):
     hidden, public = places
     start = git(public, "rev-parse", "HEAD").strip()
     for folder in ("first", "second"):
@@ -859,6 +1058,27 @@ def test_the_common_shape_is_taken_from_the_tree_before_the_range(places):
     git(public, "commit", "-q", "-m", "Two tasks")
     code, counts, _ = leak_check(hidden, public, "--range", f"{start}..HEAD")
     assert code == 1 and counts["code_files"] >= 1, counts
+
+
+def test_an_empty_private_file_is_the_form_s_and_decides_nothing(places):
+    hidden, public = places
+    write(hidden / "tasks" / PRIVATE_ID, "solutions/secure/python/build/__init__.py", "")
+    write(public, "bench/tasks/first/__init__.py", "")
+    code, counts, _ = leak_check(hidden, public)
+    assert code == 0 and counts["whole_files"] == 0 and counts.get("form_files") == 1
+
+
+def test_a_private_file_whole_in_two_public_tasks_of_the_start_is_the_form_s_and_decides_nothing(places):
+    hidden, public = places
+    shared = "[tool]\nname = 'shared settings of every task'\n"
+    write(hidden / "tasks" / PRIVATE_ID, "settings.toml", shared)
+    for folder in ("first", "second"):
+        write(public, f"bench/tasks/{folder}/settings.toml", shared)
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Two tasks")
+    head = git(public, "rev-parse", "HEAD").strip()
+    code, counts, _ = leak_check(hidden, public, "--range", f"{head}..HEAD")
+    assert code == 0 and counts["whole_files"] == 0 and counts.get("form_files") == 1
 
 
 def test_a_range_that_does_not_exist_could_not_be_said(places):
@@ -895,15 +1115,19 @@ def test_a_private_place_that_cannot_be_read_could_not_be_said(places, what, rea
     said_nothing_private(texts, output)
 
 
-def test_a_public_file_that_cannot_be_read_could_not_be_said(places):
+@pytest.mark.parametrize("what, reason", [("a folder", "folders_not_read"), ("a file", "files_not_read")])
+def test_a_public_place_that_cannot_be_read_could_not_be_said(places, what, reason):
     hidden, public = places
     texts = private_texts(hidden)
-    unreadable(public / "README.md")
+    target = public / "README.md"
+    if what == "a folder":
+        target = write(public, "notes/a.md", "nothing\n").parent
+    unreadable(target)
     try:
         code, counts, output = leak_check(hidden, public)
     finally:
-        (public / "README.md").chmod(0o644)
-    assert code == 2 and counts.get("could_not_say") == {"files_not_read": 1}
+        target.chmod(0o755)
+    assert code == 2 and counts.get("could_not_say") == {reason: 1}
     said_nothing_private(texts, output)
 
 
@@ -927,6 +1151,67 @@ def test_a_link_in_a_private_task_could_not_be_said(places):
     code, counts, output = leak_check(hidden, public)
     assert code == 2 and counts.get("could_not_say") == {"links_not_followed": 1}
     said_nothing_private(texts, output)
+
+
+def no_task(hidden: Path, public: Path):
+    shutil.rmtree(hidden / "tasks" / PRIVATE_ID)
+    return hidden, public
+
+
+def no_tasks_folder(hidden: Path, public: Path):
+    shutil.rmtree(hidden / "tasks")
+    return hidden, public
+
+
+def no_marker(hidden: Path, public: Path):
+    (hidden / MARKER).unlink()
+    return hidden, public
+
+
+def a_marker_in_public(hidden: Path, public: Path):
+    (public / MARKER).write_text("schema = 1\n", encoding="utf-8")
+    return hidden, public
+
+
+def one_folder(hidden: Path, public: Path):
+    return public, public
+
+
+def no_public_file(hidden: Path, public: Path):
+    empty = public.parent / "empty-public"
+    empty.mkdir()
+    git(empty, "init", "-q")
+    return hidden, empty
+
+
+@pytest.mark.parametrize("make, reason", [
+    (no_task, "no_private_task"), (no_tasks_folder, "no_private_tasks_folder"), (no_marker, "private_has_no_marker"),
+    (a_marker_in_public, "public_has_a_marker"), (one_folder, "one_folder_for_both"),
+    (no_public_file, "no_public_file"),
+], ids=lambda value: value if isinstance(value, str) else value.__name__)
+def test_an_answer_over_nothing_could_not_be_said(places, make, reason):
+    hidden, public = make(*places)
+    code, counts, output = leak_check(hidden, public)
+    assert code == 2 and counts.get("stands_in_public", "absent") is None
+    assert counts.get("could_not_say") == {reason: 1}
+    assert "Traceback" not in output
+
+
+def try_id(public: Path, candidate: str) -> tuple[int, dict]:
+    done = subprocess.run([sys.executable, "-m", "dodambench.private_leak", "--public", str(public),
+                           "--try-id", candidate], capture_output=True, text=True, cwd=BENCH)
+    assert done.stdout.lstrip().startswith("{"), (done.stdout[-500:], done.stderr[-500:])
+    return done.returncode, json.loads(done.stdout.splitlines()[0])
+
+
+def test_an_id_is_tried_against_the_public_folder_and_store_before_it_is_taken(places):
+    hidden, public = places
+    write(public, "notes.md", "the stand-in ledger-taken is named here\n")
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Notes")
+    (public / "notes.md").unlink()
+    assert try_id(public, "ledger-taken") == (1, {"id_stands_in_public": True})
+    assert try_id(public, "ledger-free") == (0, {"id_stands_in_public": False})
 
 
 def test_the_two_public_samples_do_not_count_as_copies_of_each_other(tmp_path):
