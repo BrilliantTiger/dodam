@@ -1316,8 +1316,32 @@ def test_only_an_address_a_kind_and_the_accounts_number_pass_from_the_watcher_ne
     assert "- not handled (arrivals that could not be read): 8" in notices(place, "digest")[0]
 
 
-def test_every_item_gets_a_fresh_session_that_hears_of_that_item_only(place):
-    watcher(place, [event(7, 1001, "a1", "issue_opened"), event(8, 1002, "b1", "pull_request_opened"), event(7, 1003, "a2")])
+# A watcher that is slow to report: on its first run it prints its arrivals only after the session for what was typed
+# has heard it, and one second more. It reads for that at most ten times a second and gives up looking after a minute.
+LATE_WATCHER = """
+import json, sys, time
+from pathlib import Path
+here = Path(__file__).resolve().parent
+got = here.parents[1].parent / "got.jsonl"
+runs = here / "runs"
+runs.write_text(runs.read_text() + json.dumps(sys.argv[1:]) + "\\n" if runs.exists() else json.dumps(sys.argv[1:]) + "\\n")
+if len(runs.read_text().splitlines()) > 1:
+    time.sleep(600)
+    raise SystemExit(0)
+until = time.monotonic() + 60
+while time.monotonic() < until and not (got.exists() and '"a typed line"' in got.read_text()):
+    time.sleep(0.1)
+time.sleep(1)
+print(json.dumps({"events": json.loads((here / "events.json").read_text())}), flush=True)
+"""
+
+
+# The watcher's news comes at once, beside what was typed, or late, after the session for what was typed has heard it.
+@pytest.mark.parametrize("news", ["at once", "late"])
+def test_every_item_gets_a_fresh_session_that_hears_of_that_item_only(place, news):
+    folder = watcher(place, [event(7, 1001, "a1", "issue_opened"), event(8, 1002, "b1", "pull_request_opened"), event(7, 1003, "a2")])
+    if news == "late":
+        (folder / "watch.py").write_text(LATE_WATCHER, encoding="utf-8")
     code, messages, shown = run_relay(place, typed="a typed line\n")
     by_process = {}
     for message in messages:
