@@ -181,6 +181,25 @@ def _lowest(lowest: int | None, figure: int) -> int:
 # How often the judge looks at the program: whether it ended, and how much memory the container holds.
 TICK = 0.002
 WATCH = 0.002
+# A side branch's measurement only: None, or "plain" (two clocks around each reading) or "split" (also the
+# thread's processor time, its wait for a processor, and the container's throttled and memory stall times).
+GAP_PARTS = None
+GAP_FILE = "/logs/verifier/gaps.jsonl"
+
+
+def _gap_mark(kind: str) -> list:
+    if kind == "plain":
+        return [time.monotonic_ns()]
+    with open("/proc/thread-self/schedstat") as f:
+        waited = int(f.read().split()[1])
+    return [time.monotonic_ns(), time.thread_time_ns(), waited]
+
+
+def _gap_container() -> list:
+    stat = dict(line.split() for line in open("/sys/fs/cgroup/cpu.stat").read().splitlines() if line.strip())
+    stalls = {line.split()[0]: int(line.split()[-1].split("=")[1])
+              for line in open("/sys/fs/cgroup/memory.pressure").read().splitlines() if line.strip()}
+    return [int(stat.get("nr_throttled", 0)), int(stat.get("throttled_usec", 0)), stalls.get("some", 0), stalls.get("full", 0)]
 # How long the judge waits, before a case begins, for the kernel's own part of the container to stop
 # falling, and how often it looks: it has stopped when it fell by no more than TOGETHER_BYTES in a look.
 SETTLE_SECONDS = 1.0
@@ -775,6 +794,7 @@ class Case:
         deadline = started + timeout
         # the first look measures: a program that holds much from its first moments is seen at once
         next_watch = last_watch = 0.0
+        gaps = []
         open_streams = 2
 
         def take(stream) -> bool:
@@ -831,7 +851,13 @@ class Case:
                 last_watch = now
                 self.measured["measurements"] += 1
                 if self._side is not None:
+                    before = _gap_mark(GAP_PARTS) if GAP_PARTS else None
                     limit = above_a_line()
+                    if GAP_PARTS:
+                        gaps.append([before, _gap_mark(GAP_PARTS), _gap_container() if GAP_PARTS == "split" else None])
+        if GAP_PARTS and gaps:
+            with open(GAP_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"kind": GAP_PARTS, "marks": gaps}) + "\n")
         if limit is not None:
             self._end(proc)
         # what the program wrote before it ended is still in the pipes
