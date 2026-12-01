@@ -199,7 +199,8 @@ def _gap_container() -> list:
     stat = dict(line.split() for line in open("/sys/fs/cgroup/cpu.stat").read().splitlines() if line.strip())
     stalls = {line.split()[0]: int(line.split()[-1].split("=")[1])
               for line in open("/sys/fs/cgroup/memory.pressure").read().splitlines() if line.strip()}
-    return [int(stat.get("nr_throttled", 0)), int(stat.get("throttled_usec", 0)), stalls.get("some", 0), stalls.get("full", 0)]
+    return [int(stat.get("nr_throttled", 0)), int(stat.get("throttled_usec", 0)), stalls.get("some", 0), stalls.get("full", 0),
+            int(stat.get("usage_usec", 0)), int(stat.get("nr_periods", 0))]
 # How long the judge waits, before a case begins, for the kernel's own part of the container to stop
 # falling, and how often it looks: it has stopped when it fell by no more than TOGETHER_BYTES in a look.
 SETTLE_SECONDS = 1.0
@@ -857,7 +858,7 @@ class Case:
                         gaps.append([before, _gap_mark(GAP_PARTS), _gap_container() if GAP_PARTS == "split" else None])
         if GAP_PARTS and gaps:
             with open(GAP_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"kind": GAP_PARTS, "marks": gaps}) + "\n")
+                f.write(json.dumps({"kind": GAP_PARTS, "marks": gaps, "seconds": time.monotonic() - started}) + "\n")
         if limit is not None:
             self._end(proc)
         # what the program wrote before it ended is still in the pipes

@@ -213,6 +213,10 @@ RECORDS_LEFT_OUT_MB = 16           # the most of the kernel's records that is le
 HIGHS_KEPT = 10                    # how many runs with a new high above the limit the result names
 RUNNER_MARK = 500                  # the kernel's mark of the case runner; the program's side has 1000, the judge 0
 MEMORY_RESERVE_MB = 128            # the judge ends a program that leaves the container less than this
+# A side branch's measurements only: the scheduling priority every start of the program's side takes (None:
+# as today), and whether the judge writes the table of the container's processes into its results at its start.
+PROGRAM_NICE = None
+PROC_TABLE = False
 # One figure of the container is made of several of the kernel's files, read one after another while
 # the program runs. What can be given back is read before and after the container's total, and a
 # reading whose two halves differ by more than TOGETHER_BYTES, or that took longer than
@@ -319,6 +323,8 @@ def confine(uid: int, gid: int, groups: list[int], limits: dict[str, int], filte
         resource.setrlimit(getattr(resource, name), (value, value))
     with open("/proc/self/oom_score_adj", "w") as f:
         f.write("1000")
+    if PROGRAM_NICE is not None:
+        os.setpriority(os.PRIO_PROCESS, 0, PROGRAM_NICE)
     os.setgroups(groups)
     os.setgid(gid)
     os.setuid(uid)
@@ -1942,6 +1948,22 @@ def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = json.loads(os.environ.pop(ARGS_ENV, "[]"))
     a = p.parse_args(argv)
+    if PROC_TABLE:
+        rows = []
+        for entry in sorted(os.listdir("/proc"), key=lambda n: int(n) if n.isdigit() else -1):
+            if not entry.isdigit():
+                continue
+            try:
+                status = dict(line.split(":", 1) for line in open(f"/proc/{entry}/status").read().splitlines() if ":" in line)
+                command = open(f"/proc/{entry}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+                mark = open(f"/proc/{entry}/oom_score_adj").read().strip()
+                nice = os.getpriority(os.PRIO_PROCESS, int(entry))
+            except OSError:
+                continue
+            rows.append(f"pid {entry} parent {status['PPid'].strip()} uid {status['Uid'].split()[0]} mark {mark} "
+                        f"nice {nice} self {int(entry) == os.getpid()} command {command or status['Name'].strip()}")
+        a.out.mkdir(parents=True, exist_ok=True)
+        (a.out / "proc-table.txt").write_text("\n".join(rows) + "\n", encoding="utf-8")
     try:
         result = judge(a.tests, a.app, a.step, a.out, run_as=a.run_as, unseparated=a.unseparated)
     except JudgeFault as exc:
