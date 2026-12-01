@@ -272,7 +272,8 @@ VARIANTS = [
        '_assemble(kept, found["seeds"], found["sims"], found["more_sims"])')]),
 ]
 
-COPIED = ("bench/dodambench", "bench/records", "bench/pyproject.toml", f"bench/tests/{RECORD}", f"bench/tests/{REPORT}",
+# bench/tasks: the record tool reads which tasks are public there
+COPIED = ("bench/dodambench", "bench/records", "bench/tasks", "bench/pyproject.toml", f"bench/tests/{RECORD}", f"bench/tests/{REPORT}",
           "tools/plan", "tools/pilot", "docs", "README.md", "README.ko.md", "TODO.md")
 
 
