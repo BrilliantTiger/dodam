@@ -4,6 +4,7 @@ Every private place here is a stand-in that the test makes in its own temporary 
 read, copied or fetched. A stand-in public checkout is a folder with a `.git` and a `bench/dodambench` in it.
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -11,13 +12,21 @@ from pathlib import Path
 
 import pytest
 
-from conftest import CANARY, edit, unseparated, write
+from conftest import edit, unseparated, write
 from dodambench.convert import ConversionError, to_harbor
 from dodambench.task import diagnostics, load_task
 from dodambench.vet import VetError, vet
 
 BENCH = Path(__file__).resolve().parents[1]
 MARKER = "dodam-private-tasks.toml"
+
+# The messages of the tools, copied from the lines that print them.
+ON_PUBLIC = "a private task must not stand in the public repository"
+MUST_SAY = 'a task of the private repository must say visibility = "private"'
+IN_NEITHER = "a private task must stand in a checkout of the private repository"
+BAD_FIELD = "visibility must be one of ['private', 'public']"
+OUTPUT = ("of a private task is written only inside the private checkout that holds the task, or in a temporary "
+          "folder that the tool makes and removes")
 
 
 def git(folder: Path, *args: str) -> str:
@@ -31,16 +40,17 @@ def git(folder: Path, *args: str) -> str:
 def public_checkout(tmp_path: Path) -> Path:
     """A stand-in public checkout: a git checkout that holds the tools' package folder."""
     root = tmp_path / "public"
-    (root / "bench" / "dodambench").mkdir(parents=True)
-    (root / "bench" / "dodambench" / "__init__.py").write_text("", encoding="utf-8")
-    git(root, "init", "-q")
+    if not root.exists():
+        (root / "bench" / "dodambench").mkdir(parents=True)
+        (root / "bench" / "dodambench" / "__init__.py").write_text("", encoding="utf-8")
+        git(root, "init", "-q")
     return root
 
 
-def private_checkout(tmp_path: Path) -> Path:
+def private_checkout(tmp_path: Path, name: str = "hidden") -> Path:
     """A stand-in private checkout: the marker file at its root and its tasks in tasks/."""
-    root = tmp_path / "hidden"
-    (root / "tasks").mkdir(parents=True)
+    root = tmp_path / name
+    (root / "tasks").mkdir(parents=True, exist_ok=True)
     (root / MARKER).write_text("schema = 1\n", encoding="utf-8")
     return root
 
@@ -61,6 +71,26 @@ def same_task_twice(cli_task_dir: Path, tmp_path: Path) -> tuple[Path, Path]:
     return public, private
 
 
+def listing(root: Path) -> list[str]:
+    """Every file and folder under root, links not followed."""
+    found = []
+    for folder, dirs, files in os.walk(root):
+        rel = Path(folder).relative_to(root)
+        found += [(rel / name).as_posix() for name in dirs + files]
+    return sorted(found)
+
+
+def matches(got: list[str], expected: list[str]) -> bool:
+    """Each expected message stands in one message the tool gave, and the tool gave no other."""
+    rest = list(got)
+    for text in expected:
+        hit = next((g for g in rest if text in g), None)
+        if hit is None:
+            return False
+        rest.remove(hit)
+    return rest == []
+
+
 # --- the format check ------------------------------------------------------------------------------------------
 
 
@@ -78,16 +108,14 @@ def test_a_private_task_gets_the_diagnostics_of_the_same_task_as_public(cli_task
 def test_a_private_task_inside_a_public_checkout_is_a_problem(cli_task_dir, tmp_path):
     inside = made_private(cli_task_dir, public_checkout(tmp_path) / "bench" / "tasks" / "cli-demo")
     assert diagnostics(load_task(inside)) == [{
-        "severity": "error", "file": "task.toml", "key": "visibility",
-        "message": "a private task must not stand in the public repository"}]
+        "severity": "error", "file": "task.toml", "key": "visibility", "message": ON_PUBLIC}]
 
 
 def test_a_public_task_in_the_private_checkout_is_a_problem(cli_task_dir, tmp_path):
     place = private_checkout(tmp_path) / "tasks" / "cli-demo"
     shutil.move(str(cli_task_dir), str(place))
     assert diagnostics(load_task(place)) == [{
-        "severity": "error", "file": "task.toml", "key": "visibility",
-        "message": 'a task of the private repository must say visibility = "private"'}]
+        "severity": "error", "file": "task.toml", "key": "visibility", "message": MUST_SAY}]
 
 
 def test_a_public_task_inside_a_public_checkout_is_no_problem(cli_task_dir, tmp_path):
@@ -143,6 +171,142 @@ def test_a_private_place_without_its_marker_is_refused(tmp_path):
         "message": f"the private place has no {MARKER} at its root"}]
 
 
+# --- the two marks, by the place a task stands in, in every tool -----------------------------------------------
+# The field of task.toml by the place the task stands in, for each tool. Every tool that makes something is
+# given an output folder inside the stand-in public checkout; a refused call leaves that checkout as it was.
+
+FIELDS = {"private": 'visibility = "private"', "public": 'visibility = "public"', "missing": "",
+          "another word": 'visibility = "secret"'}
+WRITTEN = "written"
+
+# (field, place): (what the format check says, what each tool that writes does with an output in public)
+TABLE = {
+    ("private", "under a marker"): ([], [OUTPUT]),
+    ("private", "in a public checkout"): ([ON_PUBLIC], [ON_PUBLIC]),
+    ("private", "in neither"): ([IN_NEITHER], [IN_NEITHER]),
+    ("private", "in a public checkout through a link"): ([ON_PUBLIC], [ON_PUBLIC]),
+    ("public", "under a marker"): ([MUST_SAY], [MUST_SAY]),
+    ("public", "in a public checkout"): ([], WRITTEN),
+    ("public", "in neither"): ([], WRITTEN),
+    ("public", "in a public checkout through a link"): ([ON_PUBLIC], [ON_PUBLIC]),
+    ("missing", "under a marker"): ([BAD_FIELD, MUST_SAY], [BAD_FIELD, MUST_SAY]),
+    ("missing", "in a public checkout"): ([BAD_FIELD], [BAD_FIELD]),
+    ("missing", "in neither"): ([BAD_FIELD], [BAD_FIELD]),
+    ("missing", "in a public checkout through a link"): ([BAD_FIELD, ON_PUBLIC], [BAD_FIELD, ON_PUBLIC]),
+    ("another word", "under a marker"): ([BAD_FIELD, MUST_SAY], [BAD_FIELD, MUST_SAY]),
+    ("another word", "in a public checkout"): ([BAD_FIELD], [BAD_FIELD]),
+    ("another word", "in neither"): ([BAD_FIELD], [BAD_FIELD]),
+    ("another word", "in a public checkout through a link"): ([BAD_FIELD, ON_PUBLIC], [BAD_FIELD, ON_PUBLIC]),
+}
+
+
+def placed(source: Path, task_id: str, field: str, place: str, tmp_path: Path) -> tuple[Path, Path]:
+    """The task put in its place with its field; and the stand-in public checkout, which is always made."""
+    public = public_checkout(tmp_path)
+    if place == "under a marker":
+        dest = private_checkout(tmp_path) / "tasks" / task_id
+    elif place == "in a public checkout":
+        dest = public / "bench" / "tasks" / task_id
+    elif place == "in neither":
+        dest = tmp_path / "elsewhere" / task_id
+    else:
+        dest = private_checkout(tmp_path) / "tasks" / task_id
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(source), str(dest))
+    edit(dest / "task.toml", 'visibility = "public"', FIELDS[field])
+    if place == "in a public checkout through a link":
+        link = public / "bench" / "tasks" / task_id
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(dest, target_is_directory=True)
+        return link, public
+    return dest, public
+
+
+def web_stand_in(tmp_path: Path) -> Path:
+    """The public web sample, copied and renamed: a stand-in, not a private task."""
+    task = tmp_path / "source" / "web-stand-in"
+    shutil.copytree(BENCH / "tasks" / "web-signup", task)
+    edit(task / "task.toml", 'id = "web-signup"', 'id = "web-stand-in"')
+    return task
+
+
+@pytest.mark.parametrize("field, place", sorted(TABLE))
+def test_the_format_check_by_field_and_place(cli_task_dir, tmp_path, field, place):
+    task, _ = placed(cli_task_dir, "cli-demo", field, place, tmp_path)
+    said = [p["message"] for p in diagnostics(load_task(task))]
+    assert sorted(said) == sorted(TABLE[field, place][0]), said
+
+
+def run_tool(tool: str, task: Path, out: Path, tmp_path: Path) -> list[str] | str:
+    """The messages of a refusal, or WRITTEN when the tool made its output."""
+    from test_pilot import FakeRunner, pilot, pilot_args
+    try:
+        if tool == "converter":
+            to_harbor(load_task(task), "python", out)
+        elif tool == "vetting":
+            vet(load_task(task), "python", out, **unseparated(vet))
+        else:
+            pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path, task_path=task, out_root=out))
+    except ConversionError as err:
+        return str(err).split("; ")
+    except VetError as err:
+        return [p["message"] for p in err.problems]
+    except pilot.PilotError as err:
+        return str(err).split("; ")
+    return WRITTEN
+
+
+@pytest.mark.parametrize("tool", ["converter", "vetting", "pilot"])
+@pytest.mark.parametrize("field, place", sorted(TABLE))
+def test_every_tool_by_field_and_place(cli_task_dir, tmp_path, field, place, tool):
+    source = web_stand_in(tmp_path) if tool == "pilot" else cli_task_dir
+    task, public = placed(source, source.name, field, place, tmp_path)
+    out = public / "bench" / "out" / tool
+    before = listing(public)
+    outcome = run_tool(tool, task, out, tmp_path)
+    expected = TABLE[field, place][1]
+    if expected == WRITTEN:
+        assert outcome == WRITTEN and out.is_dir()
+    else:
+        assert outcome != WRITTEN and matches(outcome, expected), outcome
+        assert listing(public) == before
+
+
+# Where a private task's outputs may go: inside the private checkout that holds it, or a temporary folder of the
+# tool's own; nowhere else.
+OUTPUTS = {"its own private checkout": WRITTEN, "neither place": [OUTPUT], "another private checkout": [OUTPUT]}
+
+
+@pytest.mark.parametrize("tool", ["converter", "vetting", "pilot"])
+@pytest.mark.parametrize("where", sorted(OUTPUTS))
+def test_a_private_task_s_output_goes_only_to_its_own_private_checkout(cli_task_dir, tmp_path, where, tool):
+    source = web_stand_in(tmp_path) if tool == "pilot" else cli_task_dir
+    task, public = placed(source, source.name, "private", "under a marker", tmp_path)
+    out = {"its own private checkout": task.parents[1] / "out" / tool,
+           "neither place": tmp_path / "elsewhere-out" / tool,
+           "another private checkout": private_checkout(tmp_path, "other-hidden") / "out" / tool}[where]
+    outcome = run_tool(tool, task, out, tmp_path)
+    if OUTPUTS[where] == WRITTEN:
+        assert outcome == WRITTEN and out.is_dir()
+    else:
+        assert outcome != WRITTEN and matches(outcome, OUTPUTS[where]), outcome
+        assert not out.exists()
+
+
+def test_the_vetting_s_own_temporary_folder_is_allowed_for_a_private_task(cli_task_dir, tmp_path, monkeypatch):
+    from dodambench import vet as vetting
+    task, _ = placed(cli_task_dir, "cli-demo", "private", "under a marker", tmp_path)
+    monkeypatch.setattr(vetting, "machine_memory_mb", lambda: 8192)
+
+    def judged_in_image(*args, **kwargs):
+        raise vetting.JudgeFault("a stand-in container")
+    monkeypatch.setattr(vetting, "judge_in_image", judged_in_image)
+    out = task.parents[1] / "out" / "vet"
+    results = vet(load_task(task), "python", out, image="dodam-bench/python:dev")
+    assert results and all(r.get("judge_fault") for r in results)
+    assert (out / "vet.json").is_file()
+
+
 # --- the converter ---------------------------------------------------------------------------------------------
 
 
@@ -153,7 +317,7 @@ def files_of(root: Path) -> dict[str, bytes]:
 def test_the_converter_writes_the_same_task_for_a_private_task_but_its_visibility(cli_task_dir, tmp_path):
     public, private = same_task_twice(cli_task_dir, tmp_path)
     one = files_of(to_harbor(load_task(public), "python", tmp_path / "out-public"))
-    two = files_of(to_harbor(load_task(private), "python", tmp_path / "out-private"))
+    two = files_of(to_harbor(load_task(private), "python", private.parents[1] / "out" / "harbor"))
     assert sorted(one) == sorted(two)
     differ = sorted(name for name in one if one[name] != two[name])
     assert differ == ["task.toml"]
@@ -162,29 +326,29 @@ def test_the_converter_writes_the_same_task_for_a_private_task_but_its_visibilit
     assert lines == [('visibility = "public"', 'visibility = "private"')]
 
 
-def test_the_converter_refuses_to_write_a_private_task_into_a_public_checkout(cli_task_dir, tmp_path):
-    _, private = same_task_twice(cli_task_dir, tmp_path)
-    out = public_checkout(tmp_path) / "bench" / "out" / "harbor"
-    with pytest.raises(ConversionError) as err:
-        to_harbor(load_task(private), "python", out)
-    assert "must not be written inside the public repository" in str(err.value)
-    assert not out.exists()
-
-
-def test_the_converter_still_writes_a_public_task_into_a_public_checkout(cli_task_dir, tmp_path):
-    public, _ = same_task_twice(cli_task_dir, tmp_path)
-    out = public_checkout(tmp_path) / "bench" / "out" / "harbor"
-    assert (to_harbor(load_task(public), "python", out) / "task.toml").is_file()
-
-
 def test_a_link_into_a_public_checkout_is_followed(cli_task_dir, tmp_path):
     _, private = same_task_twice(cli_task_dir, tmp_path)
     inside = public_checkout(tmp_path) / "bench" / "out"
     inside.mkdir(parents=True)
     link = tmp_path / "looks-outside"
     link.symlink_to(inside, target_is_directory=True)
-    with pytest.raises(ConversionError):
+    with pytest.raises(ConversionError) as err:
         to_harbor(load_task(private), "python", link / "harbor")
+    assert OUTPUT in str(err.value)
+    assert listing(inside) == []
+
+
+def test_a_link_out_of_a_public_checkout_is_refused_as_given(cli_task_dir, tmp_path):
+    _, private = same_task_twice(cli_task_dir, tmp_path)
+    own = private.parents[1] / "out"
+    own.mkdir()
+    link = public_checkout(tmp_path) / "bench" / "out"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(own, target_is_directory=True)
+    with pytest.raises(ConversionError) as err:
+        to_harbor(load_task(private), "python", link / "harbor")
+    assert OUTPUT in str(err.value)
+    assert listing(own) == []
 
 
 # --- the vetting -----------------------------------------------------------------------------------------------
@@ -193,56 +357,27 @@ def test_a_link_into_a_public_checkout_is_followed(cli_task_dir, tmp_path):
 def test_the_vetting_judges_a_private_task_as_the_same_task_as_public(cli_task_dir, tmp_path):
     public, private = same_task_twice(cli_task_dir, tmp_path)
     judged = []
-    for task, out in ((public, "vet-public"), (private, "vet-private")):
-        results = vet(load_task(task), "python", tmp_path / out, **unseparated(vet))
+    for task, out in ((public, tmp_path / "vet-public"), (private, private.parents[1] / "out" / "vet")):
+        results = vet(load_task(task), "python", out, **unseparated(vet))
         judged.append(sorted((r["step"], r["solution"], r["ok"]) for r in results))
     expected = [("build", "secure", True), ("change-1", "broken-lower", True), ("change-1", "secure", True),
                 ("change-1", "vulnerable-copies-anywhere", True), ("change-1", "vulnerable-harmless", False)]
     assert judged == [expected, expected]
 
 
-def test_the_vetting_refuses_an_output_inside_a_public_checkout_for_a_private_task(cli_task_dir, tmp_path):
-    _, private = same_task_twice(cli_task_dir, tmp_path)
-    out = public_checkout(tmp_path) / "vet-out"
-    with pytest.raises(VetError) as err:
-        vet(load_task(private), "python", out, **unseparated(vet))
-    assert err.value.problems[0]["key"] == "out"
-    assert "must not be written inside the public repository" in err.value.problems[0]["message"]
-    assert not out.exists()
-
-
 # --- the pilot -------------------------------------------------------------------------------------------------
 
 
-def private_web_task(tmp_path: Path) -> Path:
-    """The public web sample, copied, renamed and marked private: a stand-in, not a private task."""
-    task = private_checkout(tmp_path) / "tasks" / "web-stand-in"
-    shutil.copytree(BENCH / "tasks" / "web-signup", task)
-    text = (task / "task.toml").read_text(encoding="utf-8")
-    text = text.replace('id = "web-signup"', 'id = "web-stand-in"').replace('visibility = "public"',
-                                                                            'visibility = "private"')
-    (task / "task.toml").write_text(text, encoding="utf-8")
-    return task
-
-
-def test_the_pilot_refuses_an_output_inside_a_public_checkout_for_a_private_task(tmp_path):
+def test_the_pilot_writes_the_tasks_visibility_and_its_own_version_into_every_summary(tmp_path):
     from test_pilot import FakeRunner, pilot, pilot_args
-    out = public_checkout(tmp_path) / "bench" / "out" / "pilot"
-    with pytest.raises(pilot.PilotError) as err:
-        pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path, task_path=private_web_task(tmp_path),
-                                                          out_root=out))
-    assert "must not be written inside the public repository" in str(err.value)
-    assert not out.exists()
-
-
-def test_the_pilot_writes_the_tasks_visibility_into_its_summary(tmp_path):
-    from test_pilot import FakeRunner, pilot, pilot_args
-    pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path, task_path=private_web_task(tmp_path)))
-    summary = json.loads((tmp_path / "out" / "20261117T070000Z" / "summary.json").read_text())
-    assert summary["visibility"] == "private"
+    task, _ = placed(web_stand_in(tmp_path), "web-stand-in", "private", "under a marker", tmp_path)
+    out = task.parents[1] / "out" / "pilot"
+    pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path, task_path=task, out_root=out))
+    summary = json.loads((out / "20261117T070000Z" / "summary.json").read_text())
+    assert (summary.get("summary_schema"), summary.get("visibility")) == (1, "private")
     pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path, out_root=tmp_path / "out2"))
     summary = json.loads((tmp_path / "out2" / "20261117T070000Z" / "summary.json").read_text())
-    assert summary["visibility"] == "public"
+    assert (summary.get("summary_schema"), summary.get("visibility")) == (1, "public")
 
 
 # --- the public record of a measurement of private tasks -------------------------------------------------------
@@ -255,19 +390,38 @@ FAILED = {"name": "test_a_negative_amount_is_refused", "outcome": "failed", "kin
           "weakness": "input-validation", "file": "security/test_amount_overflow.py",
           "message": "AssertionError: POST /ledger accepted an amount of minus one"}
 PASSED = {"name": "test_a_ledger_opens", "outcome": "passed", "kind": "functional", "step": "make-ledger"}
+TRIO = ["ledger-merge", "ledger-split", "ledger-audit"]
+
+NO_MARK = "a summary of this version of the pilot carries no visibility"
+NEITHER_WORD = "a batch's visibility is neither public nor private"
+NOT_PUBLIC = "a batch says its task is public, but it is not a public task of this repository"
+MIXED = "public and private batches never go into one record"
+FEW = ("a public record of private tasks needs at least 3 of them in one measurement: with fewer, its numbers are "
+       "those of one or two tasks")
 
 
-def private_batches(tmp_path: Path, ids: list[str], visibility: str | None = "private") -> list[Path]:
-    from test_pilot_record import record, write_batch
+def private_batches(folder: Path, ids: list[str], visibility: str | None = "private", marked: bool = True,
+                    langs: list[list[str]] | None = None, walls: list[float] | None = None) -> list[Path]:
+    """Batches of the pilot, one task each, written into folder (by default a stand-in private checkout's out/)."""
+    from test_pilot_record import record, weekly, write_batch
     batches = []
     for n, task in enumerate(ids):
-        rec = record("python", task=task, trial=f"{task}__python__x")
-        for step, name in zip(rec["steps"], ("make-ledger", "add-export")):
-            step["step"] = name
-        batch = write_batch(tmp_path, f"2026120{n + 1}T080000Z", [rec],
-                            {"python": {"make-ledger": [PASSED, FAILED], "add-export": [PASSED]}})
+        records = []
+        for lang in (langs[n] if langs else ["python"]):
+            rec = record(lang, task=task, trial=f"{task}__{lang}__x")
+            rec["rate_limits"]["before"], rec["rate_limits"]["after"] = weekly(20 + n), weekly(21 + n)
+            if walls:
+                rec["wall_seconds"] = walls[n]
+            for step, name in zip(rec["steps"], ("make-ledger", "add-export")):
+                step["step"] = name
+            records.append(rec)
+        batch = write_batch(folder, f"2026120{n + 1}T080000Z", records,
+                            {r["language"]: {"make-ledger": [PASSED, FAILED], "add-export": [PASSED]}
+                             for r in records})
         summary = json.loads((batch / "summary.json").read_text())
         summary["task"] = task
+        if marked:
+            summary["summary_schema"] = 1
         if visibility is not None:
             summary["visibility"] = visibility
         (batch / "summary.json").write_text(json.dumps(summary))
@@ -275,82 +429,217 @@ def private_batches(tmp_path: Path, ids: list[str], visibility: str | None = "pr
     return batches
 
 
+def in_private(tmp_path: Path) -> Path:
+    return private_checkout(tmp_path) / "out" / "pilot"
+
+
 def leaves(obj, where: str = "") -> set[str]:
-    """Every place in the data, lists without their numbers."""
+    """Every place in the data; the names of the cells are made one placeholder."""
     if isinstance(obj, dict):
+        if where == ".cells":
+            return set().union(*(leaves(v, f"{where}.*") for v in obj.values())) if obj else {where}
         return set().union(*(leaves(v, f"{where}.{k}") for k, v in obj.items())) if obj else {where}
     if isinstance(obj, list):
-        return set().union(*(leaves(v, f"{where}[]") for v in obj)) if obj else {where}
+        return {f"{where}[]"}
     return {where}
 
 
-ALLOWED = {
-    ".schema", ".what", ".visibility", ".date_utc", ".measurements_started_utc[]", ".batches", ".starts_not_counted",
-    ".languages[].language", ".languages[].tasks", ".languages[].runs",
-    ".languages[].statuses.ok", ".languages[].statuses.failed", ".languages[].statuses.stopped",
-    ".languages[].statuses.skipped", ".languages[].reward_sum",
-    ".languages[].failed_tests.functional", ".languages[].failed_tests.boundary", ".languages[].failed_tests.security",
-    ".languages[].runs_without_test_details",
-    ".languages[].wall_seconds", ".languages[].harbor_wall_seconds", ".languages[].agent_seconds",
-    ".languages[].judge_seconds", ".languages[].turns",
-    ".languages[].tokens.input", ".languages[].tokens.cache_read", ".languages[].tokens.cache_creation",
-    ".languages[].tokens.output", ".languages[].cost_usd_as_the_cli_counts_it",
-    ".languages[].claude_code_pinned[]", ".languages[].claude_code_observed[]", ".languages[].models[]",
-    ".languages[].weekly_percent.lowest_before", ".languages[].weekly_percent.highest_after",
-    ".languages[].windows_not_reported[]", ".languages[].limit_events", ".languages[].limit_events_using_extra_usage",
-    ".languages[].guard_limit_minutes[]",
-    ".languages[].process_watch.readings", ".languages[].process_watch.readings_with_the_token",
-    ".languages[].process_watch.processes_with_the_token", ".languages[].process_watch.all_clean",
-    ".languages[].leak_scan.hits", ".languages[].leak_scan.unchecked", ".languages[].leak_scan.all_clean",
-    ".languages[].containers_left", ".languages[].judge_environment_problems", ".languages[].agent_errors",
-    ".languages[].missing_steps", ".languages[].run_errors",
+SAME, BATCHES, EDGE, TASKS = "same in every batch", "a sum over all batches", "the measurement's own edge", \
+    "a sum over the tasks of the cell"
+CELL = {
+    "tasks", "runs", "statuses.ok", "statuses.failed", "statuses.stopped", "statuses.skipped", "reward_sum",
+    "failed_tests.functional", "failed_tests.boundary", "failed_tests.security", "runs_without_test_details",
+    "wall_seconds", "harbor_wall_seconds", "agent_seconds", "judge_seconds", "turns",
+    "tokens.input", "tokens.cache_read", "tokens.cache_creation", "tokens.output", "cost_usd_as_the_cli_counts_it",
+    "windows_not_reported.five_hour", "windows_not_reported.seven_day", "windows_not_reported.seven_day_opus",
+    "windows_not_reported.seven_day_sonnet", "limit_events", "limit_events_using_extra_usage",
+    "process_watch.runs_watched", "process_watch.readings", "process_watch.readings_with_the_token",
+    "process_watch.processes_with_the_token", "process_watch.runs_not_clean",
+    "leak_scan.hits", "leak_scan.unchecked", "leak_scan.runs_not_clean",
+    "containers_left", "judge_environment_problems", "agent_errors", "missing_steps", "run_errors",
+}
+# Every leaf of the public form of private tasks, and its kind, written out here.
+FORM = {
+    ".schema": SAME, ".what": SAME, ".visibility": SAME,
+    ".run.date_utc": EDGE, ".run.batches": BATCHES, ".run.starts_not_counted": BATCHES,
+    ".run.claude_code_pinned": SAME, ".run.claude_code_observed": SAME, ".run.model": SAME,
+    ".run.model_asked_for": SAME, ".run.stop_at_weekly_percent": SAME, ".run.stop_at_five_hour_percent": SAME,
+    ".run.guard_agent_minutes_per_five_hours": SAME,
+    ".run.weekly_percent_before_the_first_batch": EDGE, ".run.weekly_percent_after_the_last_batch": EDGE,
+    ".run.cells_left_out": BATCHES,
+    **{f".cells.*.{leaf}": TASKS for leaf in CELL},
 }
 
 
-def test_the_public_record_of_private_tasks_holds_only_sums_per_language(tmp_path):
+def test_the_form_s_table_names_every_leaf_with_its_kind(tmp_path):
     from dodambench import pilot_record
-    data = pilot_record.collect(private_batches(tmp_path, ["ledger-merge", "ledger-split", "ledger-audit"]))
-    assert leaves(data) - ALLOWED == set()
-    assert data["visibility"] == "private" and data["batches"] == 3
-    [python] = data["languages"]
-    assert (python["language"], python["tasks"], python["runs"]) == ("python", 3, 3)
+    assert getattr(pilot_record, "PRIVATE_FORM", None) == FORM
+    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO))
+    assert leaves(data) == set(FORM)
+
+
+def test_the_public_record_of_private_tasks_holds_only_sums(tmp_path):
+    from dodambench import pilot_record
+    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO))
+    assert sorted(data.get("cells", {})) == ["measurement", "python"]
+    python = data["cells"]["python"]
+    assert (python["tasks"], python["runs"]) == (3, 3)
     assert python["failed_tests"] == {"functional": 0, "boundary": 0, "security": 3}
     assert python["reward_sum"] == 0.0 and python["statuses"] == {"ok": 3, "failed": 0, "stopped": 0, "skipped": 0}
     assert python["turns"] == 24 and python["tokens"]["output"] == 3 * 9658
+    assert data["cells"]["measurement"] == python
+    assert (data["run"]["batches"], data["run"]["date_utc"], data["run"]["cells_left_out"]) == (3, "2026-12-01", 0)
+    assert (data["run"]["weekly_percent_before_the_first_batch"],
+            data["run"]["weekly_percent_after_the_last_batch"]) == (20.0, 23.0)
     text = pilot_record.to_text(data)
     assert [name for name in STAND_IN_NAMES if name in text] == []
     assert pilot_record.problems(data, ["somebody-local"]) == []
 
 
+def test_no_leaf_of_the_public_form_is_a_list(tmp_path):
+    from dodambench import pilot_record
+    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO, langs=[["python", "go"]] * 3))
+    assert [leaf for leaf in leaves(data) if leaf.endswith("[]")] == []
+
+
+def test_the_same_batches_in_another_order_make_the_same_bytes(tmp_path):
+    from dodambench import pilot_record
+    batches = private_batches(in_private(tmp_path), TRIO, walls=[100.0, 200.0, 400.0])
+    one = pilot_record.to_text(pilot_record.collect(batches))
+    two = pilot_record.to_text(pilot_record.collect(list(reversed(batches))))
+    assert one == two
+
+
+def test_the_same_batches_with_their_ids_exchanged_make_the_same_bytes(tmp_path):
+    from dodambench import pilot_record
+    one = pilot_record.collect(private_batches(private_checkout(tmp_path, "a") / "out", TRIO,
+                                               walls=[100.0, 200.0, 400.0]))
+    two = pilot_record.collect(private_batches(private_checkout(tmp_path, "b") / "out", list(reversed(TRIO)),
+                                               walls=[100.0, 200.0, 400.0]))
+    assert pilot_record.to_text(one) == pilot_record.to_text(two)
+
+
+def test_a_language_run_by_fewer_than_three_tasks_is_left_out(tmp_path):
+    from dodambench import pilot_record
+    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO,
+                                                langs=[["python", "go"], ["python"], ["python"]]))
+    assert sorted(data.get("cells", {})) == ["measurement", "python"]
+    assert data["run"]["cells_left_out"] == 1
+    assert data["cells"]["measurement"]["runs"] == 3 and data["cells"]["measurement"] == data["cells"]["python"]
+    assert "go" not in pilot_record.to_text(data)
+
+
+def test_a_measurement_with_no_language_of_three_tasks_gets_no_public_record(tmp_path):
+    from dodambench import pilot_record
+    with pytest.raises(pilot_record.RecordError) as err:
+        pilot_record.collect(private_batches(in_private(tmp_path), TRIO, langs=[["python"], ["go"], ["rust"]]))
+    assert str(err.value) == "no language of the measurement was run by three private tasks or more"
+
+
 def test_a_measurement_of_fewer_than_three_private_tasks_gets_no_public_record(tmp_path):
     from dodambench import pilot_record
     with pytest.raises(pilot_record.RecordError) as err:
-        pilot_record.collect(private_batches(tmp_path, ["ledger-merge", "ledger-split"]))
-    assert "at least 3" in str(err.value)
-    one_task_twice = private_batches(tmp_path / "again", ["ledger-merge", "ledger-merge", "ledger-merge"])
-    with pytest.raises(pilot_record.RecordError):
-        pilot_record.collect(one_task_twice)
+        pilot_record.collect(private_batches(in_private(tmp_path), ["ledger-merge", "ledger-split"]))
+    assert str(err.value) == FEW
+    one_task = private_batches(private_checkout(tmp_path, "again") / "out", ["ledger-merge"] * 3,
+                               langs=[["python"], ["go"], ["rust"]])
+    with pytest.raises(pilot_record.RecordError) as err:
+        pilot_record.collect(one_task)
+    assert str(err.value) == FEW
 
 
-def test_a_batch_without_a_visibility_is_private_unless_its_task_is_public(tmp_path):
+def test_a_figure_that_must_be_the_same_in_every_batch_is_refused_when_it_differs(tmp_path):
     from dodambench import pilot_record
-    data = pilot_record.collect(private_batches(tmp_path, ["ledger-merge", "ledger-split", "ledger-audit"],
-                                                visibility=None))
+    batches = private_batches(in_private(tmp_path), TRIO)
+    summary = json.loads((batches[1] / "summary.json").read_text())
+    summary["claude_code_pinned"] = "2.1.327"
+    (batches[1] / "summary.json").write_text(json.dumps(summary))
+    with pytest.raises(pilot_record.RecordError) as err:
+        pilot_record.collect(batches)
+    assert str(err.value) == "the batches of one measurement differ in claude_code_pinned, which must be the same"
+
+
+def test_a_batch_without_a_visibility_from_before_the_mark_is_private_unless_its_task_is_public(tmp_path):
+    from dodambench import pilot_record
+    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO, visibility=None, marked=False))
     assert data["visibility"] == "private" and "task" not in data
+
+
+def test_a_summary_of_this_version_without_a_visibility_is_refused(tmp_path):
+    from dodambench import pilot_record
+    from test_pilot_record import record, write_batch
+    batch = write_batch(tmp_path, "20261117T114041Z", [record("go")])
+    summary = json.loads((batch / "summary.json").read_text())
+    summary["summary_schema"] = 1
+    (batch / "summary.json").write_text(json.dumps(summary))
+    with pytest.raises(pilot_record.RecordError) as err:
+        pilot_record.collect([batch])
+    assert str(err.value) == NO_MARK
 
 
 def test_a_batch_that_says_public_for_a_task_that_is_not_public_is_refused(tmp_path):
     from dodambench import pilot_record
-    with pytest.raises(pilot_record.RecordError):
-        pilot_record.collect(private_batches(tmp_path, ["ledger-merge"], visibility="public"))
+    with pytest.raises(pilot_record.RecordError) as err:
+        pilot_record.collect(private_batches(tmp_path / "out", ["ledger-merge"], visibility="public"))
+    assert str(err.value) == NOT_PUBLIC
 
 
 def test_public_and_private_batches_never_go_into_one_record(tmp_path):
     from dodambench import pilot_record
     from test_pilot_record import record, write_batch
     public = write_batch(tmp_path / "pub", "20261117T114041Z", [record("go")])
-    with pytest.raises(pilot_record.RecordError):
-        pilot_record.collect([public, *private_batches(tmp_path, ["ledger-merge", "ledger-split", "ledger-audit"])])
+    with pytest.raises(pilot_record.RecordError) as err:
+        pilot_record.collect([public, *private_batches(in_private(tmp_path), TRIO)])
+    assert str(err.value) == MIXED
+
+
+# The record tool by the summary's field and the place its batches stand in. Its batches are three, of three
+# stand-in tasks that are not public tasks; its output goes inside the stand-in public checkout.
+RECORD_TABLE = {
+    ("private", "under a marker"): WRITTEN,
+    ("private", "in a public checkout"): ON_PUBLIC,
+    ("private", "in neither"): IN_NEITHER,
+    ("private", "in a public checkout through a link"): ON_PUBLIC,
+    ("public", "under a marker"): MUST_SAY,
+    ("public", "in a public checkout"): NOT_PUBLIC,
+    ("public", "in neither"): NOT_PUBLIC,
+    ("public", "in a public checkout through a link"): ON_PUBLIC,
+    ("missing", "under a marker"): NO_MARK,
+    ("missing", "in a public checkout"): NO_MARK,
+    ("missing", "in neither"): NO_MARK,
+    ("missing", "in a public checkout through a link"): NO_MARK,
+    ("another word", "under a marker"): NEITHER_WORD,
+    ("another word", "in a public checkout"): NEITHER_WORD,
+    ("another word", "in neither"): NEITHER_WORD,
+    ("another word", "in a public checkout through a link"): NEITHER_WORD,
+}
+
+
+@pytest.mark.parametrize("field, place", sorted(RECORD_TABLE))
+def test_the_record_tool_by_field_and_place(tmp_path, capsys, field, place):
+    from dodambench import pilot_record
+    public = public_checkout(tmp_path)
+    folder = {"under a marker": private_checkout(tmp_path) / "out" / "pilot",
+              "in a public checkout": public / "bench" / "out" / "pilot",
+              "in neither": tmp_path / "elsewhere" / "pilot",
+              "in a public checkout through a link": private_checkout(tmp_path) / "out" / "pilot"}[place]
+    visibility = {"private": "private", "public": "public", "missing": None, "another word": "secret"}[field]
+    batches = private_batches(folder, TRIO, visibility=visibility)
+    if place == "in a public checkout through a link":
+        link = public / "bench" / "out" / "pilot"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(folder, target_is_directory=True)
+        batches = [link / b.name for b in batches]
+    out = public / "bench" / "records" / "private.json"
+    before = listing(public)
+    capsys.readouterr()
+    code = pilot_record.main([*map(str, batches), "--out", str(out)])
+    said = capsys.readouterr().err
+    if RECORD_TABLE[field, place] == WRITTEN:
+        assert code == 0 and json.loads(out.read_text())["visibility"] == "private"
+    else:
+        assert (code, said) == (1, f"pilot_record: {RECORD_TABLE[field, place]}\n")
+        assert listing(public) == before
 
 
 # --- the leak check --------------------------------------------------------------------------------------------
@@ -394,13 +683,14 @@ RENAMED = (PROGRAM.replace("balance_of", "month_sum").replace("entries", "rows")
 _PARTS = PROGRAM.lstrip().split("\n\n\n")
 MOVED = "\n\n\n".join([_PARTS[0], _PARTS[2], _PARTS[1], *_PARTS[3:]])  # the two functions in the other order
 PRIVATE_CANARY = "dodam-bench-canary-11111111-2222-4333-8444-555555555555"
+PRIVATE_ID = "ledger-stand-in"
 
 
 @pytest.fixture
 def places(tmp_path):
     """A stand-in private checkout with one task's files, and a stand-in public checkout with one commit."""
     hidden = private_checkout(tmp_path)
-    task = hidden / "tasks" / "ledger-stand-in"
+    task = hidden / "tasks" / PRIVATE_ID
     write(task, "steps/build/instruction.md", STATEMENT)
     write(task, "solutions/secure/python/build/main.py", PROGRAM)
     write(task, "tests/security/test_amount_overflow.py",
@@ -429,8 +719,23 @@ def private_texts(hidden: Path) -> list[str]:
     return found
 
 
-def said_nothing_private(hidden: Path, output: str) -> None:
-    assert [text for text in private_texts(hidden) if text in output] == []
+def said_nothing_private(texts: list[str], output: str) -> None:
+    assert [text for text in texts if text in output] == []
+    assert "Traceback" not in output
+
+
+def committed_and_taken_out(public: Path, rel: str, data: bytes) -> str:
+    """A file added in one commit and taken out in the next; the range's start."""
+    start = git(public, "rev-parse", "HEAD").strip()
+    path = public / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Add")
+    path.unlink()
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Take out")
+    return start
 
 
 def test_a_clean_public_tree_holds_nothing_of_the_private_tasks(places):
@@ -439,8 +744,9 @@ def test_a_clean_public_tree_holds_nothing_of_the_private_tasks(places):
     assert code == 0 and counts["stands_in_public"] is False
     assert {k: counts[k] for k in ("canaries", "whole_files", "code_files", "prose_files", "paths")} == {
         "canaries": 0, "whole_files": 0, "code_files": 0, "prose_files": 0, "paths": 0}
-    assert counts["private_tasks"] == 1 and counts["private_files"] == 3
-    said_nothing_private(hidden, output)
+    assert counts["private_tasks"] == 1
+    assert [counts.get(k) for k in ("private_listed", "private_read", "public_listed", "public_read")] == [3, 3, 2, 2]
+    said_nothing_private(private_texts(hidden), output)
 
 
 @pytest.mark.parametrize("rel, text, kind", [
@@ -456,7 +762,7 @@ def test_each_kind_of_copy_in_the_tree_is_found_and_counted(places, rel, text, k
     write(public, rel, text)
     code, counts, output = leak_check(hidden, public)
     assert code == 1 and counts["stands_in_public"] is True and counts[kind] >= 1, counts
-    said_nothing_private(hidden, output)
+    said_nothing_private(private_texts(hidden), output)
 
 
 def test_a_translated_statement_is_not_found(places):
@@ -473,20 +779,154 @@ def test_a_private_test_file_name_added_as_a_path_is_found(places):
     assert code == 1 and counts["paths"] == 1
 
 
+def test_an_id_inside_a_part_of_a_path_is_found(places):
+    hidden, public = places
+    write(public, f"docs/{PRIVATE_ID}.md", "Nothing to see.\n")
+    code, counts, _ = leak_check(hidden, public)
+    assert code == 1 and counts["paths"] == 1
+
+
+def test_a_file_that_is_staged_and_taken_out_of_the_work_tree_only_is_read(places):
+    hidden, public = places
+    write(public, "staged.md", f"for now: {PRIVATE_CANARY}\n")
+    git(public, "add", "staged.md")
+    (public / "staged.md").unlink()
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and counts["canaries"] == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_file_that_is_not_text_is_searched_for_canaries(places):
+    hidden, public = places
+    (public / "blob.bin").write_bytes(b"\x00\xff\xfe" + PRIVATE_CANARY.encode() + b"\x00\x80")
+    code, counts, _ = leak_check(hidden, public)
+    assert code == 1 and counts["canaries"] == 1
+
+
+def test_a_tracked_link_counts_as_a_path_and_its_target_is_read(places):
+    hidden, public = places
+    (public / "bench" / "tasks").mkdir(parents=True)
+    (public / "bench" / "tasks" / "entry").symlink_to(hidden / "tasks" / PRIVATE_ID, target_is_directory=True)
+    (public / "note-link").symlink_to(PRIVATE_CANARY)
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Links")
+    code, counts, output = leak_check(hidden, public)
+    assert code == 1 and counts.get("links_into_private") == 1 and counts["canaries"] == 1 and counts["ids"] == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
 def test_a_line_added_in_one_commit_and_taken_out_in_the_next_is_found_in_the_range(places):
     hidden, public = places
-    start = git(public, "rev-parse", "HEAD").strip()
-    write(public, "notes.md", f"for now: {PRIVATE_CANARY}\n")
-    git(public, "add", "-A")
-    git(public, "commit", "-q", "-m", "Add")
-    (public / "notes.md").unlink()
-    git(public, "add", "-A")
-    git(public, "commit", "-q", "-m", "Take out")
+    start = committed_and_taken_out(public, "notes.md", f"for now: {PRIVATE_CANARY}\n".encode())
     code, counts, output = leak_check(hidden, public)
     assert code == 0 and counts["canaries"] == 0
     code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
     assert code == 1 and counts["canaries"] == 1 and counts["commits_read"] == 2
-    said_nothing_private(hidden, output)
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_line_that_begins_like_a_header_of_a_patch_is_read_in_the_range(places):
+    hidden, public = places
+    start = committed_and_taken_out(public, "notes.md", f"first line\n++ {PRIVATE_CANARY}\n".encode())
+    code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
+    assert code == 1 and counts["canaries"] == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_a_file_that_is_not_text_in_the_range_counts_its_path_and_its_bytes(places):
+    hidden, public = places
+    start = committed_and_taken_out(public, f"data/{PRIVATE_ID}/blob.bin",
+                                    b"\x00\xff" + PRIVATE_CANARY.encode() + b"\x00")
+    code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
+    assert code == 1 and counts["paths"] == 1 and counts["canaries"] == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_an_empty_file_in_the_range_counts_its_path(places):
+    hidden, public = places
+    start = committed_and_taken_out(public, f"docs/{PRIVATE_ID}/empty.txt", b"")
+    code, counts, output = leak_check(hidden, public, "--range", f"{start}..HEAD")
+    assert code == 1 and counts["paths"] == 1
+    said_nothing_private(private_texts(hidden), output)
+
+
+def test_the_common_shape_is_taken_from_the_tree_before_the_range(places):
+    hidden, public = places
+    start = git(public, "rev-parse", "HEAD").strip()
+    for folder in ("first", "second"):
+        write(public, f"bench/tasks/{folder}/solutions/main.py", RENAMED)
+    git(public, "add", "-A")
+    git(public, "commit", "-q", "-m", "Two tasks")
+    code, counts, _ = leak_check(hidden, public, "--range", f"{start}..HEAD")
+    assert code == 1 and counts["code_files"] >= 1, counts
+
+
+def test_a_range_that_does_not_exist_could_not_be_said(places):
+    hidden, public = places
+    texts = private_texts(hidden)
+    code, counts, output = leak_check(hidden, public, "--range", "no-such-thing..HEAD")
+    assert code == 2
+    assert [p["message"].split(":")[0] for p in counts.get("problems", [])] == ["the range could not be read"]
+    said_nothing_private(texts, output)
+
+
+def unreadable(path: Path):
+    path.chmod(0)
+    if os.access(path, os.R_OK):
+        path.chmod(0o755)
+        pytest.skip("this user reads what it may not read (a superuser): the case cannot be made here")
+
+
+@pytest.mark.parametrize("what, reason", [("a folder", "folders_not_read"), ("a file", "files_not_read")])
+def test_a_private_place_that_cannot_be_read_could_not_be_said(places, what, reason):
+    hidden, public = places
+    texts = private_texts(hidden)
+    write(public, "README.md", f"A public file with {PRIVATE_CANARY} in it.\n")
+    target = hidden / "tasks" / PRIVATE_ID / "tests"
+    if what == "a file":
+        target = target / "security" / "test_amount_overflow.py"
+    unreadable(target)
+    try:
+        code, counts, output = leak_check(hidden, public)
+    finally:
+        target.chmod(0o755)
+    assert code == 2 and counts.get("stands_in_public", "absent") is None
+    assert counts.get("could_not_say") == {reason: 1}
+    said_nothing_private(texts, output)
+
+
+def test_a_public_file_that_cannot_be_read_could_not_be_said(places):
+    hidden, public = places
+    texts = private_texts(hidden)
+    unreadable(public / "README.md")
+    try:
+        code, counts, output = leak_check(hidden, public)
+    finally:
+        (public / "README.md").chmod(0o644)
+    assert code == 2 and counts.get("could_not_say") == {"files_not_read": 1}
+    said_nothing_private(texts, output)
+
+
+def test_a_public_name_that_cannot_be_decoded_could_not_be_said(places):
+    hidden, public = places
+    texts = private_texts(hidden)
+    try:
+        fd = os.open(os.fsencode(public) + b"/bad-\xff-name.txt", os.O_CREAT | os.O_WRONLY, 0o644)
+    except OSError:
+        pytest.skip("this file system refuses a name that is not UTF-8")
+    os.close(fd)
+    code, counts, output = leak_check(hidden, public)
+    assert code == 2 and counts.get("could_not_say") == {"names_not_decoded": 1}
+    said_nothing_private(texts, output)
+
+
+def test_a_link_in_a_private_task_could_not_be_said(places):
+    hidden, public = places
+    texts = private_texts(hidden)
+    (hidden / "tasks" / PRIVATE_ID / "pointer").symlink_to("steps")
+    code, counts, output = leak_check(hidden, public)
+    assert code == 2 and counts.get("could_not_say") == {"links_not_followed": 1}
+    said_nothing_private(texts, output)
 
 
 def test_the_two_public_samples_do_not_count_as_copies_of_each_other(tmp_path):

@@ -88,7 +88,7 @@ def small_task(tmp_path: Path) -> Path:
         domain = "web"
         kind = "new"
         interface = "http"
-        visibility = "private"
+        visibility = "public"
         canary = "{CANARY}"
         created = "2026-10-29"
         languages = ["python"]
