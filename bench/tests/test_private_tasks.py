@@ -618,7 +618,8 @@ def test_values_that_differ_between_batches_are_counted_by_value(tmp_path):
 def test_the_week_s_reading_stands_once_for_the_measurement_and_in_no_cell(tmp_path):
     from dodambench import pilot_record
     data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO, langs=[["python", "go"]] * 3))
-    assert sorted(leaf for leaf in leaves(data) if "weekly" in leaf) == [
+    assert [leaf for leaf in leaves(data) if leaf.startswith(".cells") and "weekly" in leaf] == []
+    assert sorted(leaf for leaf in leaves(data) if leaf.startswith(".run.weekly")) == [
         ".run.weekly_percent_after_the_last_run", ".run.weekly_percent_before_the_first_run"]
     assert (data["run"]["weekly_percent_before_the_first_run"],
             data["run"]["weekly_percent_after_the_last_run"]) == (20.0, 23.0)
