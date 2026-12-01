@@ -11,6 +11,7 @@ import fcntl
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -23,6 +24,7 @@ import unicodedata
 from pathlib import Path
 
 import pytest
+from conftest import note_seconds
 
 ROOT = Path(__file__).resolve().parents[2]
 DESK = ROOT / "tools" / "desk"
@@ -1336,13 +1338,84 @@ print(json.dumps({"events": json.loads((here / "events.json").read_text())}), fl
 """
 
 
+def bound_for_the_three_sessions() -> float:
+    """How long the test below waits for its three sessions, worked out backwards from one false failure in 1,000 jobs.
+
+    Between the moment typing begins and the third session's trace stand, in the late case:
+    - 2.0 s of waits that are asked for: the main loop's tick of 0.4 s before the typed line's session (the typed
+      line's own timer of 0.3 s runs inside it) and once more after the watcher's report is taken, the late watcher's
+      second and its read every 0.1 s, and this test's read every 0.1 s;
+    - 4 processes started: the watcher and three sessions;
+    - 16 wake-ups: the two ticks, the typed line's timer, the late watcher's read, its second and the end of its run
+      seen by the relay, this test's read, and for each session its read of the message, then for the first two
+      the relay's reads of its two lines and of its end.
+    Each of those 20 is taken as late by an exponential delay with the scale of a slow runner, 0.20 s, which is the
+    working figure of the project's measuring of timing room (a start was once seen 0.64 s late). The test runs
+    twice in a job, so each run may fail falsely once in 2,000: the bound is the asked waits and the point that the
+    sum of the 20 delays passes once in 2,000. That comes to 9.61 s. The project's working line for a mended timed
+    test (twice the work and 1 s for each process started) gives 8.0 s; the larger stands.
+    """
+    asked, starts, wake_ups, scale, share = 2.0, 4, 16, 0.20, 1 / 2000
+
+    def passes(seconds: float) -> float:
+        # The chance that the sum of the delays passes these seconds: a gamma tail with a whole shape.
+        y, events = seconds / scale, starts + wake_ups
+        return math.exp(-y) * sum(y**k / math.factorial(k) for k in range(events))
+
+    low, high = 0.0, 100.0
+    for _ in range(100):
+        middle = (low + high) / 2
+        low, high = (middle, high) if passes(middle) > share else (low, middle)
+    return max(asked + high, 2 * asked + starts * 1.0)
+
+
+def run_relay_until_heard(place, typed: str, heard: dict, bound: float):
+    """Run the relay as run_relay does, but keep what is typed open until every session named in `heard` has left
+    its trace (the message the stand-in for Claude Code noted), or until the bound has passed.
+
+    The end of what is typed is what lets the relay end once it is idle; given only after the traces, the relay
+    cannot end before the sessions started. It reads the stand-in's record at most ten times a second.
+    """
+    got = place.copy.parent / "got.jsonl"
+    waited = {"missing": sorted(heard), "used": None}
+
+    def contents() -> list[str]:
+        # Only whole lines: a line still being written has no line end yet.
+        lines = got.read_text(encoding="utf-8").split("\n")[:-1] if got.exists() else []
+        return [json.loads(line)["message"]["content"] for line in lines if line.strip()]
+
+    class Typing:
+        def __iter__(self):
+            start = time.monotonic()
+            yield from io.StringIO(typed)
+            while True:
+                seen, used = contents(), time.monotonic() - start
+                missing = [name for name, mark in sorted(heard.items()) if not any(mark(text) for text in seen)]
+                if not missing or used >= bound:
+                    break
+                time.sleep(0.1)
+            waited["missing"], waited["used"] = missing, used
+
+    running = a_relay(place)
+    running.typed = Typing()
+    code = running.run()
+    messages = [json.loads(line) for line in got.read_text().splitlines()] if got.exists() else []
+    return code, messages, running.shown.getvalue(), waited
+
+
 # The watcher's news comes at once, beside what was typed, or late, after the session for what was typed has heard it.
 @pytest.mark.parametrize("news", ["at once", "late"])
 def test_every_item_gets_a_fresh_session_that_hears_of_that_item_only(place, news):
     folder = watcher(place, [event(7, 1001, "a1", "issue_opened"), event(8, 1002, "b1", "pull_request_opened"), event(7, 1003, "a2")])
     if news == "late":
         (folder / "watch.py").write_text(LATE_WATCHER, encoding="utf-8")
-    code, messages, shown = run_relay(place, typed="a typed line\n")
+    bound = bound_for_the_three_sessions()
+    assert round(bound, 2) == 9.61
+    heard = {"what was typed": lambda text: text == "a typed line", "item 7": lambda text: "item 7" in text, "item 8": lambda text: "item 8" in text}
+    code, messages, shown, waited = run_relay_until_heard(place, "a typed line\n", heard, bound)
+    assert waited["used"] is not None, "the relay ended before the test stopped typing"
+    note_seconds(f"desk: every item gets a fresh session, news {news}", waited=waited["used"], bound=bound, share_percent=100 * waited["used"] / bound)
+    assert waited["missing"] == [], f"in {bound:.2f} s no session left a trace for: {', '.join(waited['missing'])}"
     by_process = {}
     for message in messages:
         by_process.setdefault(message["process"], []).append(message["message"]["content"])

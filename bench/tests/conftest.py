@@ -13,10 +13,22 @@ def note_figures(what: str, **figures: float) -> None:
     FIGURES.append(f"{what}: " + ", ".join(f"{name} {value:.2f}" for name, value in figures.items()))
 
 
+SECONDS: list[str] = []
+
+
+def note_seconds(what: str, **figures: float) -> None:
+    """Keep the times a test measured against its bound, printed like the figures above."""
+    SECONDS.append(f"{what}: " + ", ".join(f"{name} {value:.2f}" for name, value in figures.items()))
+
+
 def pytest_terminal_summary(terminalreporter) -> None:
     if FIGURES:
         terminalreporter.section("what the tests measured, in MB")
         for line in FIGURES:
+            terminalreporter.write_line(line)
+    if SECONDS:
+        terminalreporter.section("what the tests measured, in seconds")
+        for line in SECONDS:
             terminalreporter.write_line(line)
 
 
