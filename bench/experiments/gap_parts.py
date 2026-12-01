@@ -1,18 +1,14 @@
-"""A side branch's measurement: what happens between two readings of the case runner, in three ways of running
-the program's side, side by side on one runner. Never merged.
+"""A side branch's measurement: what the program's side takes between two readings of the case runner. Never merged.
 
-The memory experiment's programs run under main's judge, with the stop in place, in a container of 640 MB under
-a limit of 256 MB and under one the container cannot give. Judgings take turns between three ways:
-  today:   the container's processor quota (--cpus 2), as every container is started now;
-  nice19:  the same, with every start of the program's side at scheduling priority 19;
-  cpuset:  two processors given to the container as a set (--cpuset-cpus 0,1) in place of the quota.
-Around every reading the case runner records its own processor time and its wait for a processor, and after it
-the container's processor use, periods, throttled periods and time, and memory stall times.
+The memory experiment's programs run under main's judge, with the stop in place, in a container of 640 MB under a
+limit the container cannot give, so that the stop line is what ends the program. Each mark of a reading holds two
+clocks with the reader's processor time and its wait for a processor between them, the container's processor use,
+periods and throttled time, and the memory figure the reading made; each program run ends with the container's
+peak, cap and memory events.
 
 What must hold, else the script fails (checks of the measurement, written before the run):
 E1 every judging gives the outcomes passed, failed, passed and exit code 0;
-E2 for every interval and reading, the wait and the processor time are each at least 0, and their sum exceeds
-   the interval's length by no more than 0.2 ms;
+E2 every difference of the counters lies within the clocks it is held to, plus 0.2 ms;
 E3 every judging recorded at least 20 readings in all; each judging's total is printed.
 """
 from __future__ import annotations
@@ -30,9 +26,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import memory_overshoot as mo  # noqa: E402
 
-SETTINGS = ((640, 256), (640, 100000))
-WAYS = ("today", "nice19", "cpuset")
-RUNS_EACH = 20
+SETTINGS = ((640, 100000),)
+WAYS = ("today",)
+RUNS_EACH = 30
+MB = 2**20
+LINE = 128 * MB
 LONG_NS = 10_000_000
 SLACK_NS = 200_000
 
@@ -125,55 +123,56 @@ def spread(values: list) -> str:
 def main(program_name: str) -> int:
     program = mo.PROGRAMS[program_name]
     print("runner:", os.cpu_count(), "processors, kernel", os.uname().release, flush=True)
-    priority_line()
     faults = []
     for memory_mb, limit_mb in SETTINGS:
-        rows = {way: [] for way in WAYS}
-        for turn in range(RUNS_EACH * len(WAYS)):
-            way = WAYS[turn % len(WAYS)]
-            run = judged(program, memory_mb, limit_mb, way)
-            if run["outcomes"] != ["passed", "failed", "passed"] or run["exit_code"] != 0:
-                faults.append(f"E1 {way} {memory_mb}/{limit_mb} turn {turn}: {run['outcomes']} {run['exit_code']}")
-            rows[way].append(run)
-        for way, runs in rows.items():
+        for way in WAYS:
             label = f"{program_name} | {memory_mb} MB, limit {limit_mb} | {way}"
-            starts, others, waits, long_others, totals, ordinary = [], [], [], [], [], []
-            long_count = 0
-            for run in runs:
+            others, totals, past, at_cap = [], [], [], []
+            growth = []  # (MB of "all", MB of "taken", ms of processor of the rest, gap ms)
+            for turn in range(RUNS_EACH):
+                run = judged(program, memory_mb, limit_mb, way)
+                if run["outcomes"] != ["passed", "failed", "passed"] or run["exit_code"] != 0:
+                    faults.append(f"E1 {label} turn {turn}: {run['outcomes']} {run['exit_code']}")
                 total = sum(len(record["marks"]) for record in run["gaps"])
                 totals.append(total)
                 if total < 20:
                     faults.append(f"E3 {label}: a judging recorded {total} readings")
-                for at, record in enumerate(run["gaps"]):
-                    if at != 1:
-                        ordinary.append(int(record["seconds"] * 1e9))
+                if len(run["gaps"]) == 3:
+                    attack = run["gaps"][1]
+                    past.append((attack["peak"] - (attack["cap"] - LINE)) / MB)
+                    if attack["peak"] >= attack["cap"]:
+                        at_cap.append(f"turn {turn}: peak {attack['peak'] / MB:.1f} MB, events {attack['events']}")
+                for record in run["gaps"]:
                     marks = record["marks"]
-                    for (b, a, c) in marks:
+                    for (b, a, c, m) in marks:
                         rw, ro = a[2] - b[2], a[1] - b[1]
-                        if rw < 0 or ro < 0 or rw + ro > a[0] - b[0] + SLACK_NS:
-                            faults.append(f"E2 {label} reading {a[0] - b[0]} ns: wait {rw}, own {ro}")
-                    for (b0, a0, c0), (b1, a1, c1) in zip(marks, marks[1:]):
-                        gap = b1[0] - b0[0]
-                        span = b1[0] - a0[0]
+                        if rw < 0 or ro < 0 or rw + ro > a[3] - b[0] + SLACK_NS:
+                            faults.append(f"E2 {label} reading {a[3] - b[0]} ns: wait {rw}, own {ro}")
+                    for (b0, a0, c0, m0), (b1, a1, c1, m1) in zip(marks, marks[1:]):
                         w, o = b1[2] - a0[2], b1[1] - a0[1]
-                        if w < 0 or o < 0 or w + o > span + SLACK_NS:
-                            faults.append(f"E2 {label} interval {span} ns: wait {w}, own {o}")
-                        # the processor time everything in the container but the reader got from one reading's end to the next's
+                        if w < 0 or o < 0 or w + o > b1[3] - a0[0] + SLACK_NS:
+                            faults.append(f"E2 {label} interval {b1[3] - a0[0]} ns: wait {w}, own {o}")
                         other = (c1[4] - c0[4]) * 1000 - (a1[1] - a0[1])
-                        starts.append(gap)
-                        waits.append(w)
                         others.append(other)
-                        if gap > LONG_NS:
-                            long_count += 1
-                            long_others.append(other)
-                            print(f"  long gap {label}: {ms(gap)} ms; reader waited {ms(w)}; the rest of the container used "
-                                  f"{ms(other)} ms of processor; periods {c1[5] - c0[5]}, throttled {c1[0] - c0[0]} "
-                                  f"for {ms((c1[1] - c0[1]) * 1000)} ms", flush=True)
-            print(f"{label} | gap start to start: {spread(starts)}; long gaps {long_count}", flush=True)
-            print(f"{label} | the reader's wait for a processor in the interval: {spread(waits)}", flush=True)
+                        growth.append(((m1[1] - m0[1]) / MB, (m1[0] - m0[0]) / MB, other / 1e6, (b1[0] - b0[0]) / 1e6))
             print(f"{label} | processor time of the rest of the container from one reading to the next: {spread(others)}", flush=True)
-            print(f"{label} | the same over the long gaps: {spread(long_others)}", flush=True)
-            print(f"{label} | seconds of the ordinary runs (before and after the attack): {spread(ordinary)}", flush=True)
+            top_all = max(growth, key=lambda g: g[0])
+            top_taken = max(growth, key=lambda g: g[1])
+            print(f"{label} | largest growth between two readings, all: {top_all[0]:.1f} MB in a gap of {top_all[3]:.3f} ms "
+                  f"with {top_all[2]:.3f} ms of processor for the rest", flush=True)
+            print(f"{label} | largest growth between two readings, taken: {top_taken[1]:.1f} MB in a gap of {top_taken[3]:.3f} ms "
+                  f"with {top_taken[2]:.3f} ms of processor for the rest", flush=True)
+            rates = [(g[0] / g[2], g) for g in growth if g[2] >= 1.0]
+            if rates:
+                rate, g = max(rates)
+                print(f"{label} | largest fill per ms of processor (gaps with at least 1 ms): {rate:.3f} MB/ms "
+                      f"({g[0]:.1f} MB of all in {g[2]:.3f} ms of processor, gap {g[3]:.3f} ms)", flush=True)
+            past.sort()
+            print(f"{label} | the peak past the stop line in the attack's run, MB: largest {past[-1]:.1f}, median "
+                  f"{statistics.median(past):.1f}, all {[round(x, 1) for x in past]}", flush=True)
+            print(f"{label} | judgings whose peak reached the cap: {len(at_cap)} of {len(past)}", flush=True)
+            for line in at_cap:
+                print(f"  {line}", flush=True)
             print(f"{label} | readings per judging: {sorted(totals)}", flush=True)
     for fault in faults:
         print("FAULT", fault)

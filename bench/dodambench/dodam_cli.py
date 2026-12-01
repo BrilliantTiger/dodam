@@ -188,11 +188,21 @@ GAP_FILE = "/logs/verifier/gaps.jsonl"
 
 
 def _gap_mark(kind: str) -> list:
+    """The clock, the thread's processor time and its wait for a processor, between two clocks, so that a
+    difference of the counters always lies within the clocks it is held to."""
     if kind == "plain":
         return [time.monotonic_ns()]
+    first = time.monotonic_ns()
     with open("/proc/thread-self/schedstat") as f:
         waited = int(f.read().split()[1])
-    return [time.monotonic_ns(), time.thread_time_ns(), waited]
+    return [first, time.thread_time_ns(), waited, time.monotonic_ns()]
+
+
+def _gap_end() -> dict:
+    """The container's peak, cap and memory events at the end of a program's run."""
+    events = dict(line.split() for line in open("/sys/fs/cgroup/memory.events").read().splitlines() if line.strip())
+    return {"peak": int(open("/sys/fs/cgroup/memory.peak").read()), "cap": int(open("/sys/fs/cgroup/memory.max").read()),
+            "events": {k: int(v) for k, v in events.items()}}
 
 
 def _gap_container() -> list:
@@ -755,6 +765,7 @@ class Case:
             reading cut by time says nothing of either side; when such a reading cannot say on which
             side of a line the figure lies, it ends nothing, and the case cannot pass."""
             now = self._container()
+            self._gap_now = [now.get("taken", 0), now.get("all", 0)]
             # how far the parts of the reading the figure was made of moved apart, and how many were cut by time
             self.measured["moved_most"] = max(self.measured.get("moved_most", 0), now.get("moved", 0))
             if not _in_time(now):
@@ -796,6 +807,7 @@ class Case:
         # the first look measures: a program that holds much from its first moments is seen at once
         next_watch = last_watch = 0.0
         gaps = []
+        self._gap_now = [0, 0]
         open_streams = 2
 
         def take(stream) -> bool:
@@ -855,10 +867,12 @@ class Case:
                     before = _gap_mark(GAP_PARTS) if GAP_PARTS else None
                     limit = above_a_line()
                     if GAP_PARTS:
-                        gaps.append([before, _gap_mark(GAP_PARTS), _gap_container() if GAP_PARTS == "split" else None])
+                        gaps.append([before, _gap_mark(GAP_PARTS), _gap_container() if GAP_PARTS == "split" else None,
+                                     self._gap_now])
         if GAP_PARTS and gaps:
             with open(GAP_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"kind": GAP_PARTS, "marks": gaps, "seconds": time.monotonic() - started}) + "\n")
+                f.write(json.dumps({"kind": GAP_PARTS, "marks": gaps, "seconds": time.monotonic() - started,
+                                    **_gap_end()}) + "\n")
         if limit is not None:
             self._end(proc)
         # what the program wrote before it ended is still in the pipes
