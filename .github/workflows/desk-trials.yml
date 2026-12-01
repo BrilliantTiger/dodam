@@ -1,0 +1,44 @@
+# The job desk of the workflow site, 45 times as first attempts, on the change's own head; on a side branch only.
+# The checkout is the change's head, so the workflows the desk's tests read are there whole; this branch leaves
+# out only the workflows that would start beside these jobs.
+name: desk-trials
+on: push
+permissions:
+  contents: read
+env:
+  MENDED: 189db7cdc06e1c13b661b035914e0d9930200bd2
+jobs:
+  desk:
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.MENDED }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the pinned browser driver
+        run: |
+          python -I -m pip install --require-hashes --only-binary=:all: -r tools/site/requirements.txt
+      - name: Install the pinned test runner
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Run the desk's tests
+        working-directory: bench
+        run: python -m pytest -q -p no:cacheprovider tests/test_desk.py tests/test_desk_lock.py
+      - name: Build what would be published with the way on GitHub open
+        run: python tools/site/build.py --live "$RUNNER_TEMP/github" --status tools/site/sample_status.json --open github
+      - name: Lay that out at every size
+        run: python tools/site/sweep.py --site "$RUNNER_TEMP/github" --desk github
+      - name: Build it again with both ways open
+        run: python tools/site/build.py --live "$RUNNER_TEMP/both" --status tools/site/sample_status.json --open github,live
+      - name: Lay that out at every size
+        run: python tools/site/sweep.py --site "$RUNNER_TEMP/both" --desk github,live
