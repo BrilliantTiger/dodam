@@ -1,16 +1,18 @@
 # Private tasks — where they stand, how they are added and read
 
-About three benchmark tasks in ten are private. Their folders are kept only in a private repository of the
-project, and every tool refuses a private task whose folder stands anywhere else
-(`test_every_tool_by_field_and_place`), so that an AI fitted to the public tasks is found out: the improvement of
-the language runs on the public tasks alone, and the private ones judge it. That the AI that changes the language
+About three benchmark tasks in ten are private, so that an AI fitted to the public tasks is found out: the
+improvement of the language runs on the public tasks alone, and the private ones judge it. Their folders are kept
+in a private repository of the project and in its checkout, and nowhere else; that is a rule that the project's
+sessions keep. The tools that take a task refuse a private task that stands inside a checkout of the public
+repository, or under no folder that holds the private checkout's mark, the file `dodam-private-tasks.toml`, at its
+root. Any folder that holds that file is a private checkout to them, so they cannot tell the private repository's
+checkout from a copy that carries the same file. That the AI that changes the language
 never sees a private task is a rule that the project's sessions keep; nothing built holds it today, since no
 session is confined yet.
 
 Two words are kept apart here. Hidden tests are the tests of a task that the solving AI does not see; every
 task has them, the public ones too. A private task is a whole task — its statement, its tests, its solutions —
-whose folder stands only in a checkout of the private repository, as every tool holds
-(`test_every_tool_by_field_and_place`). These are the tasks that the README, the introduction page and the
+that the project keeps in the private repository, by the rule above. These are the tasks that the README, the introduction page and the
 English text of the charter call hidden tasks; this document says "private" for the tasks and "hidden" for the
 tests, so that the two are not mixed.
 
@@ -18,10 +20,18 @@ tests, so that the two are not mixed.
 
 - A private task has the same format as a public one and passes the same format check and the same vetting.
   Its `task.toml` says `visibility = "private"`.
-- Its folder stands only in a checkout of the private repository; every tool refuses a private task whose folder
-  stands elsewhere (`test_every_tool_by_field_and_place`). That checkout holds the file
-  `dodam-private-tasks.toml` (with `schema = 1`) at its root and its tasks in `tasks/<id>/`. It is never inside
-  a checkout of the public repository, nor in a folder that a container mounts from one.
+- Its folder is kept in a checkout of the private repository and in no other place: not inside a checkout of the
+  public repository, nor in a folder that a container mounts from one. That is a rule that the project's sessions
+  keep. That checkout holds the file `dodam-private-tasks.toml` (with `schema = 1`) at its root and its tasks in
+  `tasks/<id>/`. The tools take any folder that holds a file of that name at its root for a private checkout, so
+  they cannot tell the private repository's checkout from a copy that carries the same file.
+  `test_every_tool_by_field_and_place` holds, for the converter, the vetting and the pilot, what each does with a
+  task that says private: inside a stand-in public checkout, also when a link inside that checkout leads to the
+  task, the task is refused as standing in the public repository; in a folder that is in neither checkout, as
+  standing in no checkout of the private repository; under a folder of the test that holds the file, it is taken
+  as private, and the one refusal is of its output, which the test puts into the public checkout.
+  `test_the_format_check_by_field_and_place` holds the same four places for the format check: the same two
+  messages, and no diagnostic for a private task under such a folder.
 - A task is private when either mark says so: its field, or its place. The two must agree, and every tool
   refuses a task whose marks disagree before it writes anything.
 - The tools are told where it is only by the command they are given: a task's folder, or `--private` followed
@@ -117,8 +127,8 @@ that no test holds says "not held".
 | The pilot runs the harness, whose containers solve and judge the task | the task's statement and environment, and, once the agent has ended, its hidden tests | containers and networks of the container machine, whose names begin with the task's id (its first 32 characters) | while the run lasts | the pilot removes the containers and networks of the run and counts what stays (`containers_left` in the record); it does not start the task while containers of an earlier run of it still stand | `test_containers_left_after_harbor_exits_on_its_own_are_removed`, `test_containers_that_stay_after_harbor_exits_on_its_own_stop_the_batch`, `test_leftover_containers_of_another_language_of_the_task_keep_a_run_from_starting` (on a public task, through the same code) |
 | The solving agent is given the statement and the environment | the statement of each step and the task's environment | the agent's container; the agent works on the statement, so the statement goes to the model that solves, as every task's statement does | as long as the model's service keeps what it is sent | nobody here | not held |
 | A run leaves things behind | images built from the task's environment and a build cache; what the harness itself puts into the system's temporary folder | the container machine; the system's temporary folder | not measured | nobody | not held, not measured |
-| The tools are started with a private task on their command line, and the vetting and the pilot start other programs with paths of it on theirs | the path of the task's folder, which ends in its id, given to the format check, the vetting and the pilot; the id, or a test file's name, given to the id's and the name's try; in the vetting's commands to the container program, the paths of the copies of the hidden tests and of each solution, which pass through a folder named after the task's id and its language, the place of each judging's results, named after the id, the step and the solution, and the step's name in the container's own command; in the pilot's command to the harness, the harness's task folder, named after the id and the language (what the harness hands on to the programs it starts is the harness's own and has not been read) | the list of running programs of the computer, in which every program of the computer, of whatever user, can read the command line of every other | while each command runs | nobody; they leave the list when the command ends | not held |
-| The tools say in a terminal what they find of a private task | the format check: the task's id and its diagnostics, by file; the vetting: for each solution its language, step, name and problems, and the task's id in its refusals; the pilot: each run's language and status with each step's name and reward, the reason a run did not start, which can name the containers of an earlier run by names that begin with the task's id, the notes of a stopped batch, which name the containers a run left in the same way, and the task's id in its refusals; the record tool: when it cannot read a file, that file's path, and a file of a step that it reads inside the harness's folder of a run lies in a folder named after the task's id and has the step's name in its path | the terminal of the session that runs them | that session | that session | not held |
+| The tools are started with a private task on their command line, and the vetting and the pilot start other programs with paths of it on theirs | among them: the path of the task's folder, which ends in its id, given to the format check, the vetting and the pilot; the id, or a test file's name, given to the id's and the name's try; in the vetting's commands to the container program, the paths of the copies of the hidden tests and of each solution, which pass through a folder named after the task's id and its language, the place of each judging's results, named after the id, the step and the solution, and the step's name in the container's own command; in the pilot's command to the harness, the harness's task folder, named after the id and the language (what the harness hands on to the programs it starts is the harness's own and has not been read) | the list of running programs of the computer, where a program that is not confined can read the command line of each program, of whatever user (one reading showed so, on 1 December 2026, made by a session of the computer's user that is not confined); whether a confined program can read it depends on its confinement, which has to deny it | while each command runs | nobody; they leave the list when the command ends | not held |
+| The tools say in a terminal what they find of a private task | among what they print: the format check, for one task or for every task, each task's id and its diagnostics, each with its file inside the task, and the message of a task it cannot load, which can hold the task's path; the vetting, for each solution its language, step, name and problems, among them the problem of a judging it could not run, which can hold the command that failed, with paths that carry the task's id and the step's name, and the task's id in its refusals, and the task's path when it cannot load the task; the pilot, each run's language and status with each step's name and reward, the reason a run did not start, which can name the containers of an earlier run by names that begin with the task's id, the notes of a stopped batch, which name the containers a run left in the same way, and in its refusals the task's id, the format check's problems, each with its file inside the task, and, before a run, the path inside the harness's task of each test file that names a credential variable, which holds the test file's name and, for a step's tests, the step's name; an error it does not catch ends it with the interpreter's trace, and the trace of a task whose `task.toml` it cannot read holds the task's path; the record tool: when it cannot read a file, that file's path, and a file of a step that it reads inside the harness's folder of a run lies in a folder named after the task's id and has the step's name in its path | the terminal of the session that runs them | that session | that session | not held |
 | The leak check reads every private file | the files of every private task | the leak check's own memory; it prints counts and its answer only | while it runs | its end | `test_the_tool_prints_counts_and_its_answer_and_no_figure_of_a_private_file` |
 | The record tool writes the public form of a measurement | sums and counts per language and for the whole measurement, never by task | `bench/records` of the public repository | for good | nobody | `test_the_form_s_table_names_every_leaf_with_its_kind`, `test_a_form_that_names_a_task_is_refused_and_the_id_is_not_printed` |
 
@@ -127,8 +137,9 @@ run of some private task ran, when, for how long, and the longest time it was al
 confinement of the sessions that must not see private tasks has to cover; it is not built. They are not all of
 it: the table holds what reading the tools' code has found. Beside them stand, for one, the records that the
 sessions which work with private tasks keep themselves of what they read, outside the private checkout, where
-every session of the user can read them. Who can read a container while it runs, and what stays in the container
-machine after a run, are still open and are argued on 3 December 2026.
+every session of the user can read them. Which way confines those sessions, what the confinement has to cover in
+full and what its test has to show, who can read a container while it runs, and what stays in the container
+machine after a run are still open and are argued on 3 December 2026.
 
 ## What a record may hold
 
@@ -286,12 +297,18 @@ keeps the private tasks private is this:
 
 - The private checkout stands in one place only, outside every public checkout and every folder a container
   mounts from one, and nothing in the public repository names that place. These are rules that the project's
-  sessions keep, and nothing built holds them today, but that every tool refuses a private task inside a public
-  checkout (`test_every_tool_by_field_and_place`).
-- Confining the sessions that change the language is the condition before the first of them starts: under a
-  sandbox profile of macOS that denies reading the private checkout, or in a container that mounts only the
-  public checkout, with a test that shows a process so confined cannot read there. It is not built yet, and no
-  session that changes the language has started. A second account of the computer for the sessions that
+  sessions keep, and nothing built holds them today, but this: the converter, the vetting and the pilot refuse a
+  task that says private inside a stand-in public checkout, also when a link inside it leads to the task
+  (`test_every_tool_by_field_and_place`), and the format check gives it a diagnostic there
+  (`test_the_format_check_by_field_and_place`).
+- Confining the sessions that change the language is the condition before the first of them starts. It is not
+  built yet, and no session that changes the language has started. Keeping such a session from the private
+  checkout is not the whole of it: the places that the rows of the table saying "not held" name, the guard's file
+  and the records that the sessions which work with private tasks keep of what they read stand outside the
+  private checkout. Two ways are considered: a sandbox profile of macOS, or a container that mounts only the
+  public checkout. Which of them, what the confinement has to cover in full and what its test has to show are
+  argued on 3 December 2026; this document promises nothing beyond that, and it does not say that either way
+  covers those places. A second account of the computer for the sessions that
   measure would separate them by permissions; accounts are the owner's to make.
 - The agents that solve tasks during a measurement work in a container that holds no hidden test and no
   private checkout. This rests on the harness; no test of this change holds it.
@@ -309,8 +326,10 @@ and issues and the tracker name no path of the private checkout. It does not wri
 statement, tests, test names, solutions, file names, canary, any path inside a task's folder, or what a tool
 printed about them; it does not quote them, translate them or tell them in other words. Before every push to
 the public repository it runs the leak check over its range of commits. All of this is a rule that the project's
-sessions keep; nothing built holds it today. The leak check looks at the public checkout and at what the push
-would send, not at the other places named here.
+sessions keep, and nothing built makes a session keep it. Of the part about the public repository, the leak
+check, when a session runs it, looks for what its counts name in the public checkout and, with `--range`, in
+what a push of the range would send; it does not read the name of a branch, which a push sends too, nor any of
+the other places named here.
 
 ## Looking at a private task
 
