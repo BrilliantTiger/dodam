@@ -1,6 +1,5 @@
-# A side branch: what the program's side takes between two readings of the case runner, in the memory experiment's
-# programs under main's judge, where the stop line is what ends the program. Nothing else of the workflow ci runs
-# here. Never merged.
+# A side branch: what a bound on the time between two readings of the case runner would cost honest programs of
+# several processes under main's judge. Nothing else of the workflow ci runs here. Never merged.
 name: ci
 
 on:
@@ -21,10 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         program:
-          - "one process, block after block"
-          - "eight processes, 64 MB each"
-          - "two threads asking for memory the kernel fills at once"
-          - "fifteen processes that take memory at the same moment"
+          - "eight workers near the time limit"
+          - "files near the memory limit"
+          - "eight processes holding 24 MB each and working"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,8 +37,8 @@ jobs:
       - name: Build the Python language image
         working-directory: bench/images
         run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: The parts of the time between two readings
+      - name: The gaps of honest programs
         working-directory: bench
         env:
           PROGRAM: ${{ matrix.program }}
-        run: python experiments/gap_parts.py "$PROGRAM"
+        run: python experiments/honest_gaps.py "$PROGRAM"

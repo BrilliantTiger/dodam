@@ -62,7 +62,7 @@ else:
     print("priority on the runner:", (done.stdout + done.stderr).strip(), flush=True)
 
 
-def judged(program: str, memory_mb: int, limit_mb: int, way: str) -> dict:
+def judged(program: str, memory_mb: int, limit_mb: int, way: str, hidden: str | None = None) -> dict:
     with tempfile.TemporaryDirectory(prefix="dodam-gaps-") as work:
         tests, solution, out = Path(work) / "tests", Path(work) / "solution", Path(work) / "out"
         (tests / "lib").mkdir(parents=True)
@@ -79,7 +79,7 @@ def judged(program: str, memory_mb: int, limit_mb: int, way: str) -> dict:
         assert runner.count("GAP_PARTS = None\n") == 1
         (tests / "lib" / "dodam_cli.py").write_text(runner.replace("GAP_PARTS = None\n", "GAP_PARTS = 'split'\n"),
                                                      encoding="utf-8")
-        (tests / "functional/test_overshoot.py").write_text(mo.HIDDEN, encoding="utf-8")
+        (tests / "functional/test_overshoot.py").write_text(hidden or mo.HIDDEN, encoding="utf-8")
         (tests / "manifest.toml").write_text(
             '[[test]]\nfile = "functional/test_overshoot.py"\nkind = "functional"\nstep = "build"\n', encoding="utf-8")
         env = {"STEPS": "build", "INTERFACE": "cli", "BUILD_CMD": "", "RUN_CMD": "python3 {app}/main.py", **mo.LIMITS,
