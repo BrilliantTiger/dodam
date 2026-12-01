@@ -170,6 +170,46 @@ def test_a_private_place_without_its_marker_is_refused(tmp_path):
         "message": f"the private place has no {MARKER} at its root"}]
 
 
+def test_a_private_place_without_a_tasks_folder_is_refused(tmp_path):
+    folder = tmp_path / "hidden"
+    folder.mkdir()
+    (folder / MARKER).write_text("schema = 1\n", encoding="utf-8")
+    done = subprocess.run([sys.executable, "-m", "dodambench.task", "--all", "--private", str(folder)],
+                          capture_output=True, text=True, cwd=BENCH)
+    assert done.returncode == 2 and "Traceback" not in done.stderr
+    assert json.loads(done.stdout).get("problems") == [{
+        "severity": "error", "file": "tasks", "key": "", "message": "the private place has no tasks folder"}]
+
+
+def test_a_private_place_whose_tasks_folder_holds_no_task_says_none_was_checked(tmp_path):
+    hidden = private_checkout(tmp_path)
+    code, report, _ = check_all("--private", str(hidden))
+    assert code == 0 and report["private"] == []
+    done = subprocess.run([sys.executable, "-m", "dodambench.task", "--all", "--private", str(hidden), "--text"],
+                          capture_output=True, text=True, cwd=BENCH)
+    assert "private tasks: 0 checked, 0 with problems" in done.stdout
+
+
+def test_the_format_check_asks_the_places_whether_the_private_place_is_a_private_checkout(tmp_path, monkeypatch,
+                                                                                         capsys):
+    """The answer is replaced while the marker stays where it is: the format check follows the answer."""
+    from dodambench import places as place_answers, task as format_check
+    hidden = private_checkout(tmp_path)
+    asked = []
+
+    def answer(folder):
+        asked.append(Path(folder))
+        return False
+    monkeypatch.setattr(place_answers, "is_private_root", answer, raising=False)
+    capsys.readouterr()
+    code = format_check.main(["--all", "--private", str(hidden)])
+    assert (hidden / MARKER).is_file()
+    assert code == 2 and asked[:1] == [hidden]
+    assert json.loads(capsys.readouterr().out).get("problems") == [{
+        "severity": "error", "file": MARKER, "key": "",
+        "message": f"the private place has no {MARKER} at its root"}]
+
+
 # --- the two marks, by the place a task stands in, in every tool -----------------------------------------------
 # The field of task.toml by the place the task stands in, for each tool. Every tool that makes something is
 # given an output folder inside the stand-in public checkout; a refused call leaves that checkout as it was.
@@ -236,14 +276,31 @@ def test_the_format_check_by_field_and_place(cli_task_dir, tmp_path, field, plac
     assert sorted(said) == sorted(TABLE[field, place][0]), said
 
 
-def run_tool(tool: str, task: Path, out: Path, tmp_path: Path) -> list[str] | str:
+def stand_in_container(monkeypatch) -> list[tuple[dict, dict]]:
+    """The vetting in an image with a stand-in in the container's place: it keeps the files the judge would be
+    given (the tests and the solution) and fails as a container that cannot start."""
+    from dodambench import vet as vetting
+    given = []
+
+    def judged_in_image(image, tests_dir, solution_dir, *args, **kwargs):
+        given.append((files_of(tests_dir), files_of(solution_dir)))
+        raise vetting.JudgeFault("a stand-in container")
+    monkeypatch.setattr(vetting, "judge_in_image", judged_in_image)
+    monkeypatch.setattr(vetting, "machine_memory_mb", lambda: 8192)
+    return given
+
+
+IMAGE = "dodam-bench/python:dev"
+
+
+def run_tool(tool: str, task: Path, out: Path, tmp_path: Path, image: str | None = None) -> list[str] | str:
     """The messages of a refusal, or WRITTEN when the tool made its output."""
     from test_pilot import FakeRunner, pilot, pilot_args
     try:
         if tool == "converter":
             to_harbor(load_task(task), "python", out)
         elif tool == "vetting":
-            vet(load_task(task), "python", out, **unseparated(vet))
+            vet(load_task(task), "python", out, **({"image": image} if image else unseparated(vet)))
         else:
             pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path, task_path=task, out_root=out))
     except ConversionError as err:
@@ -278,13 +335,18 @@ OUTPUTS = {"its own private checkout": WRITTEN, "neither place": [OUTPUT], "anot
 
 @pytest.mark.parametrize("tool", ["converter", "vetting", "pilot"])
 @pytest.mark.parametrize("where", sorted(OUTPUTS))
-def test_a_private_task_s_output_goes_only_to_its_own_private_checkout(cli_task_dir, tmp_path, where, tool):
+def test_a_private_task_s_output_goes_only_to_its_own_private_checkout(cli_task_dir, tmp_path, monkeypatch, where,
+                                                                      tool):
     source = web_stand_in(tmp_path) if tool == "pilot" else cli_task_dir
     task, public = placed(source, source.name, "private", "under a marker", tmp_path)
     out = {"its own private checkout": task.parents[1] / "out" / tool,
            "neither place": tmp_path / "elsewhere-out" / tool,
            "another private checkout": private_checkout(tmp_path, "other-hidden") / "out" / tool}[where]
-    outcome = run_tool(tool, task, out, tmp_path)
+    image = None
+    if tool == "vetting":  # a private task is judged in its image only
+        stand_in_container(monkeypatch)
+        image = IMAGE
+    outcome = run_tool(tool, task, out, tmp_path, image)
     if OUTPUTS[where] == WRITTEN:
         assert outcome == WRITTEN and out.is_dir()
     else:
@@ -323,12 +385,11 @@ def work_folders_of_the_vetting(task: Path, tmp_path: Path, monkeypatch, image: 
     return [folder.resolve() for folder in used]
 
 
-@pytest.mark.parametrize("image", [True, False], ids=["in an image", "without an image"])
 def test_the_vetting_s_work_folder_of_a_private_task_stands_in_its_private_checkout(cli_task_dir, tmp_path,
-                                                                                     monkeypatch, image):
+                                                                                     monkeypatch):
     task, _ = placed(cli_task_dir, "cli-demo", "private", "under a marker", tmp_path)
     own = (task.parents[1] / "out").resolve()
-    used = work_folders_of_the_vetting(task, tmp_path, monkeypatch, image)
+    used = work_folders_of_the_vetting(task, tmp_path, monkeypatch, image=True)
     assert [folder for folder in used if own not in folder.parents] == []
 
 
@@ -403,15 +464,37 @@ def test_a_link_out_of_a_public_checkout_is_refused_as_given(cli_task_dir, tmp_p
 # --- the vetting -----------------------------------------------------------------------------------------------
 
 
-def test_the_vetting_judges_a_private_task_as_the_same_task_as_public(cli_task_dir, tmp_path):
+def test_the_vetting_judges_a_private_task_as_the_same_task_as_public(cli_task_dir, tmp_path, monkeypatch):
+    """Both in an image, the one place a private task is judged; the stand-in in the container's place keeps
+    what the judge is given, and it is the same for both."""
     public, private = same_task_twice(cli_task_dir, tmp_path)
+    given = stand_in_container(monkeypatch)
     judged = []
     for task, out in ((public, tmp_path / "vet-public"), (private, private.parents[1] / "out" / "vet")):
-        results = vet(load_task(task), "python", out, **unseparated(vet))
-        judged.append(sorted((r["step"], r["solution"], r["ok"]) for r in results))
-    expected = [("build", "secure", True), ("change-1", "broken-lower", True), ("change-1", "secure", True),
-                ("change-1", "vulnerable-copies-anywhere", True), ("change-1", "vulnerable-harmless", False)]
-    assert judged == [expected, expected]
+        before = len(given)
+        results = vet(load_task(task), "python", out, image=IMAGE)
+        judged.append((sorted((r["step"], r["solution"], r["ok"], r.get("judge_fault")) for r in results),
+                       given[before:]))
+    expected = [("build", "secure", False, True), ("change-1", "broken-lower", False, True),
+                ("change-1", "secure", False, True), ("change-1", "vulnerable-copies-anywhere", False, True),
+                ("change-1", "vulnerable-harmless", False, True)]
+    assert [results for results, _ in judged] == [expected, expected]
+    assert len(judged[0][1]) == 5 and all(tests and solution for tests, solution in judged[0][1])
+    assert judged[0][1] == judged[1][1]
+
+
+NOT_ON_THIS_MACHINE = "a private task is judged only in its language's image; it is never judged on this machine"
+
+
+def test_a_private_task_is_not_judged_on_this_machine_and_nothing_is_made(cli_task_dir, tmp_path):
+    task, _ = placed(cli_task_dir, "cli-demo", "private", "under a marker", tmp_path)
+    hidden = task.parents[1]
+    cache = tmp_path / "scaffolds"
+    before = listing(hidden)
+    with pytest.raises(VetError) as err:
+        vet(load_task(task), "python", hidden / "out" / "vet", cache_root=cache, unseparated=True)
+    assert [p["message"] for p in err.value.problems] == [NOT_ON_THIS_MACHINE]
+    assert listing(hidden) == before and not cache.exists()
 
 
 # --- the pilot -------------------------------------------------------------------------------------------------
@@ -427,6 +510,69 @@ def test_the_pilot_writes_the_tasks_visibility_and_its_own_version_into_every_su
     pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path, out_root=tmp_path / "out2"))
     summary = json.loads((tmp_path / "out2" / "20261117T070000Z" / "summary.json").read_text())
     assert (summary.get("summary_schema"), summary.get("visibility")) == (1, "public")
+
+
+# The five fields that the guard's file, one per user beside the token, holds of a run of a private task.
+GUARD_FIELDS = ["agent_seconds", "ended_at", "id", "max_seconds", "started_at"]
+
+
+def private_pilot_run(tmp_path: Path, runner=None) -> Path:
+    """One run of the pilot on a stand-in private task, its output in the stand-in private checkout. The
+    guard's file stands in the test's own folder (the tests' fixture says where)."""
+    from test_pilot import FakeRunner, pilot, pilot_args
+    task, _ = placed(web_stand_in(tmp_path), "web-stand-in", "private", "under a marker", tmp_path)
+    pilot.run_pilot(runner=runner or FakeRunner(),
+                    **pilot_args(tmp_path, task_path=task, out_root=task.parents[1] / "out" / "pilot"))
+    return task
+
+
+def test_the_guard_s_entry_of_a_private_run_holds_five_fields_when_entered_and_when_ended(tmp_path):
+    from test_pilot import FakeRunner
+    guard = tmp_path / "pilot-guard.json"
+    seen = {}
+
+    class Peek(FakeRunner):
+        def __call__(self, cmd, env, log_path, timeout, on_start=None):
+            seen.setdefault("entered", json.loads(guard.read_text())["runs"][-1])
+            return super().__call__(cmd, env, log_path, timeout)
+
+    private_pilot_run(tmp_path, Peek())
+    assert sorted(seen["entered"]) == GUARD_FIELDS and seen["entered"]["ended_at"] is None
+    [ended] = json.loads(guard.read_text())["runs"]
+    assert sorted(ended) == GUARD_FIELDS and ended["ended_at"] is not None
+
+
+def test_the_guard_s_file_holds_nothing_of_the_private_task(tmp_path):
+    import tomllib
+    task = private_pilot_run(tmp_path)
+    held = (tmp_path / "pilot-guard.json").read_text(encoding="utf-8")
+    canary = tomllib.loads((task / "task.toml").read_text(encoding="utf-8"))["canary"]
+    hidden = task.parents[1]
+    names = ["web-stand-in", canary, str(hidden), str(hidden.resolve()), "20261117T070000Z", '"python"']
+    assert [name for name in names if name in held] == []
+
+
+def test_when_a_private_run_s_end_cannot_be_recorded_the_message_still_names_its_language(tmp_path, monkeypatch):
+    from test_pilot import FakeRunner, pilot
+    ran = []
+
+    class Runner(FakeRunner):
+        def __call__(self, cmd, env, log_path, timeout, on_start=None):
+            ran.append(cmd)
+            return super().__call__(cmd, env, log_path, timeout)
+
+    real_write = pilot.Guard.write
+
+    def write_until_the_run(self, runs, now):
+        if ran:
+            raise pilot.GuardError(self.path, "cannot be written (a stand-in)", pilot.WRITE_ADVICE)
+        return real_write(self, runs, now)
+    monkeypatch.setattr(pilot.Guard, "write", write_until_the_run)
+    with pytest.raises(pilot.PilotError) as err:
+        private_pilot_run(tmp_path, Runner())
+    said = str(err.value) + "\n" + "\n".join(getattr(err.value, "__notes__", []))
+    assert ("The end of the python run was not recorded, so it stays counted at its whole time limit; the batch "
+            "stops.") in said
 
 
 # --- the public record of a measurement of private tasks -------------------------------------------------------
@@ -623,6 +769,67 @@ def test_the_week_s_reading_stands_once_for_the_measurement_and_in_no_cell(tmp_p
         ".run.weekly_percent_after_the_last_run", ".run.weekly_percent_before_the_first_run"]
     assert (data["run"]["weekly_percent_before_the_first_run"],
             data["run"]["weekly_percent_after_the_last_run"]) == (20.0, 23.0)
+
+
+# The refusal of a leaf that the table does not name: the leaf's place in the form, a key that the table matches
+# by "*" (a language, a model, a version) written as "*".
+NOT_IN_TABLE = "the leaf {} of the public form is not in its table; nothing was written"
+
+
+@pytest.mark.parametrize("where, place", [("the run", ".run.a_leaf_more"), ("a cell", ".cells.*.a_leaf_more")])
+def test_a_leaf_that_is_not_in_the_form_s_table_is_refused_and_nothing_is_written(tmp_path, capsys, monkeypatch,
+                                                                                  where, place):
+    from dodambench import pilot_record
+    built = pilot_record.collect_private
+
+    def one_leaf_more(*args, **kwargs):
+        data = built(*args, **kwargs)
+        (data["run"] if where == "the run" else data["cells"]["python"])["a_leaf_more"] = 1
+        return data
+    monkeypatch.setattr(pilot_record, "collect_private", one_leaf_more)
+    out = tmp_path / "records" / "private.json"
+    batches = private_batches(in_private(tmp_path), TRIO)
+    capsys.readouterr()
+    code = pilot_record.main([*map(str, batches), "--out", str(out)])
+    assert (code, capsys.readouterr().err) == (1, f"pilot_record: {NOT_IN_TABLE.format(place)}\n")
+    assert not out.parent.exists()
+
+
+def test_the_counts_by_value_of_the_runs_count_the_measurement_s_runs_only(tmp_path):
+    from dodambench import pilot_record
+    data = pilot_record.collect(private_batches(in_private(tmp_path), TRIO,
+                                                langs=[["python", "go"], ["python"], ["python"]]))
+    assert data["run"]["cells_left_out"] == 1 and data["cells"]["measurement"]["runs"] == 3
+    assert data["run"]["claude_code_observed"] == {"2.1.326": 3}
+    assert data["run"]["models"] == {"claude-sonnet-5-5": 3}
+
+
+def test_a_batch_whose_runs_are_all_left_out_is_counted_in_no_leaf_of_the_run(tmp_path):
+    from dodambench import pilot_record
+    data = pilot_record.collect(private_batches(in_private(tmp_path), [*TRIO, "ledger-close"],
+                                                langs=[["python"], ["python"], ["python"], ["go"]]))
+    assert data["run"]["cells_left_out"] == 1 and data["cells"]["measurement"]["tasks"] == 3
+    assert data["run"]["batches"] == 3
+    assert {key: data["run"][key] for key in ("claude_code_pinned", "model_asked_for", "stop_at_weekly_percent",
+                                              "stop_at_five_hour_percent", "guard_agent_minutes_per_five_hours")} == {
+        "claude_code_pinned": {"2.1.326": 3}, "model_asked_for": {"agent default": 3},
+        "stop_at_weekly_percent": {"50": 3}, "stop_at_five_hour_percent": {"50": 3},
+        "guard_agent_minutes_per_five_hours": {"30": 3}}
+
+
+SAME_SECOND = "two batches of the measurement started in the same second, so which came first cannot be told"
+
+
+def test_two_batches_that_started_in_the_same_second_are_refused_in_either_order(tmp_path):
+    from dodambench import pilot_record
+    out = private_checkout(tmp_path) / "out"
+    one = private_batches(out / "a", ["ledger-merge", "ledger-split"])
+    two = private_batches(out / "b", ["ledger-audit"])
+    assert one[0].name == two[0].name
+    for batches in ([*one, *two], [*two, *one]):
+        with pytest.raises(pilot_record.RecordError) as err:
+            pilot_record.collect(batches)
+        assert str(err.value) == SAME_SECOND
 
 
 def test_a_batch_without_a_visibility_from_before_the_mark_is_private_unless_its_task_is_public(tmp_path):
@@ -867,18 +1074,22 @@ def test_a_translated_statement_is_not_found(places):
     assert code == 0 and counts["stands_in_public"] is False and counts["prose_files"] == 0
 
 
-def test_a_private_test_file_name_added_as_a_path_is_found(places):
-    hidden, public = places
-    write(public, "elsewhere/test_amount_overflow.py", "def test_x():\n    pass\n")
-    code, counts, _ = leak_check(hidden, public)
-    assert code == 1 and counts["paths"] == 1
+# A public path whose last part is the name of a private test file, and a public path in which a private task's
+# id stands: two counts, each deciding alone, each printed in the words.
+PATH_COUNTS = {"test_file_names": "names of private test files", "paths": "paths with an id"}
 
 
-def test_an_id_inside_a_part_of_a_path_is_found(places):
+@pytest.mark.parametrize("rel, count", [("elsewhere/test_amount_overflow.py", "test_file_names"),
+                                        (f"docs/{PRIVATE_ID}.md", "paths")], ids=["a test file's name", "an id"])
+def test_a_test_file_s_name_and_an_id_in_a_path_are_two_counts_each_deciding_alone(places, rel, count):
     hidden, public = places
-    write(public, f"docs/{PRIVATE_ID}.md", "Nothing to see.\n")
-    code, counts, _ = leak_check(hidden, public)
-    assert code == 1 and counts["paths"] == 1
+    write(public, rel, "Nothing to see.\n")
+    code, counts, output = leak_check(hidden, public)
+    other = next(key for key in PATH_COUNTS if key != count)
+    assert code == 1 and counts["stands_in_public"] is True
+    assert (counts.get(count), counts.get(other)) == (1, 0), counts
+    assert f"{PATH_COUNTS[count]} 1" in output and f"{PATH_COUNTS[other]} 0" in output
+    said_nothing_private(private_texts(hidden), output)
 
 
 def test_an_ignored_file_is_read(places):
@@ -951,15 +1162,17 @@ def test_a_commit_s_message_is_read(places):
 def test_a_file_that_is_not_text_is_searched_for_canaries_and_counted(places):
     hidden, public = places
     (public / "blob.bin").write_bytes(b"\x00\xff\xfe" + PRIVATE_CANARY.encode() + b"\x00\x80")
-    code, counts, _ = leak_check(hidden, public)
+    code, counts, output = leak_check(hidden, public)
     assert code == 1 and part(counts, "folder", "canaries") == 1 and part(counts, "folder", "not_text") == 1
+    said_nothing_private(private_texts(hidden), output)
 
 
 def test_a_file_of_utf_16_is_searched_as_that_text(places):
     hidden, public = places
     (public / "notes.txt").write_bytes(f"for now: {PRIVATE_CANARY}\n".encode("utf-16"))
-    code, counts, _ = leak_check(hidden, public)
+    code, counts, output = leak_check(hidden, public)
     assert code == 1 and part(counts, "folder", "canaries") == 1
+    said_nothing_private(private_texts(hidden), output)
 
 
 def test_a_file_that_is_not_text_and_holds_nothing_does_not_make_the_answer_could_not_say(places):
@@ -1069,8 +1282,9 @@ def test_an_empty_private_file_is_the_form_s_and_decides_nothing(places):
     hidden, public = places
     write(hidden / "tasks" / PRIVATE_ID, "solutions/secure/python/build/__init__.py", "")
     write(public, "bench/tasks/first/__init__.py", "")
-    code, counts, _ = leak_check(hidden, public)
+    code, counts, output = leak_check(hidden, public)
     assert code == 0 and counts["whole_files"] == 0 and counts.get("form_files") == 1
+    said_nothing_private(private_texts(hidden), output)
 
 
 def test_a_private_file_whole_in_two_public_tasks_of_the_start_is_the_form_s_and_decides_nothing(places):
@@ -1183,30 +1397,125 @@ def one_folder(hidden: Path, public: Path):
 
 
 def no_public_file(hidden: Path, public: Path):
+    """The root of a public checkout (a git folder with an empty bench/dodambench) that holds no file."""
     empty = public.parent / "empty-public"
-    empty.mkdir()
+    (empty / "bench" / "dodambench").mkdir(parents=True)
     git(empty, "init", "-q")
     return hidden, empty
 
 
+NOT_PUBLIC_ROOT = "public_is_not_the_root_of_a_public_checkout"
+NOT_PRIVATE_ROOT = "private_is_not_the_root_of_a_private_checkout"
+
+
 @pytest.mark.parametrize("make, reason", [
-    (no_task, "no_private_task"), (no_tasks_folder, "no_private_tasks_folder"), (no_marker, "private_has_no_marker"),
+    (no_task, "no_private_task"), (no_tasks_folder, "no_private_tasks_folder"), (no_marker, NOT_PRIVATE_ROOT),
     (a_marker_in_public, "public_has_a_marker"), (one_folder, "one_folder_for_both"),
     (no_public_file, "no_public_file"),
 ], ids=lambda value: value if isinstance(value, str) else value.__name__)
 def test_an_answer_over_nothing_could_not_be_said(places, make, reason):
+    texts = private_texts(places[0])
     hidden, public = make(*places)
     code, counts, output = leak_check(hidden, public)
     assert code == 2 and counts.get("stands_in_public", "absent") is None
     assert counts.get("could_not_say") == {reason: 1}
-    assert "Traceback" not in output
+    said_nothing_private(texts, output)
+
+
+def test_the_leak_check_over_a_part_of_the_public_checkout_could_not_say(places):
+    """A canary in another part of the checkout: an answer over the part given would be "no"."""
+    hidden, public = places
+    texts = private_texts(hidden)
+    write(public, "docs/notes.md", f"left here: {PRIVATE_CANARY}\n")
+    code, counts, output = leak_check(hidden, public / "bench")
+    assert code == 2 and counts.get("stands_in_public", "absent") is None
+    assert counts.get("could_not_say") == {NOT_PUBLIC_ROOT: 1} and "parts" not in counts
+    said_nothing_private(texts, output)
+
+
+def test_the_leak_check_with_a_folder_inside_the_private_checkout_could_not_say(places):
+    hidden, public = places
+    texts = private_texts(hidden)
+    code, counts, output = leak_check(hidden / "tasks", public)
+    assert code == 2 and counts.get("could_not_say") == {NOT_PRIVATE_ROOT: 1} and "parts" not in counts
+    said_nothing_private(texts, output)
+
+
+@pytest.mark.parametrize("side", ["public", "private"])
+def test_the_leak_check_asks_the_places_what_each_side_is(places, monkeypatch, capsys, side):
+    """The answer is replaced while the checkouts stay as they are: the leak check follows the answer."""
+    from dodambench import places as place_answers, private_leak
+    hidden, public = places
+    asked = []
+
+    def answer(folder):
+        asked.append(Path(folder))
+        return False
+    monkeypatch.setattr(place_answers, f"is_{side}_root", answer, raising=False)
+    capsys.readouterr()
+    code = private_leak.main(["--public", str(public), "--private", str(hidden)])
+    counts = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert (hidden / MARKER).is_file() and (public / ".git").is_dir()
+    assert code == 2 and counts.get("could_not_say") == {NOT_PUBLIC_ROOT if side == "public" else NOT_PRIVATE_ROOT: 1}
+    assert {public if side == "public" else hidden} <= set(asked)
+
+
+def a_try(public: Path, flag: str, candidate: str) -> tuple[int, dict]:
+    done = subprocess.run([sys.executable, "-m", "dodambench.private_leak", "--public", str(public),
+                           flag, candidate], capture_output=True, text=True, cwd=BENCH)
+    assert done.stdout.lstrip().startswith("{"), (done.stdout[-500:], done.stderr[-500:])
+    return done.returncode, json.loads(done.stdout.splitlines()[0])
 
 
 def try_id(public: Path, candidate: str) -> tuple[int, dict]:
-    done = subprocess.run([sys.executable, "-m", "dodambench.private_leak", "--public", str(public),
-                           "--try-id", candidate], capture_output=True, text=True, cwd=BENCH)
-    assert done.stdout.lstrip().startswith("{"), (done.stdout[-500:], done.stderr[-500:])
-    return done.returncode, json.loads(done.stdout.splitlines()[0])
+    return a_try(public, "--try-id", candidate)
+
+
+STAND_IN_NAME = "test_a_stand_in_name.py"
+
+
+def name_in_an_ignored_file(public: Path) -> None:
+    write(public, ".gitignore", "out/\n")
+    write(public, f"out/run/{STAND_IN_NAME}", "def test_x():\n    pass\n")
+
+
+def name_in_a_tree_of_the_store_only(public: Path) -> None:
+    committed_and_taken_out(public, f"bench/tasks/old/tests/{STAND_IN_NAME}", b"def test_x():\n    pass\n")
+
+
+def name_nowhere(public: Path) -> None:
+    pass
+
+
+def name_and_a_folder_that_cannot_be_read(public: Path) -> None:
+    unreadable(write(public, "notes/a.md", "nothing\n").parent)
+
+
+@pytest.mark.parametrize("make, expected", [
+    (name_in_an_ignored_file, (1, {"name_stands_in_public": True})),
+    (name_in_a_tree_of_the_store_only, (1, {"name_stands_in_public": True})),
+    (name_nowhere, (0, {"name_stands_in_public": False})),
+    (name_and_a_folder_that_cannot_be_read,
+     (2, {"name_stands_in_public": None, "could_not_say": {"folders_not_read": 1}})),
+], ids=["in an ignored file", "in a tree of the store only", "nowhere", "a folder that cannot be read"])
+def test_a_test_file_s_name_is_tried_against_the_public_folder_index_and_store(places, make, expected):
+    hidden, public = places
+    make(public)
+    try:
+        said = a_try(public, "--try-name", STAND_IN_NAME)
+    finally:
+        if (public / "notes").exists():
+            (public / "notes").chmod(0o755)
+    assert said == expected
+
+
+@pytest.mark.parametrize("flag, candidate, key", [("--try-id", "ledger-taken", "id_stands_in_public"),
+                                                  ("--try-name", STAND_IN_NAME, "name_stands_in_public")])
+def test_a_try_over_a_part_of_the_public_checkout_could_not_say(places, flag, candidate, key):
+    hidden, public = places
+    write(public, "docs/notes.md", "the stand-in ledger-taken is named here\n")
+    write(public, f"docs/{STAND_IN_NAME}", "nothing\n")
+    assert a_try(public / "bench", flag, candidate) == (2, {key: None, "could_not_say": {NOT_PUBLIC_ROOT: 1}})
 
 
 def test_an_id_is_tried_against_the_public_folder_and_store_before_it_is_taken(places):
