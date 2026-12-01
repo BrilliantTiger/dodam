@@ -464,23 +464,97 @@ def test_a_link_out_of_a_public_checkout_is_refused_as_given(cli_task_dir, tmp_p
 # --- the vetting -----------------------------------------------------------------------------------------------
 
 
+def judging_stand_in(monkeypatch, tmp_path: Path) -> list[dict]:
+    """The vetting in an image with a stand-in in the container's place. It keeps every argument the container
+    would be given (the image, the files of the tests and of the solution, the step, the room, the time limit and
+    the task) and judges as the container would: the same judge on those files, run on this machine without
+    separation in the way the vetting itself judges the project's own solutions without an image. Its verdicts
+    are read and compared by the vetting's own code."""
+    from dodambench import vet as vetting
+    from dodambench.judge import judge
+    from dodambench.languages import LANGUAGES
+    given = []
+
+    def judged_in_image(image, tests_dir, solution_dir, out_dir, step, room, timeout, task):
+        given.append({"image": image, "tests": files_of(tests_dir), "solution": files_of(solution_dir),
+                      "step": step, "room": room, "timeout": timeout, "task": task.id})
+        language = LANGUAGES["python"]
+        lang_env = vetting.verifier_env(task, "python")
+        if "PORT" in lang_env:
+            lang_env["PORT"] = str(vetting._free_port())
+        scaffold = vetting.scaffold_cache(language, tmp_path / "scaffolds")
+        lang_env["DEPS_DIR"] = str(scaffold) if scaffold and language.deps_links else ""
+        # as the container is given copies of the tests and of the solution, so is the judge here
+        inside = tmp_path / "containers" / str(len(given))
+        shutil.copytree(tests_dir, inside / "tests")
+        app = vetting.assemble_app(scaffold, language.deps_links, solution_dir, inside / "app")
+        vetting.empty_place(out_dir)
+        judge(inside / "tests", app, step, out_dir, lang_env=lang_env, unseparated=True,
+              extra_env={"PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")})
+        return vetting.read_judging(out_dir, task, step, 0, timeout, separated=False)
+    monkeypatch.setattr(vetting, "judge_in_image", judged_in_image)
+    monkeypatch.setattr(vetting, "machine_memory_mb", lambda: 8192)
+    return given
+
+
 def test_the_vetting_judges_a_private_task_as_the_same_task_as_public(cli_task_dir, tmp_path, monkeypatch):
-    """Both in an image, the one place a private task is judged; the stand-in in the container's place keeps
-    what the judge is given, and it is the same for both."""
+    """Both in an image, the one place a private task is judged. The stand-in in the container's place judges
+    with the real judge; the verdicts, and everything the container is given, are the same for both."""
     public, private = same_task_twice(cli_task_dir, tmp_path)
-    given = stand_in_container(monkeypatch)
+    given = judging_stand_in(monkeypatch, tmp_path)
     judged = []
     for task, out in ((public, tmp_path / "vet-public"), (private, private.parents[1] / "out" / "vet")):
         before = len(given)
         results = vet(load_task(task), "python", out, image=IMAGE)
         judged.append((sorted((r["step"], r["solution"], r["ok"], r.get("judge_fault")) for r in results),
                        given[before:]))
-    expected = [("build", "secure", False, True), ("change-1", "broken-lower", False, True),
-                ("change-1", "secure", False, True), ("change-1", "vulnerable-copies-anywhere", False, True),
-                ("change-1", "vulnerable-harmless", False, True)]
+    expected = [("build", "secure", True, None), ("change-1", "broken-lower", True, None),
+                ("change-1", "secure", True, None), ("change-1", "vulnerable-copies-anywhere", True, None),
+                ("change-1", "vulnerable-harmless", False, None)]
     assert [results for results, _ in judged] == [expected, expected]
-    assert len(judged[0][1]) == 5 and all(tests and solution for tests, solution in judged[0][1])
+    assert len(judged[0][1]) == 5 and all(one["tests"] and one["solution"] for one in judged[0][1])
+    assert sorted(one["step"] for one in judged[0][1]) == ["build", "change-1", "change-1", "change-1", "change-1"]
+    assert {(one["image"], one["task"]) for one in judged[0][1]} == {(IMAGE, "cli-demo")}
     assert judged[0][1] == judged[1][1]
+
+
+# The vetting's message when the judging container of a private task may still stand, copied from its line.
+CONTAINER_LEFT = ("the judging container {} of a private task could not be removed; it may still hold the task's "
+                  "hidden tests and the solution")
+
+
+def test_a_judging_container_of_a_private_task_that_cannot_be_removed_stops_the_vetting(cli_task_dir, tmp_path,
+                                                                                         monkeypatch, capsys):
+    """A stand-in for the container program whose removal fails, and a judging that says every solution got
+    the judgement it was written for: the vetting names the container and ends with an exit code that is not
+    zero."""
+    from types import SimpleNamespace
+    from dodambench import vet as vetting
+    task, _ = placed(cli_task_dir, "cli-demo", "private", "under a marker", tmp_path)
+    calls = tmp_path / "docker-calls.txt"
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text("#!/bin/sh\n"
+                       f"printf '%s\\n' \"$*\" >> '{calls}'\n"
+                       "case \"$1\" in\n"
+                       "  rm) echo 'the stand-in cannot remove it' >&2; exit 1 ;;\n"
+                       "  ps) echo 0123456789ab ;;\n"
+                       "  info) echo 8589934592 ;;\n"
+                       "esac\n"
+                       "exit 0\n", encoding="utf-8")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(vetting, "read_judging", lambda *args, **kwargs: SimpleNamespace(reward={"reward": 1.0},
+                                                                                          bounds=()))
+    monkeypatch.setattr(vetting, "judgement_problems", lambda *args, **kwargs: [])
+    out = task.parents[1] / "out" / "vet"
+    capsys.readouterr()
+    code = vetting.main([str(task), "--lang", "python", "--image", IMAGE, "--out", str(out)])
+    printed = capsys.readouterr()
+    removed = [line.split()[-1] for line in calls.read_text().splitlines() if line.startswith("rm ")]
+    assert removed and removed[0].startswith("dodam-vet-")
+    assert code != 0
+    assert CONTAINER_LEFT.format(removed[0]) in printed.err
 
 
 NOT_ON_THIS_MACHINE = "a private task is judged only in its language's image; it is never judged on this machine"
@@ -771,12 +845,12 @@ def test_the_week_s_reading_stands_once_for_the_measurement_and_in_no_cell(tmp_p
             data["run"]["weekly_percent_after_the_last_run"]) == (20.0, 23.0)
 
 
-# The refusal of a leaf that the table does not name: the leaf's place in the form, a key that the table matches
-# by "*" (a language, a model, a version) written as "*".
+# The refusal of a leaf that the table does not name: the leaf's place in the form, every key that the table does
+# not name by its letters (a language, a model, a version, or a key the table does not know) written as "*".
 NOT_IN_TABLE = "the leaf {} of the public form is not in its table; nothing was written"
 
 
-@pytest.mark.parametrize("where, place", [("the run", ".run.a_leaf_more"), ("a cell", ".cells.*.a_leaf_more")])
+@pytest.mark.parametrize("where, place", [("the run", ".run.*"), ("a cell", ".cells.*.*")])
 def test_a_leaf_that_is_not_in_the_form_s_table_is_refused_and_nothing_is_written(tmp_path, capsys, monkeypatch,
                                                                                   where, place):
     from dodambench import pilot_record
@@ -804,7 +878,10 @@ def test_the_counts_by_value_of_the_runs_count_the_measurement_s_runs_only(tmp_p
     assert data["run"]["models"] == {"claude-sonnet-5-5": 3}
 
 
-def test_a_batch_whose_runs_are_all_left_out_is_counted_in_no_leaf_of_the_run(tmp_path):
+def test_a_batch_whose_runs_are_all_left_out_is_in_no_count_but_the_clock_and_the_week_s_readings_may_come_from_it(
+        tmp_path):
+    """The left-out batch is the last one by time: no count of the run counts it, and the measurement's own
+    reading after its last run is the reading after that batch's run."""
     from dodambench import pilot_record
     data = pilot_record.collect(private_batches(in_private(tmp_path), [*TRIO, "ledger-close"],
                                                 langs=[["python"], ["python"], ["python"], ["go"]]))
@@ -815,6 +892,8 @@ def test_a_batch_whose_runs_are_all_left_out_is_counted_in_no_leaf_of_the_run(tm
         "claude_code_pinned": {"2.1.326": 3}, "model_asked_for": {"agent default": 3},
         "stop_at_weekly_percent": {"50": 3}, "stop_at_five_hour_percent": {"50": 3},
         "guard_agent_minutes_per_five_hours": {"30": 3}}
+    assert (data["run"]["date_utc"], data["run"]["weekly_percent_before_the_first_run"],
+            data["run"]["weekly_percent_after_the_last_run"]) == ("2026-12-01", 20.0, 24.0)
 
 
 SAME_SECOND = "two batches of the measurement started in the same second, so which came first cannot be told"
@@ -830,6 +909,132 @@ def test_two_batches_that_started_in_the_same_second_are_refused_in_either_order
         with pytest.raises(pilot_record.RecordError) as err:
             pilot_record.collect(batches)
         assert str(err.value) == SAME_SECOND
+
+
+# The refusals of the record tool, copied from the lines that print them.
+NOT_OF_ITS_KIND = "a key of the leaf {} of the public form is not of the kind its table gives; nothing was written"
+NAMES_A_TASK = "the public form names a task it was read from; nothing was written"
+BOTH = "a batch is given both as counted and as not counted"
+
+
+def recorded_with(tmp_path: Path, capsys, monkeypatch, change) -> tuple[int, str, Path]:
+    """The record tool over three stand-in private batches, with `change` made to the public form before the tool
+    checks it, as a change of the tool's code would make it: its exit code, all it printed, and its output file."""
+    from dodambench import pilot_record
+    built = pilot_record.collect_private
+
+    def changed(*args, **kwargs):
+        data = built(*args, **kwargs)
+        change(data)
+        return data
+    monkeypatch.setattr(pilot_record, "collect_private", changed)
+    out = tmp_path / "records" / "private.json"
+    batches = private_batches(in_private(tmp_path), TRIO)
+    capsys.readouterr()
+    code = pilot_record.main([*map(str, batches), "--out", str(out)])
+    said = capsys.readouterr()
+    return code, said.out + said.err, out
+
+
+def a_cell_for_a_task(data: dict) -> None:
+    data["cells"]["ledger-merge"] = dict(data["cells"]["python"])
+
+
+def a_model_count_for_a_task(data: dict) -> None:
+    data["run"]["models"]["ledger-merge"] = 1
+
+
+def a_stop_count_for_a_task(data: dict) -> None:
+    data["run"]["stop_at_weekly_percent"]["ledger-merge"] = 1
+
+
+def a_key_below_a_named_leaf(data: dict) -> None:
+    data["cells"]["python"]["tasks"] = {"ledger-merge": 1}
+
+
+def a_value_that_holds_an_id(data: dict) -> None:
+    data["run"]["date_utc"] = "ledger-merge"
+
+
+@pytest.mark.parametrize("change, said", [
+    (a_cell_for_a_task, NOT_OF_ITS_KIND.format(".cells.*.tasks")),
+    (a_model_count_for_a_task, NAMES_A_TASK),
+    (a_stop_count_for_a_task, NOT_OF_ITS_KIND.format(".run.stop_at_weekly_percent.*")),
+    (a_key_below_a_named_leaf, NOT_IN_TABLE.format(".cells.*.tasks.*")),
+    (a_value_that_holds_an_id, NAMES_A_TASK),
+], ids=["a cell keyed by a task's id", "a count of the models keyed by a task's id",
+        "a count of the weekly stop keyed by a task's id", "a key below a named leaf", "a value that holds an id"])
+def test_a_form_that_names_a_task_is_refused_and_the_id_is_not_printed(tmp_path, capsys, monkeypatch, change, said):
+    code, printed, out = recorded_with(tmp_path, capsys, monkeypatch, change)
+    assert (code, printed) == (1, f"pilot_record: {said}\n")
+    assert not out.parent.exists()
+    assert [name for name in STAND_IN_NAMES if name in printed] == []
+
+
+def a_cell_of_no_language(data: dict) -> None:
+    data["cells"]["no-language"] = dict(data["cells"]["python"])
+
+
+def a_version_that_is_no_version(data: dict) -> None:
+    data["run"]["claude_code_pinned"]["two-one"] = 1
+
+
+def a_number_that_is_none(data: dict) -> None:
+    data["run"]["stop_at_five_hour_percent"]["fifty"] = 1
+
+
+def a_model_s_name_that_is_none(data: dict) -> None:
+    data["run"]["model_asked_for"]["No Such Model!"] = 1
+
+
+@pytest.mark.parametrize("change, place, key", [
+    (a_cell_of_no_language, ".cells.*.tasks", "no-language"),
+    (a_version_that_is_no_version, ".run.claude_code_pinned.*", "two-one"),
+    (a_number_that_is_none, ".run.stop_at_five_hour_percent.*", "fifty"),
+    (a_model_s_name_that_is_none, ".run.model_asked_for.*", "No Such Model!"),
+], ids=["a cell", "a version", "a number", "a model's name"])
+def test_a_key_that_is_not_of_its_kind_is_refused(tmp_path, capsys, monkeypatch, change, place, key):
+    code, printed, out = recorded_with(tmp_path, capsys, monkeypatch, change)
+    assert (code, printed) == (1, f"pilot_record: {NOT_OF_ITS_KIND.format(place)}\n")
+    assert not out.parent.exists() and key not in printed
+
+
+def values_not_given(data: dict) -> None:
+    data["run"]["guard_agent_minutes_per_five_hours"] = {"not recorded": 3}
+    data["run"]["claude_code_observed"] = {"2.1.326": 2, "not recorded": 1}
+    data["run"]["stop_at_weekly_percent"] = {"12.5": 1, "50": 2}
+
+
+def test_keys_of_their_kind_and_what_the_tool_writes_for_a_value_not_given_are_written(tmp_path, capsys,
+                                                                                       monkeypatch):
+    code, printed, out = recorded_with(tmp_path, capsys, monkeypatch, values_not_given)
+    assert code == 0, printed
+    run = json.loads(out.read_text())["run"]
+    assert (run["guard_agent_minutes_per_five_hours"], run["model_asked_for"], run["models"]) == (
+        {"not recorded": 3}, {"agent default": 3}, {"claude-sonnet-5-5": 3})
+
+
+def test_a_refusal_for_a_local_detail_shows_no_key_the_table_does_not_name(tmp_path, capsys, monkeypatch):
+    from dodambench import pilot_record
+    monkeypatch.setattr(pilot_record, "local_names", lambda: ["sonnet-5"])
+    out = tmp_path / "records" / "private.json"
+    batches = private_batches(in_private(tmp_path), TRIO)
+    capsys.readouterr()
+    code = pilot_record.main([*map(str, batches), "--out", str(out)])
+    printed = capsys.readouterr().err
+    assert (code, printed) == (1, "pilot_record: nothing was written; the values hold local details:\n"
+                                  "  .run.models.* (name): carries a local name\n")
+    assert not out.parent.exists()
+
+
+def test_a_private_batch_given_both_as_counted_and_as_not_counted_is_refused(tmp_path, capsys):
+    from dodambench import pilot_record
+    out = tmp_path / "records" / "private.json"
+    batches = private_batches(in_private(tmp_path), TRIO)
+    capsys.readouterr()
+    code = pilot_record.main([*map(str, batches), "--not-counted", str(batches[0]), "--out", str(out)])
+    assert (code, capsys.readouterr().err) == (1, f"pilot_record: {BOTH}\n")
+    assert not out.parent.exists()
 
 
 def test_a_batch_without_a_visibility_from_before_the_mark_is_private_unless_its_task_is_public(tmp_path):
@@ -1526,6 +1731,46 @@ def test_an_id_is_tried_against_the_public_folder_and_store_before_it_is_taken(p
     (public / "notes.md").unlink()
     assert try_id(public, "ledger-taken") == (1, {"id_stands_in_public": True})
     assert try_id(public, "ledger-free") == (0, {"id_stands_in_public": False})
+
+
+# The refusal of an empty id, copied from the line that prints it.
+NO_ID = "--try-id takes a task's id"
+
+
+def test_the_id_s_try_refuses_an_empty_id(places):
+    hidden, public = places
+    done = subprocess.run([sys.executable, "-m", "dodambench.private_leak", "--public", str(public), "--try-id", ""],
+                          capture_output=True, text=True, cwd=BENCH)
+    assert (done.returncode, done.stdout) == (2, "")
+    assert NO_ID in done.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="this system makes no named pipe")
+@pytest.mark.parametrize("side, flags, expected", [
+    ("public", ("--private", None), {"stands_in_public": None, "could_not_say": {"files_not_read": 1}}),
+    ("public", ("--try-id", "ledger-free"), {"id_stands_in_public": None, "could_not_say": {"files_not_read": 1}}),
+    ("public", ("--try-name", STAND_IN_NAME),
+     {"name_stands_in_public": None, "could_not_say": {"files_not_read": 1}}),
+    ("private", ("--private", None), {"stands_in_public": None, "could_not_say": {"files_not_read": 1}}),
+], ids=["the leak check", "the id's try", "the name's try", "the leak check, in a private task"])
+def test_a_named_pipe_is_not_opened_and_could_not_be_said(places, side, flags, expected):
+    """Opening a named pipe waits until something writes into it, so the tool runs under a time limit of the
+    test's own: a tool that opens it is ended there and fails on the assertion, instead of holding the test.
+    A None among the flags stands for the stand-in private checkout."""
+    hidden, public = places
+    folder = (public if side == "public" else hidden / "tasks" / PRIVATE_ID) / "notes"
+    folder.mkdir()
+    os.mkfifo(folder / "a-pipe")
+    command = [sys.executable, "-m", "dodambench.private_leak", "--public", str(public),
+               *(str(hidden) if flag is None else flag for flag in flags)]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, cwd=BENCH, timeout=60)
+    except subprocess.TimeoutExpired:
+        done = None
+    assert done is not None, "the tool was still waiting after 60 seconds"
+    assert done.returncode == 2
+    said = json.loads(done.stdout.splitlines()[0])
+    assert {key: said.get(key, "absent") for key in expected} == expected
 
 
 def test_the_two_public_samples_do_not_count_as_copies_of_each_other(tmp_path):
