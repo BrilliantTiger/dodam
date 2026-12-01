@@ -31,7 +31,7 @@ from .convert import to_harbor, verifier_env
 from .judge import (LEFT_BEHIND, OUTCOMES, UNMEASURED, UNMEASURED_REASONS, JudgeFault, judge, names_of_tests,
                     reward_of)
 from .languages import LANGUAGES, Language
-from .places import output_problem, work_folder
+from .places import output_problem, task_is_private, work_folder
 from .task import (PROCESS_CAP, Task, TaskError, TestFile, cases_mount, container_memory_mb, load_task,
                    materialize, task_problems)
 
@@ -527,6 +527,16 @@ def room_of(bounds: tuple[int, ...], limit_mb: int) -> float | None:
     return round(limit_mb - max(bounds) / 2**20, 1) if bounds else None
 
 
+PRIVATE_IN_AN_IMAGE = "a private task is judged only in its language's image; it is never judged on this machine"
+
+
+def judged_here_problem(task: Task, image: str | None) -> str | None:
+    """A private task is judged in its image only. On this machine its solutions would be built in a folder
+    beside the dependency folders of the scaffold cache, which stands inside the public checkout, and nobody has
+    measured what a build writes there; so it is refused before anything is made."""
+    return PRIVATE_IN_AN_IMAGE if image is None and task_is_private(task) else None
+
+
 def vet(task: Task, lang: str, out_dir: Path | str, cache_root: Path = SCAFFOLD_CACHE,
         image: str | None = None, unseparated: bool = False) -> list[dict]:
     """Judge each solution of one language at its step; write the judge's files and vet.json to out_dir.
@@ -541,6 +551,9 @@ def vet(task: Task, lang: str, out_dir: Path | str, cache_root: Path = SCAFFOLD_
     refused = output_problem(task, out_dir, "vetting")
     if refused:
         raise VetError({"file": "vet", "key": "out", "message": refused})
+    refused = judged_here_problem(task, image)
+    if refused:
+        raise VetError({"file": "vet", "key": "image", "message": refused})
     if lang not in LANGUAGES or lang not in task.languages:
         raise VetError({"file": "vet", "key": "lang",
                         "message": f"{lang} is not a language of the task {task.id}: "

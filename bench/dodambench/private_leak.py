@@ -16,14 +16,16 @@ first line is JSON with counts, the rest is the same in words.
 It gives one of three answers. Something stands in public (exit 1): a count below that decides is above zero.
 Nothing stands in public (exit 0): only when everything it listed was read. It could not say (exit 2): something
 it listed was not read (a file or a folder it could not open, a name that is not UTF-8, a link inside a private
-task, which it does not follow), or there is nothing to answer over (no private task, no tasks folder, no marker
-on the private side, a marker on the public side, one folder for both, no public file), or the range could not be
-read; it prints a count for each kind of reason and no name.
+task, which it does not follow), or there is nothing to answer over (no private task, no tasks folder, a private
+side that is not the root of a private checkout, a public side that is not the root of a public checkout or that
+holds a marker, one folder for both, no public file), or the range could not be read; it prints a count for each
+kind of reason and no name. Whether a folder is the root of a checkout it asks the places module, before anything
+is read: given a folder inside a checkout it never answers over that part.
 
-What it counts. Canaries, ids, whole files and paths are searched in every part; the two measures of likeness
-(code and prose) are taken on the folder's tracked and untracked files, the index and a range's files, not on
-ignored files nor on the rest of the store. A file that is not UTF-8 text is searched as bytes and, where it
-decodes as UTF-16, as that text; such files are counted and decide nothing by themselves.
+What it counts. Canaries, ids, whole files, paths and test files' names are searched in every part; the two
+measures of likeness (code and prose) are taken on the folder's tracked and untracked files, the index and a
+range's files, not on ignored files nor on the rest of the store. A file that is not UTF-8 text is searched as
+bytes and, where it decodes as UTF-16, as that text; such files are counted and decide nothing by themselves.
 - canaries: public files, link targets, objects or commit messages that hold the canary of a private task;
 - whole_files: private files whose bytes stand whole in a public file or object;
 - code_files: private files other than prose and the task's own task.toml of which at least CODE_SHARE of their
@@ -33,8 +35,9 @@ decodes as UTF-16, as that text; such files are counted and decide nothing by th
   PROSE_K words, letters folded, stand in one public file;
 - ids: public files, link targets, objects or messages in which a private task's id stands as a word (ID_WORD:
   not inside a longer run of letters, digits and hyphens);
-- paths: public paths, and names in git's trees, whose last part is the name of a private task's test file, or in
-  which a private task's id stands as a word anywhere;
+- paths: public paths, and names in git's trees, in which a private task's id stands as a word anywhere;
+- test_file_names: public paths, and names in git's trees, whose last part is the name of a file under a private
+  task's tests folder that begins with test_; counted apart from paths, so that a "yes" says which of the two it was;
 - links_into_private: public links whose target lies inside the private checkout;
 - long_lines (decides nothing): private lines of LINE_MIN characters or more, spaces collapsed, found in public;
 - form_files (decides nothing): private files that are the form's own: empty, or, with a range, whole in two or
@@ -45,7 +48,10 @@ before it is measured: from the tree of the commit the range starts from. Withou
 and the tool says so.
 
 --try-id <id> asks, before an id is taken for a new private task, whether it already stands as a word in the
-public folder, index or store (exit 1 when it does, 0 when it does not).
+public folder, index or store; --try-name <name> asks the same of a test file's name, before the file is
+committed to a private task: whether a file of that name stands in the public folder (ignored files too), the
+index or any tree of the store. Each answers as the check does: exit 1 when it stands, 0 when it does not, 2 when
+something could not be read or the public side is not the root of a public checkout.
 
 It cannot find: a statement translated into another language, a task told again in other words, a solution
 written again in another language, a test whose idea is taken with new code, text copied into two or more public
@@ -66,12 +72,13 @@ import tomllib
 from collections import Counter
 from pathlib import Path
 
+from . import places
+
 CODE_K = 25
 PROSE_K = 8
 LINE_MIN = 40
 PROSE_SUFFIXES = {".md", ".txt"}
 MIN_SHINGLES = 5
-MARKER = "dodam-private-tasks.toml"
 # The lines between a copy and a task written apart, by this tool's own measure (the highest share any file of
 # one side has in a file of the other), measured on 1 December 2026 on public material and stand-ins only.
 # Below: the two public samples, written apart, share at most FLOOR_CODE of a file's runs of tokens and
@@ -99,7 +106,10 @@ new nil none not null of or package pass private protected pub public raise retu
 struct super switch template this throw throws true try type typedef typeof unsafe use using var void volatile
 where while with yield None True False
 """.split())
-DECIDING = ("canaries", "whole_files", "code_files", "prose_files", "ids", "paths", "links_into_private")
+DECIDING = ("canaries", "whole_files", "code_files", "prose_files", "ids", "paths", "test_file_names",
+            "links_into_private")
+NOT_PUBLIC_ROOT = "public_is_not_the_root_of_a_public_checkout"
+NOT_PRIVATE_ROOT = "private_is_not_the_root_of_a_private_checkout"
 PARTS = ("private", "folder", "index", "store", "range")
 LINK_MODE, GITLINK_MODE = "120000", "160000"
 
@@ -231,8 +241,11 @@ class Searcher:
     def id_in(self, views: list[bytes]) -> bool:
         return any(r.search(v) for v in views for r in self.ids)
 
-    def path_hit(self, path: str) -> bool:
-        return Path(path).name in self.test_names or any(r.search(path) for r in self.id_texts)
+    def id_in_path(self, path: str) -> bool:
+        return any(r.search(path) for r in self.id_texts)
+
+    def test_name(self, path: str) -> bool:
+        return Path(path).name in self.test_names
 
 
 class Part:
@@ -241,11 +254,12 @@ class Part:
         self.listed = self.read = self.not_text = 0
         self.canaries = self.ids = 0
         self.paths: set[str] = set()
+        self.names: set[str] = set()
         self.not_read: Counter = Counter()
 
     def counts(self) -> dict:
         return {"listed": self.listed, "read": self.read, "canaries": self.canaries, "ids": self.ids,
-                "paths": len(self.paths), "not_text": self.not_text}
+                "paths": len(self.paths), "test_file_names": len(self.names), "not_text": self.not_text}
 
 
 class Private:
@@ -331,12 +345,19 @@ class Public:
         part.canaries += self.searcher.canary_in(views)
         part.ids += self.searcher.id_in(views)
         self.hashes.add(hashlib.sha256(data).hexdigest())
-        if path is not None and self.searcher.path_hit(path):
-            part.paths.add(path)
+        if path is not None:
+            self._path(part, path)
         if link and path is not None and self.points_into_private(path, data):
             self.links_into_private.add(path)
         if measured and text:
             self.texts.append((path or "", data.decode("utf-8")))
+
+    def _path(self, part: Part, path: str) -> None:
+        """A path, or a name in a tree: an id in it, and a test file's name as its last part, counted apart."""
+        if self.searcher.id_in_path(path):
+            part.paths.add(path)
+        if self.searcher.test_name(path):
+            part.names.add(path)
 
     def points_into_private(self, name: str, target: bytes) -> bool:
         if self.private_root is None:
@@ -412,8 +433,7 @@ class Public:
                 if mode.decode() == GITLINK_MODE:
                     part.not_read["links_not_followed"] += 1
                     continue
-                if self.searcher.path_hit(name):
-                    part.paths.add(name)
+                self._path(part, name)
                 if folder.get(name) == sha.decode():
                     part.read += 1
                 else:
@@ -432,9 +452,7 @@ class Public:
             part.listed += 1
             if kind == "tree":
                 for mode, raw, _ in tree_entries(data):
-                    name = raw.decode("utf-8", "surrogateescape")
-                    if self.searcher.path_hit(name):
-                        part.paths.add(name)
+                    self._path(part, raw.decode("utf-8", "surrogateescape"))
             else:
                 self._piece(part, data, None)
                 if kind == "blob":
@@ -445,8 +463,9 @@ class Public:
         """What a push of the range would send: its objects, every path of its commits' trees, its messages."""
         part = self.parts["range"]
         listing = git(self.root, "rev-list", "--objects", span, what="the range could not be read").decode()
-        ids = [line.split(" ", 1)[0] for line in listing.splitlines() if line]
-        named = {line.split(" ", 1)[0]: line.split(" ", 1)[1] for line in listing.splitlines() if " " in line}
+        lines = listing.split("\n")  # git ends each line of the listing with a line feed
+        ids = [line.split(" ", 1)[0] for line in lines if line]
+        named = {line.split(" ", 1)[0]: line.split(" ", 1)[1] for line in lines if " " in line}
         modes = {}
         for sha, kind, data in objects(self.root, ids):
             part.listed += 1
@@ -456,10 +475,8 @@ class Public:
                 for line in git(self.root, "ls-tree", "-r", "-z", sha).split(b"\0"):
                     if line:
                         head, raw = line.split(b"\t", 1)
-                        name = raw.decode("utf-8", "surrogateescape")
                         modes[head.split()[2].decode()] = head.split()[0].decode()
-                        if self.searcher.path_hit(name):
-                            part.paths.add(name)
+                        self._path(part, raw.decode("utf-8", "surrogateescape"))
             elif kind == "blob":
                 path = named.get(sha)
                 self._piece(part, data, path, measured=True, link=modes.get(sha) == LINK_MODE)
@@ -518,11 +535,13 @@ def _nothing(reason: str) -> dict:
 def check(public_root: Path, private_root: Path, span: str | None = None) -> dict:
     if public_root.resolve() == private_root.resolve():
         return _nothing("one_folder_for_both")
-    if not (private_root / MARKER).is_file():
-        return _nothing("private_has_no_marker")
+    if not places.is_private_root(private_root):
+        return _nothing(NOT_PRIVATE_ROOT)
     if not (private_root / "tasks").is_dir():
         return _nothing("no_private_tasks_folder")
-    if (public_root / MARKER).exists():
+    if not places.is_public_root(public_root):
+        return _nothing(NOT_PUBLIC_ROOT)
+    if places.private_checkouts_of(public_root):
         return _nothing("public_has_a_marker")
     hidden = Private(private_root)
     if not hidden.ids and not hidden.part.not_read:
@@ -573,10 +592,12 @@ def check(public_root: Path, private_root: Path, span: str | None = None) -> dic
     for part in parts.values():
         not_read += part.not_read
     paths = set().union(*(part.paths for part in public.parts.values()))
+    names = set().union(*(part.names for part in public.parts.values()))
     counts = {"private_tasks": len(hidden.ids), "commits_read": public.commits_read,
               "canaries": sum(p.canaries for p in public.parts.values()), "whole_files": whole,
               "code_files": code_files, "prose_files": prose_files,
               "ids": sum(p.ids for p in public.parts.values()), "paths": len(paths),
+              "test_file_names": len(names),
               "links_into_private": len(public.links_into_private), "long_lines": len(lines), "form_files": form,
               "private_files_at_half_the_line": half,
               "common_shape": "from the range's start" if span else "not taken out",
@@ -587,20 +608,34 @@ def check(public_root: Path, private_root: Path, span: str | None = None) -> dic
     return counts
 
 
-def try_id(public_root: Path, candidate: str) -> dict:
-    """Whether an id stands as a word in the public folder, index or store."""
-    public = Public(public_root, None, Searcher(set(), [candidate], set()))
+def _try(public_root: Path, searcher: Searcher, key: str, found) -> dict:
+    """Whether something stands in the public folder, index or store, read by the same code as the check."""
+    if not places.is_public_root(public_root):
+        return {key: None, "could_not_say": {NOT_PUBLIC_ROOT: 1}}
+    public = Public(public_root, None, searcher)
     folder = public.read_folder()
     public.read_index(folder)
     public.read_store()
-    found = any(p.ids or p.paths for p in public.parts.values())
+    stands = any(found(p) for p in public.parts.values())
     not_read: Counter = Counter()
     for part in public.parts.values():
         not_read += part.not_read
-    said = {"id_stands_in_public": True if found else None if not_read else False}
-    if not_read and not found:
+    said = {key: True if stands else None if not_read else False}
+    if not_read and not stands:
         said["could_not_say"] = dict(sorted(not_read.items()))
     return said
+
+
+def try_id(public_root: Path, candidate: str) -> dict:
+    """Whether an id stands as a word in the public folder, index or store."""
+    return _try(public_root, Searcher(set(), [candidate], set()), "id_stands_in_public",
+                lambda part: part.ids or part.paths)
+
+
+def try_name(public_root: Path, name: str) -> dict:
+    """Whether a file of this name stands in the public folder, ignored files too, the index or a tree of the
+    store."""
+    return _try(public_root, Searcher(set(), [], {name}), "name_stands_in_public", lambda part: part.names)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -609,14 +644,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--private", type=Path, help="the root of a checkout of the private repository")
     p.add_argument("--range", help="also every commit of this range of the public checkout, as git names it")
     p.add_argument("--try-id", help="whether this id, before it is taken, stands in the public folder or store")
+    p.add_argument("--try-name", help="whether a file of this name, before a private test file takes it, stands in "
+                                      "the public folder, index or store")
     a = p.parse_args(argv)
-    if (a.private is None) == (a.try_id is None):
-        p.error("give --private, or --try-id")
+    if sum(x is not None for x in (a.private, a.try_id, a.try_name)) != 1:
+        p.error("give --private, or --try-id, or --try-name")
+    if a.try_name is not None and (not a.try_name or "/" in a.try_name or a.try_name in (".", "..")):
+        p.error("--try-name takes a file's name, without a folder")
     try:
-        if a.try_id is not None:
-            said = try_id(a.public, a.try_id)
+        if a.try_id is not None or a.try_name is not None:
+            said, key = ((try_id(a.public, a.try_id), "id_stands_in_public") if a.try_id is not None
+                         else (try_name(a.public, a.try_name), "name_stands_in_public"))
             print(json.dumps(said))
-            return {True: 1, False: 0, None: 2}[said["id_stands_in_public"]]
+            return {True: 1, False: 0, None: 2}[said[key]]
         counts = check(a.public, a.private, a.range)
     except (LeakCheckError, OSError, ValueError, KeyError, IndexError) as exc:
         # an error of the system names a file; the name may be a private one, so only its kind is said
@@ -633,7 +673,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(f"stands in public: {answer} (canaries {counts['canaries']}, whole files {counts['whole_files']}, "
           f"code {counts['code_files']}, prose {counts['prose_files']}, ids {counts['ids']}, "
-          f"paths {counts['paths']}, links into the private checkout {counts['links_into_private']}; "
+          f"paths with an id {counts['paths']}, names of private test files {counts['test_file_names']}, "
+          f"links into the private checkout {counts['links_into_private']}; "
           f"{counts['private_tasks']} private tasks, {counts['commits_read']} commits of the range)")
     print("read: " + "; ".join(f"{name} {part['read']} of {part['listed']}" for name, part in counts["parts"].items()))
     if counts["could_not_say"]:

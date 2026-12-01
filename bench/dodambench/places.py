@@ -8,11 +8,21 @@ Every question about a place is asked of the path as it was given and of the pat
 and the answer is the stricter one: a link inside a public checkout that leads into a private checkout stands
 in both.
 
-What a tool makes of a private task is written only inside the private checkout that holds the task: its own
-temporary work folders too, which stand under the checkout's ignored output folder (`work_folder`), so that what
-a run that is cut off leaves stays in the private place. Nowhere else: not inside a public checkout, and not in
-a folder outside both, which could be a copy of the public checkout without its git folder, or a folder a
-container mounts from one. A public task's work folder stands in the system's temporary folder.
+What a tool makes of a private task goes to three places and no other:
+- the private checkout that holds the task, and its own temporary work folders too, which stand under the
+  checkout's ignored output folder (`work_folder`), so that what a run that is cut off leaves stays in the
+  private place;
+- a temporary folder the tool itself makes and removes;
+- the pilot's five-hour guard file, which is one per user beside the token because it must count every run of
+  the account: of a private task's run it holds five fields, its own random id, when the run started, when it
+  ended, the agent's seconds and the longest time the run could take, and nothing of the task.
+Not inside a public checkout, and not in a folder outside both, which could be a copy of the public checkout
+without its git folder, or a folder a container mounts from one. A public task's work folder stands in the
+system's temporary folder.
+
+Four questions about a place are answered here and nowhere else: which public checkout holds a path, which
+private checkouts hold it, whether a folder is the root of a public checkout, and whether a folder is the root of
+a private checkout. Every tool asks them here.
 """
 from __future__ import annotations
 
@@ -43,13 +53,27 @@ def _above(path: Path):
     yield from path.parents
 
 
+def _public_root(folder: Path) -> bool:
+    return (folder / ".git").exists() and (folder / "bench" / "dodambench").is_dir()
+
+
 def public_checkout_of(path: Path | str) -> Path | None:
     """A public checkout that holds this path as given or resolved, or None."""
     for form in _forms(path):
         for folder in _above(form):
-            if (folder / ".git").exists() and (folder / "bench" / "dodambench").is_dir():
+            if _public_root(folder):
                 return folder
     return None
+
+
+def is_public_root(folder: Path | str) -> bool:
+    """Whether this folder, as given and as resolved, is the root of a public checkout (not a folder inside one)."""
+    return all(_public_root(form) for form in _forms(folder))
+
+
+def is_private_root(folder: Path | str) -> bool:
+    """Whether this folder, as given and as resolved, is the root of a private checkout: it holds the marker."""
+    return all((form / MARKER).is_file() for form in _forms(folder))
 
 
 def private_checkouts_of(path: Path | str) -> set[Path]:

@@ -267,7 +267,7 @@ def collect(batch_dirs: Iterable[Path], not_counted: Iterable[Path] = ()) -> dic
     if len(forms) > 1:
         raise RecordError("public and private batches never go into one record")
     if forms == {"private"}:
-        return collect_private(batch_dirs, not_counted)
+        return checked_form(collect_private(batch_dirs, not_counted))
     batches, runs, other_batches, others = [], [], [], []
     for folder in batch_dirs:
         batch, batch_runs = read_batch(Path(folder))
@@ -300,11 +300,16 @@ def collect(batch_dirs: Iterable[Path], not_counted: Iterable[Path] = ()) -> dic
 # --- private tasks ---------------------------------------------------------------------------------------------
 # A private task is kept out of the public repository. Its full records stay in the private repository. The
 # public form of a measurement of private tasks names no task, step or test and gives no label that stands for a
-# task. Its leaves are the table PRIVATE_FORM, and nothing else is written:
+# task. Its leaves are the table PRIVATE_FORM, and nothing else is written. Who holds what: the tool holds that no
+# other leaf is written (checked_form walks every leaf before anything is written and refuses one the table does
+# not name); the tests hold each leaf's kind.
 # - a leaf of the run has one value for the whole measurement: a sum or a count over all batches, a count for
 #   each distinct value, or the measurement's own reading or clock (its first date; the week's reading before its
 #   first run and the one after its last). Never the smallest, the largest, the first, the last or the middle of a
-#   figure that belongs to a run or a batch: that would be one task's;
+#   figure that belongs to a run or a batch: that would be one task's. The count of batches and the counts for
+#   each distinct value take only the batches and runs of the measurement's cell, so that nothing of a left-out
+#   language can be had by subtraction; two batches that started in the same second are refused, since which came
+#   first would hang on the order they were given in;
 # - a leaf of a cell is a sum over the tasks of that cell. A cell is a language, or the whole measurement made
 #   from the runs of the published languages only, so that no left-out cell can be had by subtraction. A
 #   language run by fewer than MIN_PRIVATE_TASKS tasks is left out, and the form says how many were.
@@ -341,6 +346,43 @@ PRIVATE_FORM = {
     **{f"{leaf}.*": VALUES for leaf in _COUNTED_BY_VALUE},
     **{f".cells.*.{leaf}": TASKS for leaf in _CELL_LEAVES},
 }
+
+
+_FORM_PLACES = [tuple(key.split(".")[1:]) for key in PRIVATE_FORM]
+
+
+def _form_leaves(obj, place: tuple = ()):
+    """The place of every leaf, as its keys; a list is a leaf of its own, which no line of the table names."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            yield from _form_leaves(value, place + (str(key),))
+    elif isinstance(obj, list):
+        yield place + ("[]",)
+    else:
+        yield place
+
+
+def _in_table(place: tuple) -> bool:
+    return any(len(line) == len(place) and all(a in ("*", b) for a, b in zip(line, place)) for line in _FORM_PLACES)
+
+
+def _shown(place: tuple) -> str:
+    """The place as the table writes it: a key that the table matches by "*" (a language, a model, a version) is
+    written "*", so the refusal names the place and never a value."""
+    shown: list[str] = []
+    for n, key in enumerate(place):
+        starred = any(len(line) > n and line[n] == "*" and list(line[:n]) == shown for line in _FORM_PLACES)
+        shown.append("*" if starred else key)
+    return "." + ".".join(shown)
+
+
+def checked_form(data: dict) -> dict:
+    """The public form of private tasks, after every leaf was matched against the table; a leaf the table does
+    not name stops the record, and nothing is written."""
+    for place in _form_leaves(data):
+        if not _in_table(place):
+            raise RecordError(f"the leaf {_shown(place)} of the public form is not in its table; nothing was written")
+    return data
 
 
 def is_public_task(task) -> bool:
@@ -453,28 +495,33 @@ def collect_private(batch_dirs: list[Path], not_counted: list[Path] = ()) -> dic
     if len({task for task, _ in entries}) < MIN_PRIVATE_TASKS:
         raise RecordError(f"a public record of private tasks needs at least {MIN_PRIVATE_TASKS} of them in one "
                           f"measurement: with fewer, its numbers are those of one or two tasks")
-    runs = [run for _, run in entries]
     batches.sort(key=lambda b: b[0]["started_utc"])
+    if len({b[0]["started_utc"] for b in batches}) < len(batches):
+        raise RecordError("two batches of the measurement started in the same second, so which came first cannot "
+                          "be told")
     first, last = batches[0][1], batches[-1][1]
-    run = {
-        "date_utc": batches[0][0]["started_utc"][:10],
-        "batches": len(batches),
-        "starts_not_counted": others,
-        "claude_code_pinned": _by_value([b["claude_code_pinned"] for b, _ in batches]),
-        "claude_code_observed": _by_value([r["claude_code"]["observed"] for r in runs]),
-        "models": _by_value([r["model"] for r in runs]),
-        "model_asked_for": _by_value([b["model_asked_for"] for b, _ in batches]),
-        "stop_at_weekly_percent": _by_value([b["stop_at_weekly_percent"] for b, _ in batches]),
-        "stop_at_five_hour_percent": _by_value([b["stop_at_five_hour_percent"] for b, _ in batches]),
-        "guard_agent_minutes_per_five_hours": _by_value([b["guard_agent_minutes_per_five_hours"] for b, _ in batches]),
-        "weekly_percent_before_the_first_run": _weekly(first[0], "before") if first else None,
-        "weekly_percent_after_the_last_run": _weekly(last[-1], "after") if last else None,
-    }
     published = [lang for lang in LANGUAGES
                  if len({task for task, r in entries if r["language"] == lang}) >= MIN_PRIVATE_TASKS]
     ran = [lang for lang in LANGUAGES if any(r["language"] == lang for _, r in entries)]
     if not published:
         raise RecordError("no language of the measurement was run by three private tasks or more")
+    # the counts over runs and batches take only those of the measurement's cell
+    runs = [r for _, r in entries if r["language"] in published]
+    counted = [b for b, batch_runs in batches if any(r["language"] in published for r in batch_runs)]
+    run = {
+        "date_utc": batches[0][0]["started_utc"][:10],
+        "batches": len(counted),
+        "starts_not_counted": others,
+        "claude_code_pinned": _by_value([b["claude_code_pinned"] for b in counted]),
+        "claude_code_observed": _by_value([r["claude_code"]["observed"] for r in runs]),
+        "models": _by_value([r["model"] for r in runs]),
+        "model_asked_for": _by_value([b["model_asked_for"] for b in counted]),
+        "stop_at_weekly_percent": _by_value([b["stop_at_weekly_percent"] for b in counted]),
+        "stop_at_five_hour_percent": _by_value([b["stop_at_five_hour_percent"] for b in counted]),
+        "guard_agent_minutes_per_five_hours": _by_value([b["guard_agent_minutes_per_five_hours"] for b in counted]),
+        "weekly_percent_before_the_first_run": _weekly(first[0], "before") if first else None,
+        "weekly_percent_after_the_last_run": _weekly(last[-1], "after") if last else None,
+    }
     run["cells_left_out"] = len(ran) - len(published)
     cells = {"measurement": _cell([(t, r) for t, r in entries if r["language"] in published])}
     cells.update({lang: _cell([(t, r) for t, r in entries if r["language"] == lang]) for lang in published})

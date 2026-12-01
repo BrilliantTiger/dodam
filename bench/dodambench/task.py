@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .judge import BUILD_SECONDS, CASE_ENTRIES, CASES_DIR, JUDGE_ROOM_MB, build_seconds, step_terms, tests_in
 from .languages import LANGUAGES
+from . import places
 from .places import MARKER, place_problems
 
 DOMAINS = {"web", "cli", "data", "net", "sys"}
@@ -1054,15 +1055,27 @@ def _listed(folder: Path) -> list[dict]:
         if folder.is_dir() else []
 
 
+def _private_place_problem(private: Path) -> dict | None:
+    """Why the private place cannot be checked: it is not the root of a private checkout (the places module
+    says), or it has no tasks folder, which would be a check of nothing."""
+    if not places.is_private_root(private):
+        return {"severity": "error", "file": MARKER, "key": "",
+                "message": f"the private place has no {MARKER} at its root"}
+    if not (private / "tasks").is_dir():
+        return {"severity": "error", "file": "tasks", "key": "",
+                "message": "the private place has no tasks folder"}
+    return None
+
+
 def check_every_task(private: Path | None) -> tuple[dict, int]:
     """Every public task and, when the private place is given, every private task. A private place is
     the root of a checkout of the private repository; without it the report says that it was not given."""
     public = _listed(PUBLIC_TASKS)
     hidden = None
     if private is not None:
-        if not (private / MARKER).is_file():
-            return {"ok": False, "problems": [{"severity": "error", "file": MARKER, "key": "",
-                                               "message": f"the private place has no {MARKER} at its root"}]}, 2
+        refused = _private_place_problem(private)
+        if refused:
+            return {"ok": False, "problems": [refused]}, 2
         hidden = _listed(private / "tasks")
         ids = {entry["task"] for entry in public}
         for entry in hidden:
