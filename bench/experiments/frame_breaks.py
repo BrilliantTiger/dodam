@@ -267,7 +267,9 @@ def _copy(where: Path) -> Path:
 def run_one(brk: dict | None, file: str) -> dict:
     """The tests that stand for the file, in a copy with the break put in (none: the copy as it is)."""
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="dodam-breaks-") as where:
+    # a program a test left behind may still write into the copy while it is removed: what cannot be removed is left
+    # to the runner, and is no verdict
+    with tempfile.TemporaryDirectory(prefix="dodam-breaks-", ignore_cleanup_errors=True) as where:
         copy = _copy(Path(where))
         if brk is not None:
             apply(copy, brk)
@@ -283,6 +285,10 @@ def run_one(brk: dict | None, file: str) -> dict:
             os.killpg(proc.pid, signal.SIGKILL)
             out, _ = proc.communicate()
             code = None
+        try:  # what the tests left in their session ends with them, before the copy is removed
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     verdict = ("caught" if code == 1 else "SURVIVES" if code == 0 else
                "caught: the tests did not end in their time" if code is None else "the check itself failed")
     lines = out.strip().splitlines()
