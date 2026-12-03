@@ -772,6 +772,9 @@ args = sys.argv[1:]
 with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as handle:
     handle.write(json.dumps(args) + "\n")
 key = " ".join(args[:2]) if args[:1] == ["volume"] else args[0]
+if key in said.get("silent", []):  # a call that does not answer in its time
+    import time
+    time.sleep(60)
 if key in ("inspect", "volume inspect"):
     label = said.get(key, {}).get(args[-1])
     if label is None:
@@ -1397,3 +1400,255 @@ def test_the_frame_run_as_a_module_reads_its_command_line():
                           timeout=60)
     assert done.returncode == 2
     assert json.loads(done.stderr.strip().splitlines()[-1]) == {"refused": True, "reason": "usage", "message": USAGE}
+
+
+# --- places the second run by machine found unheld ----------------------------------------------------------------------
+
+def test_a_command_of_no_words_is_refused_as_one_that_does_not_begin_with_the_tool():
+    assert _said_of([]) == ("command", "a container command begins with the word docker")
+    assert _said_of(["podman", "ps"]) == ("command", "a container command begins with the word docker")
+
+
+def test_a_state_folder_that_is_a_file_of_this_user_closed_to_others_is_refused(tmp_path, monkeypatch):
+    place = tmp_path / "closed-file"
+    place.write_text("")
+    place.chmod(0o600)
+    monkeypatch.setattr(frame, "ROOT", place)
+    with pytest.raises(frame.FrameRefused) as said:
+        frame._safe_root()
+    assert (said.value.said["reason"], said.value.said["message"]) == (
+        "root_unsafe", f"the frame's state folder {place} is a link, not a folder, not this user's, or open to others")
+
+
+def test_a_batch_whose_record_cannot_be_read_starts_stops_and_ends_by_what_it_holds_itself(tools):
+    held = frame.Batch().open()
+
+    def spoil() -> None:  # a program of the batch, as the same account, writes over the record
+        (held.folder / "state.json").write_text("{", encoding="utf-8")
+    try:
+        spoil()
+        done = held.run(["docker", "create", "--name", "a", IMAGE], capture_output=True, text=True)
+        assert done.returncode == 0 and len(tools.containers()) == 1
+        held.made()
+        assert frame._read_state(held.folder) is None  # nothing is written over a record that cannot be read
+        gone = _dead_pid()
+        assert held.record_group(gone) is None
+        assert frame._read_state(held.folder) == {"pgid": gone, "child_started": None}
+        spoil()
+        held.stop("pressure")
+        assert held.stopped == "pressure"
+        assert tools.containers() == []  # the container named in the batch's own files was removed
+        with pytest.raises(frame.FrameStopped) as said:
+            held.run(["docker", "create", IMAGE], capture_output=True)
+        assert said.value.said == {"refused": True, "reason": "pressure", "message": "memory pressure reached the line"}
+        spoil()
+    finally:
+        held.close()
+    assert not held.folder.exists()
+
+
+@pytest.mark.parametrize("answers", [
+    {"rm": [1, ""]},            # the containers' removal fails, and the volume's that follows succeeds
+    {"silent": ["rm"]},         # the containers' removal does not answer in its time
+    {"silent": ["volume rm"]},  # the volume's removal does not answer in its time
+])
+def test_a_removal_that_fails_or_does_not_answer_leaves_the_batch_not_whole_whatever_follows(tools, tmp_path,
+                                                                                               monkeypatch, answers):
+    monkeypatch.setitem(frame.SETTINGS, "command_seconds", 1)
+    folder = _run_folder(tmp_path, cids=[FIRST], volumes=["v1"])
+    tool = _Answering(tmp_path / "tool", {"inspect": {FIRST: RUN}, "volume inspect": {"v1": RUN}, **answers})
+    _use(tools, docker=tool.path)
+    assert frame.collect(folder, RUN) is False
+    assert [c for c in tool.calls() if c[:1] == ["rm"] or c[:2] == ["volume", "rm"]] == [
+        ["rm", "--force", "--", FIRST], ["volume", "rm", "--force", "--", "v1"]]
+
+
+def test_a_group_whose_leader_is_gone_is_signalled_without_the_leaders_start_only_by_the_one_that_reaped_it(
+        monkeypatch):
+    sent = _groups(monkeypatch, exists=False, group=True, start=None, ends_on=signal.SIGTERM)
+    frame.end_group(GROUP, None, grace=0.1)
+    assert sent == []
+    frame.end_group(GROUP, None, grace=0.1, leader_gone=True)
+    assert sent == [(GROUP, signal.SIGTERM)]
+
+
+def test_the_grace_given_for_a_group_holds_in_place_of_the_settings(monkeypatch):
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 60)
+    sent = _groups(monkeypatch, exists=True, group=True, start="s", ends_on=signal.SIGKILL)
+    began = time.monotonic()
+    frame.end_group(GROUP, "s", grace=0.1)
+    assert sent == [(GROUP, signal.SIGTERM), (GROUP, signal.SIGKILL)]
+    assert time.monotonic() - began < 10
+
+
+def test_what_cannot_be_removed_of_earlier_batches_folders_does_not_stop_the_cleaning(tools, tmp_path, capsys):
+    root = tmp_path / "root"
+    unread = _record(root, "1" * 32, None)
+    dead = _record(root, "2" * 32, {"pid": _dead_pid(), "started": "Thu Jan  1 00:00:00 1970"})
+    kept = [unread / "kept", dead / "kept"]
+    for place in kept:  # a folder whose file cannot be removed by this account
+        place.mkdir()
+        (place / "file").write_text("")
+        place.chmod(0o500)
+    _age(unread, 3700)
+    capsys.readouterr()
+    try:
+        frame.clean_earlier(root)
+        assert _frame_lines(capsys.readouterr().err) == [{"cleaned": "2" * 32}]
+    finally:
+        for place in kept:
+            if place.exists():
+                place.chmod(0o700)
+
+
+def test_an_opening_refused_after_its_folder_was_made_leaves_no_folder(tools, monkeypatch):
+    monkeypatch.setattr(frame, "started_at", lambda pid: None)
+    with pytest.raises(frame.FrameRefused) as said:
+        frame.Batch().open()
+    assert said.value.said["reason"] == "reading_failed"
+    assert list((frame.ROOT / "runs").iterdir()) == []
+
+
+def test_space_is_not_given_back_without_an_answer_of_each_tool_and_a_trim_without_answer_is_said(tools, tmp_path,
+                                                                                                   monkeypatch, capsys):
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setitem(frame.SETTINGS, "trim_seconds", 1)
+    _use(tools, colima=f"{NOWHERE}/colima")
+    frame.give_space_back()
+    assert tools.machine_calls() == [] and tools.calls() == []
+    _use(tools, docker=f"{NOWHERE}/docker")
+    frame.give_space_back()
+    assert tools.machine_calls() == [["status"]] and tools.calls() == []
+    _use(tools, colima=_program(tmp_path / "colima", "import sys, time\nif sys.argv[1] != 'status':\n    time.sleep(60)\n"))
+    capsys.readouterr()
+    frame.give_space_back()
+    assert tools.calls() == [["ps", "--quiet"]]
+    assert _frame_lines(capsys.readouterr().err) == [{"trim": "the container machine's disk was not trimmed"}]
+
+
+def test_a_question_asked_while_the_process_has_its_batch_goes_through_that_batch(tools, handlers, monkeypatch):
+    frame.run(["docker", "create", IMAGE], capture_output=True, check=True)
+    held = frame.current()
+    assert isinstance(held, frame.Batch)
+    monkeypatch.setattr(held, "on_stop", None)  # the process's own batch would interrupt this test's thread
+    held.stop("pressure")
+    with pytest.raises(frame.FrameStopped) as said:
+        frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True)
+    assert said.value.said == {"refused": True, "reason": "pressure", "message": "memory pressure reached the line"}
+    assert [c[0] for c in tools.calls() if c[0] in ("create", "info")] == ["create"]
+
+
+def test_the_command_on_the_path_of_a_batch_without_a_record_says_there_is_no_batch(tools, tmp_path, capsys):
+    folder = tmp_path / "run"
+    folder.mkdir()
+    capsys.readouterr()
+    assert frame.shim(str(folder), "check", ["info", "--format", "{{.MemTotal}}"]) == 2
+    assert json.loads(capsys.readouterr().err.strip().splitlines()[-1]) == {
+        "refused": True, "reason": "no_batch", "message": "the frame's batch or the container tool is not there"}
+    assert tools.calls() == []
+
+
+def test_a_frame_run_is_joined_and_lends_its_folder_only_by_a_name_of_its_shape_with_a_record_of_its_own(
+        tools, monkeypatch):
+    me = os.getpid()
+    live = {"pid": me, "started": frame.started_at(me)}
+    root = frame._safe_root()
+    monkeypatch.setattr(frame, "default_root", lambda: root)
+    (_record(root, RUN, live) / "tmp").mkdir()
+    elsewhere = root / "elsewhere"  # a record of the same process, out of the place of the runs
+    (elsewhere / "tmp").mkdir(parents=True)
+    (elsewhere / "state.json").write_text(json.dumps(live), encoding="utf-8")
+    monkeypatch.setenv("DODAM_FRAME_RUN", RUN)
+    joined = frame._outer()
+    assert isinstance(joined, frame.Joined) and joined.run_id == RUN
+    assert frame._outer_temporary() == [Path(os.path.realpath(root / "runs" / RUN / "tmp"))]
+    for name in ("../elsewhere", "b" * 32):  # a name of another shape; a name of its shape without a record
+        monkeypatch.setenv("DODAM_FRAME_RUN", name)
+        assert frame._outer() is None, name
+        assert frame._outer_temporary() == [], name
+
+
+def test_where_the_system_has_no_flag_to_wait_without_reaping_the_program_is_reaped_all_the_same(tools, handlers,
+                                                                                                  monkeypatch):
+    monkeypatch.delattr(frame.os, "WNOWAIT")
+    assert frame.run_command(_python("import sys; sys.exit(5)"), []) == 5
+
+
+IGNORING_CHILD = "import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nopen(sys.argv[1], 'w').write('1')\ntime.sleep(300)\n"
+LEAVING_PROGRAM = (
+    "import os, subprocess, sys, time\n"
+    "child = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2] + '.ready'])\n"
+    "deadline = time.monotonic() + 30\n"
+    "while not os.path.exists(sys.argv[2] + '.ready') and time.monotonic() < deadline:\n"
+    "    time.sleep(0.01)\n"
+    "open(sys.argv[2], 'w').write(str(child.pid))\n")
+
+
+def test_what_the_program_leaves_in_its_group_and_does_not_end_when_asked_is_made_to_after_the_grace(
+        tools, handlers, tmp_path, monkeypatch):
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 0.5)
+    left = tmp_path / "left"
+    assert frame.run_command(_python(LEAVING_PROGRAM, IGNORING_CHILD, str(left)), []) == 0
+    pid = int(left.read_text())
+    try:
+        deadline = time.monotonic() + 10
+        while frame._exists(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not frame._exists(pid)
+    finally:
+        if frame._exists(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_request_to_end_that_comes_before_the_program_is_known_ends_it_at_once(tools, handlers, monkeypatch):
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 60)
+    command = _python("import time; time.sleep(30)")
+
+    class Asked(subprocess.Popen):
+        def __init__(self, args, *rest, **kw):
+            if args == command:
+                os.kill(os.getpid(), signal.SIGTERM)  # the request comes while the program is being started
+            super().__init__(args, *rest, **kw)
+    monkeypatch.setattr(frame.subprocess, "Popen", Asked)
+    began = time.monotonic()
+    assert frame.run_command(command, []) == 143
+    assert time.monotonic() - began < 15
+
+
+def test_a_stop_that_comes_before_the_program_is_known_ends_it_at_once(tools, handlers, monkeypatch, capsys):
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 60)
+    command = _python("import time; time.sleep(30)")
+    stopped = threading.Event()
+    real_stop = frame.Batch.stop
+
+    def stop(self, reason, read=None):
+        real_stop(self, reason, read)
+        stopped.set()
+    monkeypatch.setattr(frame.Batch, "stop", stop)
+
+    class Late(subprocess.Popen):
+        def __init__(self, args, *rest, **kw):
+            if args == command:  # the line is crossed, and the batch stops, while the program is being started
+                tools.pressure(2)
+                assert stopped.wait(30), "the batch did not stop"
+            super().__init__(args, *rest, **kw)
+    monkeypatch.setattr(frame.subprocess, "Popen", Late)
+    capsys.readouterr()
+    began = time.monotonic()
+    assert frame.run_command(command, []) == 3
+    assert time.monotonic() - began < 20
+    assert json.loads(capsys.readouterr().err.strip().splitlines()[-1]) == {
+        "stopped": "pressure", "message": "memory pressure reached the line"}
+
+
+def test_a_copy_to_or_from_the_root_is_refused_in_words_that_name_the_root(tools, handlers, tmp_path):
+    frame.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True, check=True)
+    given = tmp_path / "given"
+    given.mkdir()
+    words = "the frame does not mount or copy /: only its own temporary folder and the folders named on the call"
+    with frame.batch() as held:
+        assert _checked_said(held, ["docker", "cp", "mine:/x", "/."], allow=[given]) == ("mount", words)
+        assert _checked_said(held, ["docker", "cp", "/.", "mine:/x"], allow=[given]) == ("mount", words)
