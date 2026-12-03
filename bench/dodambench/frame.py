@@ -108,9 +108,10 @@ CANDIDATES = {
     "darwin": {"docker": ("/opt/homebrew/bin/docker", "/usr/local/bin/docker"),
                "colima": ("/opt/homebrew/bin/colima", "/usr/local/bin/colima"),
                "sysctl": ("/usr/sbin/sysctl",), "pgrep": ("/usr/bin/pgrep",), "top": ("/usr/bin/top",),
-               "ps": ("/bin/ps",)},
+               "ps": ("/bin/ps",), "getconf": ("/usr/bin/getconf",)},
     "linux": {"docker": ("/usr/bin/docker",), "colima": (), "sysctl": ("/usr/sbin/sysctl", "/sbin/sysctl"),
-              "pgrep": ("/usr/bin/pgrep",), "top": ("/usr/bin/top",), "ps": ("/usr/bin/ps", "/bin/ps")},
+              "pgrep": ("/usr/bin/pgrep",), "top": ("/usr/bin/top",), "ps": ("/usr/bin/ps", "/bin/ps"),
+              "getconf": ()},
 }
 
 
@@ -549,13 +550,9 @@ def _temporary_roots() -> list[Path]:
     """The temporary area, from fixed places and the account's own temporary folder as the system keeps it, not
     from the environment."""
     places = {"/tmp", "/private/tmp"}
-    if sys.platform == "darwin":
-        try:
-            said = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True,
-                                  timeout=10, env={})
-            mine = said.stdout.strip() if said.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):
-            mine = ""
+    if PLATFORM == "darwin":
+        said = _run("getconf", ["DARWIN_USER_TEMP_DIR"], 10)
+        mine = said.stdout.strip() if said is not None and said.returncode == 0 else ""
         if mine.startswith("/"):
             places.add(mine)
     return sorted({Path(os.path.realpath(p)) for p in places})
@@ -905,7 +902,8 @@ class _Checks:
             raise _refuse("not_own", f"{name} is not a container of this batch")
         host = sides[1] if inside[0] == sides[0] else sides[0]
         keep_dot = host.endswith("/.")
-        real = _host_path_allowed(host[:-2] if keep_dot else host, allowed())
+        # only the dot is cut: the slash stays, so that "/." is judged as the root and never as the working folder
+        real = _host_path_allowed(host[:-1] if keep_dot else host, allowed())
         written = f"{real}/." if keep_dot else str(real)
         structure["from" if host == sides[0] else "to"] = written
         # what lies in the folder of this computer, links followed, stays in the allowed folders, whichever way the
@@ -1132,8 +1130,8 @@ def _start(held: _Checks, words, allow, machine, starter, kwargs):
         raise _refuse("frame_fault", f"the frame could not keep its record of the command: {err}") from None
     kwargs = dict(kwargs)
     kwargs["env"] = tool_env()
-    program = TOOLS.get("docker") or ""
-    if not program:
+    program = tool("docker")
+    if program is None:
         raise _refuse("no_tool", "the container tool is not at its fixed place")
     return starter([program, *written], **kwargs)
 
@@ -1212,8 +1210,8 @@ def run(words, *, allow=(), machine=(), **kwargs) -> subprocess.CompletedProcess
         if structure["command"] in QUESTIONS:
             kwargs = dict(kwargs)
             kwargs["env"] = tool_env()
-            program = TOOLS.get("docker") or ""
-            if not program:
+            program = tool("docker")
+            if program is None:
                 raise _refuse("no_tool", "the container tool is not at its fixed place")
             return subprocess.run([program, *write_command(structure)], **kwargs)
     return _process_batch().run(words, allow=allow, machine=machine, **kwargs)
@@ -1276,8 +1274,8 @@ def shim(folder: str, mode: str, args: list[str]) -> int:
                                               "frame's code")
         folder_path = Path(folder)
         state = _read_state(folder_path)
-        program = TOOLS.get("docker") or ""
-        if state is None or not program:
+        program = tool("docker")
+        if state is None or program is None:
             return _shim_refuse("no_batch", "the frame's batch or the container tool is not there")
         joined = Joined(folder_path, state)
         written = joined.checked(read_command(["docker", *args]), code=False)
