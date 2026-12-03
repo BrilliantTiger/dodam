@@ -6,8 +6,10 @@
 name: site
 
 # It runs on every push and pull request, with no path filter, so that it can be a required check.
+# On the side branch of the run by machine only, never merged: not on that branch, so that its run keeps to ten jobs.
 on:
   push:
+    branches-ignore: [frame-breaks]
   pull_request:
 
 permissions:

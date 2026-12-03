@@ -2542,3 +2542,115 @@ def test_the_watch_killing_harbor_itself_as_a_sighted_process_is_recorded_as_the
     assert watch["stopped_by"] == "the watch"
     assert "already ended" not in str(err.value) and FAKE_TOKEN not in str(err.value)
     assert gone(int((tmp_path / "child.pid").read_text()))  # the runner ended what Harbor left
+
+
+
+# --- the pilot's own calls of the container tool, and the tasks it gives Harbor ------------------------------------------
+
+@pytest.fixture
+def pilot_tools(tmp_path):
+    """Stand-ins of the container tool, given to the frame through its parameter: the pilot's own calls reach them
+    at the frame's place."""
+    from dodambench import frame
+    from frame_standins import Standins
+    made = Standins(tmp_path / "standins")
+    before = frame.use_tools(**made.tools())
+    yield made
+    frame.use_tools(**before)
+
+
+LISTING = ["--filter", "label=com.docker.compose.project", "--format", '{{.ID}} {{.Label "com.docker.compose.project"}}']
+
+
+def test_the_pilot_lists_harbors_containers_and_networks_by_compose_project_with_whole_ids_only(pilot_tools):
+    pilot_tools.list_as("container", f"{'a1' * 6} web-signup__python__abc__env\nnot-an-id web-signup__go__x__env\n"
+                                     f"{'b2' * 32}\n{'c3' * 6} other__y\n")
+    containers = pilot.DockerContainers()
+    assert containers._by_project("container") == {"web-signup__python__abc__env": ["a1" * 6], "other__y": ["c3" * 6]}
+    assert pilot_tools.calls()[-1] == ["container", "ls", "-a", *LISTING]
+    assert containers.leftovers("web-signup__") == ["web-signup__python__abc__env"]
+    pilot_tools.list_as("network", f"{'d4' * 6} web-signup__python__abc__env\n")
+    assert containers._by_project("network") == {"web-signup__python__abc__env": ["d4" * 6]}
+    assert pilot_tools.calls()[-1] == ["network", "ls", *LISTING]
+
+
+def test_a_listing_the_container_tool_does_not_give_stops_the_pilot_with_what_the_tool_said(pilot_tools):
+    (pilot_tools.data / "down").write_text("")
+    with pytest.raises(pilot.PilotError) as err:
+        pilot.DockerContainers().leftovers("web-signup__")
+    assert str(err.value) == "cannot list Docker containers: Cannot connect to the Docker daemon"
+
+
+class UncheckableDocker(FakeDocker):
+    """Containers that cannot be listed once Harbor has run."""
+
+    def remove(self, prefix):
+        raise pilot.PilotError("cannot list Docker containers: down")
+
+
+def test_containers_that_could_not_be_checked_after_the_run_are_recorded_as_not_checked(tmp_path):
+    docker = UncheckableDocker()
+    try:
+        pilot.run_pilot(runner=FakeRunner(docker=docker), **pilot_args(tmp_path, docker=docker))
+    except pilot.PilotError:
+        pass  # the failed step is reported with the run's other failures
+    assert read_record(tmp_path)["containers_left"] == [
+        "could not check: PilotError: cannot list Docker containers: down"]
+
+
+def test_harbors_group_stopped_on_the_way_out_is_confirmed_gone_before_the_error_goes_on(tmp_path, monkeypatch):
+    confirmed, started = [], []
+    real_confirm = pilot._confirm_gone
+    monkeypatch.setattr(pilot, "_confirm_gone", lambda pgid: (confirmed.append(pgid), real_confirm(pgid))[1])
+
+    def failing_watch(proc):
+        started.append(proc.pid)
+        raise RuntimeError("the watch could not start")
+    env = {**os.environ, "STAND_IN_DIR": str(tmp_path), "STAND_IN_MODE": "exit"}
+    cmd = [str(make_harbor(tmp_path)), "run", "-o", str(tmp_path / "jobs"), "--job-name", "j"]
+    with pytest.raises(RuntimeError):
+        pilot.run_subprocess(cmd, env, tmp_path / "h.log", 30.0, grace=1.0, term_grace=1.0, on_start=failing_watch)
+    assert confirmed == started and len(started) == 1
+    assert started[0] not in pilot._live_groups
+
+
+def test_each_place_a_judge_could_be_given_an_environment_or_a_credential_is_named(tmp_path):
+    task = tmp_path / "t"
+    (task / "tests").mkdir(parents=True)
+    (task / "steps" / "s1" / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text(
+        '[verifier]\nenvironment_mode = "separate"\nnetwork_mode = "no-network"\nenv = { A = "1" }\n\n'
+        '[extra.inner.verifier]\nenv = { B = "1" }\n\n[[listed]]\nverifier = { env = ["C"] }\n')
+    (task / "tests" / "clean.sh").write_text("echo hi\n")
+    (task / "tests" / "extra.sh").write_text("echo $ANTHROPIC_AUTH_TOKEN\n")
+    (task / "steps" / "s1" / "tests" / "a.txt").write_text("CLAUDE_CODE_OAUTH_TOKEN")
+    trial = tmp_path / "job" / "trial"
+    (trial / "other").mkdir(parents=True)
+    (trial / "config.json").write_text(json.dumps({"agent": {"env": {"X": "1"}}, "verifier": {"env": {"D": "1"}}}))
+    (trial / "other" / "config.json").write_text("{")  # not readable as JSON: passed over
+    assert pilot.verifier_env_problems(task, tmp_path / "job") == [
+        "task.toml: the verifier has environment variables (A)",
+        "task.toml: the verifier has environment variables (B)",
+        "task.toml: the verifier has environment variables (?)",
+        "tests/extra.sh: names a credential variable",
+        "steps/s1/tests/a.txt: names a credential variable",
+        "trial/config.json: the verifier has environment variables (D)",
+    ]
+
+
+@pytest.mark.parametrize("name", ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+def test_every_credential_name_in_the_judges_files_is_named(tmp_path, name):
+    task = tmp_path / "t"
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text('[verifier]\nenvironment_mode = "separate"\nnetwork_mode = "no-network"\n')
+    (task / "tests" / "test.sh").write_text("echo " + name + "\n")
+    assert pilot.verifier_env_problems(task) == ["tests/test.sh: names a credential variable"]
+
+
+def test_the_pilot_gives_harbor_no_task_whose_judge_would_get_an_environment_or_a_credential(tmp_path, monkeypatch):
+    monkeypatch.setattr(pilot, "verifier_env_problems", lambda task_dir, job_dir=None: ["task.toml: x", "tests/y: z"])
+    runner = FakeRunner()
+    with pytest.raises(pilot.PilotError) as err:
+        pilot.run_pilot(runner=runner, **pilot_args(tmp_path))
+    assert str(err.value).startswith("refusing to run: task.toml: x; tests/y: z")
+    assert runner.calls == []

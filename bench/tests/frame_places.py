@@ -229,4 +229,66 @@ PLACES: dict[tuple[str, str], str] = {
         "removes the containers that carry the attack run's own label, a second removal beside the frame's",
     ('bench/tests/test_frame_table.py', 'test_a_folder_in_the_batchs_own_temporary_folder_may_be_named_on_a_call'):
         'the tests of the frame\'s table, whose commands reach a stand-in through the frame',
+    ('bench/tests/test_frame_kinds.py', 'test_the_attack_batch_takes_the_jobs_tools_puts_its_command_first_and_ends_with_the_run'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_the_jobs_removal_records_its_fault_by_a_fixed_word_and_removes_nothing'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', '<top>'):
+        "the frame's tests line by line: the stand-ins they write and the commands they give, which reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', '__init__'):
+        "a stand-in container tool that answers what a test of the frame sets; starts nothing",
+    ('bench/tests/test_frame_lines.py', 'test_a_batch_of_a_process_ends_it_at_a_request_to_end_unless_the_process_answers_that_itself'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_batch_whose_record_says_it_stopped_starts_nothing'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_block_of_work_takes_the_batch_already_open_or_one_of_its_own_that_ends_with_it'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_call_of_the_frame_that_does_not_end_is_bounded_by_its_seconds_or_by_the_settings'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_copy_names_one_container_of_the_batch_and_a_side_of_this_computer_in_the_allowed_folders'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_folder_in_the_batchs_own_temporary_folder_is_its_own_whatever_its_path_names'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_mark_is_read_only_from_an_answer_that_succeeded'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_question_takes_no_lock_and_opens_no_batch_unless_it_names_a_folder'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_socket_is_never_mounted_or_copied_but_may_lie_in_a_copied_folder'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_tool_that_is_not_a_program_is_not_there_and_a_call_of_it_gives_nothing'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_each_refusal_of_the_table_says_its_own_words'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_in_the_automatic_check_the_programs_container_command_refuses_every_call'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_space_is_given_back_only_on_this_computer_with_the_machine_running_and_no_container_running'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_allowed_folders_are_judged_once_for_a_command_and_on_every_command_that_names_one'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_command_on_the_path_is_refused_what_only_code_passes_and_names_its_caps'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_command_on_the_path_without_the_tool_at_its_place_says_there_is_no_batch_or_tool'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_frames_own_calls_give_the_tool_the_built_environment_and_nothing_of_the_callers'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_options_given_once_are_these_and_each_is_refused_twice'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_places_of_the_tools_are_these_for_each_platform'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_programs_of_a_batch_get_its_run_and_its_temporary_folder_and_the_command_only_when_it_has_one'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_questions_and_the_volumes_of_a_batch_pass_only_as_its_own'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_record_of_a_batch_is_written_once_whatever_becomes_of_its_folder'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_the_sensitive_names_and_the_names_never_on_the_way_are_these'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_what_the_table_has_is_read_into_this_structure'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_without_the_tool_at_its_place_a_command_is_refused_and_nothing_is_started'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_table.py', 'test_a_question_that_names_folders_of_the_container_machine_is_asked_in_a_batch'):
+        "the tests of the frame's table, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_table.py', 'test_each_refusal_of_a_folder_of_the_container_machine_says_its_own_words'):
+        "the tests of the frame's table, whose commands reach a stand-in through the frame",
 }

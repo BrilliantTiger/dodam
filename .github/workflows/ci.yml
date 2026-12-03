@@ -1,6 +1,6 @@
 # On this side branch only, never merged: the run by machine that breaks the frame one place at a time, by the rule
-# written in bench/experiments/frame_breaks.py, and runs the tests that stand for each file. Seven jobs, one part each, so that with the
-# commit check and the site check a push here starts ten jobs at most.
+# written in bench/experiments/frame_breaks.py, and runs the tests that stand for each file. Nine jobs, one part each, so that with the
+# commit check a push here starts ten jobs at most (on this branch the site check does not run).
 name: ci
 
 on:
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ["1/7", "2/7", "3/7", "4/7", "5/7", "6/7", "7/7"]
+        part: ["1/9", "2/9", "3/9", "4/9", "5/9", "6/9", "7/9", "8/9", "9/9"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +31,7 @@ jobs:
       # head this branch was made from.
       - name: Put the pull request's workflow in place
         run: |
-          git show 953f46d:.github/workflows/ci.yml > .github/workflows/ci.yml
+          git show 2965065:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"

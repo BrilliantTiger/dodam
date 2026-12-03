@@ -514,3 +514,86 @@ def test_the_settings_harbor_merges_fetch_no_image_for_its_service():
     from dodambench.task import load_task
     text = container_settings(load_task(REPO / "bench" / "tasks" / "cli-csv-json"))
     assert text.startswith("services:\n  main:\n") and "\n    pull_policy: never\n" in text, text
+
+
+
+# --- the Gemini job's batch, its removal by label, and its refusal inside an agent ----------------------------------------
+
+FIRST = "a1" * 32
+SECOND = "b2" * 32
+GEMINI_LABEL = "dodam-gemini-run=0123456789abcdef"
+
+
+def test_the_attack_batch_takes_the_jobs_tools_puts_its_command_first_and_ends_with_the_run(tools, tmp_path):
+    job = _job()
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    settings = types.SimpleNamespace(frame_root=str(frame.ROOT), frame_tools=tools.tools())
+    with job.attack_batch("attack", {"PATH": "/usr/bin:/bin", "KEEP": "1"}, repo, settings) as env:
+        run = env["DODAM_FRAME_RUN"]
+        folder = frame.ROOT / "runs" / run
+        assert env == {"PATH": f"{folder / 'bin'}:/usr/bin:/bin", "KEEP": "1", "DODAM_FRAME_RUN": run,
+                       "TMPDIR": str(folder / "tmp")}
+        assert [held.run_id for held in job._BATCH] == [run]
+        command = (folder / "bin" / "docker").read_text(encoding="utf-8")
+        for name, path in tools.tools().items():
+            assert f"{name!r}: {path!r}" in command, name
+    assert job._BATCH == []
+    assert not folder.exists()
+    with job.attack_batch("review", {"PATH": "/usr/bin"}, repo, settings) as env:
+        assert env == {"PATH": "/usr/bin"} and job._BATCH == []
+
+
+def test_the_jobs_removal_by_its_runs_label_reaches_the_tool_with_the_frames_environment_and_records_it(
+        tools, tmp_path, monkeypatch):
+    job = _job()
+    answer = tmp_path / "answer"
+    answer.mkdir()
+    tools.add_container(FIRST, {"dodam-gemini-run": "0123456789abcdef"})
+    tools.add_container(SECOND, {"dodam-gemini-run": "fedcba9876543210"})
+    monkeypatch.setenv("DOCKER_HOST", "tcp://elsewhere:2375")
+    job.remove_run_containers(GEMINI_LABEL, answer, 30, types.SimpleNamespace(frame_tools=tools.tools()))
+    assert json.loads((answer / "containers.json").read_text()) == {
+        "label": GEMINI_LABEL, "found": [FIRST], "removed": [FIRST], "fault": None}
+    assert [c["id"] for c in tools.containers()] == [SECOND]
+    assert tools.calls() == [["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={GEMINI_LABEL}"],
+                             ["rm", "--force", FIRST]]
+    assert tools.envs() == [{}, {}]
+
+
+@pytest.mark.parametrize("setup, fault", [
+    ("not_an_id", "container_listing"), ("missing_tool", "no_container_tool"), ("down", "container_tool"),
+    ("frame_fails", "internal_ValueError"),
+])
+def test_the_jobs_removal_records_its_fault_by_a_fixed_word_and_removes_nothing(tools, tmp_path, monkeypatch, setup,
+                                                                                 fault):
+    job = _job()
+    answer = tmp_path / "answer"
+    answer.mkdir()
+    tools.add_container("short", {"dodam-gemini-run": "0123456789abcdef"})
+    given = tools.tools()
+    if setup == "missing_tool":
+        given["docker"] = "/nonexistent-frame-tool/docker"
+    if setup == "down":
+        (tools.data / "down").write_text("")
+    if setup == "frame_fails":
+        def failing():
+            raise ValueError("x")
+        monkeypatch.setattr(job, "container_frame", failing)
+    job.remove_run_containers(GEMINI_LABEL, answer, 30, types.SimpleNamespace(frame_tools=given))
+    assert json.loads((answer / "containers.json").read_text()) == {
+        "label": GEMINI_LABEL, "found": [], "removed": [], "fault": fault}
+    listing = ["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={GEMINI_LABEL}"]
+    assert tools.calls() == ([listing] if setup in ("not_an_id", "down") else [])
+
+
+def test_the_job_inside_an_agent_is_refused_before_it_takes_its_lock(tmp_path, monkeypatch):
+    job = _job()
+    monkeypatch.setattr(job, "inside_agent_reasons", lambda: ["CLAUDECODE"])
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    settings = types.SimpleNamespace(frame_root=str(tmp_path / "frame-root"), frame_tools={})
+    assert job.run_job("attack", 7, settings, private) == {
+        "kind": "attack", "number": 7, "status": "refused", "verdict": "none", "reasons": ["CLAUDECODE"],
+        "private": None, "ran": False}
+    assert list(private.iterdir()) == []

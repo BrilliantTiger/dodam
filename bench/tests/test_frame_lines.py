@@ -1,0 +1,1399 @@
+"""The frame's lines, one by one: each test answers places that the run by machine broke without a test failing.
+
+The run by machine takes the frame apart one place at a time by a fixed rule (every refusal taken out, every condition
+turned round, every part of a condition and every name of a closed list taken out) and runs the frame's tests on each
+break. A break under which every test passes is a place no test holds. These tests hold those places: what each
+reading gives, the words of each refusal (so that two places that refuse with the same reason are told apart), what a
+batch does at its edges, and how the command line and the command on the path end. The frame's tools are stand-ins
+given through a parameter of the code, never through the path; a call that would not end under a break is bounded
+here, so that it fails instead of waiting."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import pwd
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from dodambench import frame
+from test_frame_table import refused, tools  # noqa: F401 - the fixture of the frame's stand-ins
+
+BENCH = Path(__file__).resolve().parents[1]
+IMAGE = "dodam-bench/python:dev"
+GIB = 2**30
+MIB = 2**20
+CAPS = ["--memory", "256m", "--memory-swap", "256m", "--pids-limit", "64"]
+ACCOUNT_HOME = pwd.getpwuid(os.getuid()).pw_dir
+FIXED_PATH = {"darwin": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+              "linux": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+NOWHERE = "/nonexistent-frame-tool"
+RUN = "a" * 32
+FIRST = "a1" * 32
+SECOND = "b2" * 32
+SWAP = "total = 8192.00M  used = 3072.50M  free = 5119.50M  (encrypted)\n"
+
+
+def _program(path: Path, body: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o700)
+    return str(path)
+
+
+def _use(tools, **given: str) -> None:
+    """The frame's stand-ins, with some of them given otherwise."""
+    frame.use_tools(**{**tools.tools(), **given})
+
+
+def _printing(path: Path, out: str, code: int = 0, sleep: float = 0) -> str:
+    """A stand-in that waits, prints what it is given and ends with the code it is given, whatever it is asked."""
+    return _program(path, f"import sys, time\ntime.sleep({sleep!r})\nsys.stdout.write({out!r})\nsys.exit({code})\n")
+
+
+def _sysctl(path: Path, pressure: str = "1\n", swap: str = SWAP, code: int = 0) -> str:
+    """A stand-in of sysctl that answers the pressure and the swap in use, each by its name."""
+    says = {"kern.memorystatus_vm_pressure_level": pressure, "vm.swapusage": swap}
+    return _program(path, f"import sys\nsys.stdout.write({says!r}.get(sys.argv[-1], ''))\nsys.exit({code})\n")
+
+
+def _bounded(call, seconds: float):
+    """Run a call in a thread of its own and give it some seconds: a call that does not end fails the test instead
+    of holding it."""
+    out: dict = {}
+
+    def body():
+        try:
+            out["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 - given back to the test below
+            out["error"] = exc
+    worker = threading.Thread(target=body, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert out, f"the call did not end within {seconds} seconds"
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def _area(prefix: str = "frame-lines-") -> Path:
+    """A folder of this test below the temporary area, whatever the environment says the temporary folder is."""
+    return Path(os.path.realpath(tempfile.mkdtemp(prefix=prefix, dir="/tmp")))
+
+
+def _dead_pid() -> int:
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    return child.pid
+
+
+def _said_of(words) -> tuple[str, str]:
+    with pytest.raises(frame.FrameRefused) as refusal:
+        frame.read_command(words)
+    return refusal.value.said["reason"], refusal.value.said["message"]
+
+
+def _refused_in(held, words, **kw) -> str | None:
+    try:
+        held.run(words, capture_output=True, text=True, **kw)
+    except frame.FrameRefused as refusal:
+        return refusal.said["reason"]
+    return None
+
+
+def _mount_said(path) -> str | None:
+    try:
+        frame.named_folder(path)
+    except frame.FrameRefused as refusal:
+        assert refusal.said["reason"] == "mount"
+        return refusal.said["message"]
+    return None
+
+
+def _frame_lines(text: str) -> list[dict]:
+    return [json.loads(line)["frame"] for line in text.splitlines() if line.startswith('{"frame"')]
+
+
+@pytest.fixture
+def handlers():
+    """The run of a command takes the signals of the process; they are given back after the test."""
+    kept = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    yield
+    for sig, handler in kept.items():
+        signal.signal(sig, handler)
+
+
+# --- the settings and the tools' places ---------------------------------------------------------------------------------
+
+def test_the_settings_and_the_path_of_the_tools_are_these():
+    assert frame.SETTINGS == {"free_disk_gib": 35, "disk_drop_gib": 10, "pressure_level": 2, "swap_used_gb": None,
+                              "fseventsd_gb": 3, "every_seconds": 120, "lock_wait_seconds": 60, "trim_seconds": 30,
+                              "retry_seconds": 1, "end_seconds": 10, "command_seconds": 60}
+    assert frame.FIXED_PATH == FIXED_PATH
+
+
+def test_the_places_of_the_tools_are_these_for_each_platform():
+    assert frame.CANDIDATES == {
+        "darwin": {"docker": ("/opt/homebrew/bin/docker", "/usr/local/bin/docker"),
+                   "colima": ("/opt/homebrew/bin/colima", "/usr/local/bin/colima"),
+                   "sysctl": ("/usr/sbin/sysctl",), "pgrep": ("/usr/bin/pgrep",), "top": ("/usr/bin/top",),
+                   "ps": ("/bin/ps",), "getconf": ("/usr/bin/getconf",)},
+        "linux": {"docker": ("/usr/bin/docker",), "colima": (), "sysctl": ("/usr/sbin/sysctl", "/sbin/sysctl"),
+                  "pgrep": ("/usr/bin/pgrep",), "top": ("/usr/bin/top",), "ps": ("/usr/bin/ps", "/bin/ps"),
+                  "getconf": ()},
+    }
+
+
+def test_the_first_place_that_holds_a_program_is_taken_and_no_place_gives_nothing(tmp_path, monkeypatch):
+    plain = tmp_path / "plain"
+    plain.write_text("")  # there, but not a program
+    first = _program(tmp_path / "first", "pass\n")
+    second = _program(tmp_path / "second", "pass\n")
+    places = {"a": (str(plain), first, second), "b": (str(plain),), "c": ()}
+    monkeypatch.setattr(frame, "CANDIDATES", {"darwin": places, "linux": places})
+    assert frame._fixed_tools() == {"a": first, "b": str(plain), "c": ""}
+
+
+def test_a_tool_that_is_not_a_program_is_not_there_and_a_call_of_it_gives_nothing(tools, tmp_path):
+    plain = tmp_path / "plain"
+    plain.write_text("print(1)\n")
+    plain.chmod(0o600)
+    _use(tools, docker=str(plain), top=f"{NOWHERE}/top")
+    assert frame.tool("docker") is None
+    assert frame.tool("top") is None
+    assert frame._run("top", ["-l", "1"]) is None
+    assert frame._said("top", ["-l", "1"]) is None
+
+
+def test_the_frames_own_calls_give_the_tool_the_built_environment_and_nothing_of_the_callers(tools, tmp_path,
+                                                                                              monkeypatch):
+    telling = _program(tmp_path / "telling", "import json, os\nprint(json.dumps(dict(os.environ)))\n")
+    _use(tools, colima=telling)
+    monkeypatch.setenv("DOCKER_HOST", "tcp://elsewhere:2375")
+    monkeypatch.setenv("FRAME_LINES_CALLER", "1")
+    env = json.loads(frame._run("colima", ["status"]).stdout)
+    # the stand-in's own Python adds LC_CTYPE when no locale is set, and macOS gives every process its text encoding
+    env.pop("LC_CTYPE", None)
+    env.pop("__CF_USER_TEXT_ENCODING", None)
+    assert env == {"HOME": ACCOUNT_HOME, "PATH": FIXED_PATH["darwin" if sys.platform == "darwin" else "linux"],
+                   "LC_ALL": "C", "TZ": "UTC0"}
+
+
+def test_a_call_of_the_frame_that_does_not_end_is_bounded_by_its_seconds_or_by_the_settings(tools, tmp_path,
+                                                                                             monkeypatch):
+    _use(tools, colima=_printing(tmp_path / "slow", "late\n", sleep=3))
+    monkeypatch.setitem(frame.SETTINGS, "command_seconds", 0.3)
+    assert frame._run("colima", ["status"]) is None  # the settings' bound
+    monkeypatch.setitem(frame.SETTINGS, "command_seconds", 30)
+    assert frame._run("colima", ["status"], seconds=0.3) is None  # the call's own bound
+
+
+def test_a_ps_that_prints_and_fails_or_prints_only_white_space_gives_no_start(tools, tmp_path):
+    _use(tools, ps=_printing(tmp_path / "failing-ps", "Thu Dec  3 10:00:00 2026\n", code=1))
+    assert frame._said("ps", ["-o", "lstart="]) is None
+    assert frame.started_at(os.getpid()) is None
+    with pytest.raises(frame.FrameRefused) as said:
+        frame.Batch().open()
+    assert said.value.said["reason"] == "reading_failed"
+    _use(tools, ps=_printing(tmp_path / "blank-ps", "  \n"))
+    assert frame.started_at(os.getpid()) is None
+    with pytest.raises(frame.FrameRefused) as said:
+        frame.Batch().open()
+    assert said.value.said["reason"] == "reading_failed"
+    _use(tools, ps=f"{NOWHERE}/ps")
+    assert frame._said("ps", ["-o", "lstart="]) is None
+
+
+# --- the process table, the ancestors, whether a record lives -----------------------------------------------------------
+
+def test_the_process_table_takes_the_lines_it_can_read_and_nothing_else(tools, tmp_path):
+    table = ("  PID  PPID STARTED\n   12     1 Thu Dec  3 10:00:00 2026\n    x     1 Thu Dec  3 10:00:01 2026\n"
+             "   13     y Thu Dec  3 10:00:02 2026\n   14     2\n")
+    _use(tools, ps=_printing(tmp_path / "ps-table", table))
+    assert frame.process_table() == {12: (1, "Thu Dec  3 10:00:00 2026")}
+    _use(tools, ps=_printing(tmp_path / "ps-unreadable", "PID PPID\nx y z\n"))
+    assert frame.process_table() is None
+    _use(tools, ps=_printing(tmp_path / "ps-failing", "", code=1))
+    assert frame.process_table() is None
+
+
+def test_the_ancestors_are_read_from_one_table_and_the_reading_ends(tools):
+    me, base = os.getpid(), 4_300_000  # numbers above any a process is given
+    assert frame._ancestors(None) == set()
+    assert frame._ancestors({me: (base, "a"), base: (base + 1, "b")}) == {base, base + 1}  # a parent not in the table
+    assert frame._ancestors({me: (base, "a"), base: (1, "b"), 1: (0, "c")}) == {base}  # the first process ends it
+    chain = {me: (base, "a"), **{base + n: (base + n + 1, "b") for n in range(100)}}
+    assert frame._ancestors(chain) == set(range(base, base + 64))  # at most 64 steps
+    cycle = {me: (base, "a"), base: (base + 1, "b"), base + 1: (base, "c")}
+    assert _bounded(lambda: frame._ancestors(cycle), 5) == {base, base + 1}
+
+
+def test_whether_a_record_lives_is_read_from_the_record_and_from_the_table_alone_when_one_is_given(tools, tmp_path):
+    me = os.getpid()
+    assert frame._alive({"pid": "x", "started": "s"}) is False
+    assert frame._alive({"pid": None, "started": "s"}) is False
+    assert frame._alive({"pid": 0, "started": "s"}, {0: (0, "s")}) is False
+    assert frame._alive({"pid": me, "started": "written"}, {me: (1, "written")}) is True
+    assert frame._alive({"pid": me, "started": "written"}, {me: (1, "other")}) is False
+    assert frame._alive({"pid": 4_300_000, "started": "s"}, {}) is False
+    _use(tools, ps=_printing(tmp_path / "ps-failing", "", code=1))
+    assert frame._alive({"pid": me, "started": None}) is False
+
+
+def test_a_record_whose_process_is_gone_is_not_inside_even_when_its_number_is_this_processs(tools):
+    assert frame._inside({"pid": os.getpid(), "started": "Thu Jan  1 00:00:00 1970"}) is False
+    assert frame._inside({"pid": os.getpid(), "started": frame.started_at(os.getpid())}) is True
+
+
+# --- the readings of this computer ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("said, value", [("512M", 512 * MIB), ("1.5G+", int(1.5 * GIB)), ("3K-", 3 * 2**10),
+                                         ("1T", 2**40), ("7B", 7), ("", None), (None, None), ("x", None)])
+def test_tops_figure_is_read_with_each_of_its_units(said, value):
+    assert frame.read_top_memory(said) == value
+
+
+def test_swap_in_use_is_read_from_sysctl_and_what_cannot_be_read_fails(tools, tmp_path):
+    _use(tools, sysctl=_sysctl(tmp_path / "s1"))
+    assert frame._read_swap_used() == int(3072.5 * MIB)
+    _use(tools, sysctl=_sysctl(tmp_path / "s2", swap="no figure here\n"))
+    with pytest.raises(frame._ReadingFailed):
+        frame._read_swap_used()
+    _use(tools, sysctl=_sysctl(tmp_path / "s3", code=1))
+    with pytest.raises(frame._ReadingFailed):
+        frame._read_swap_used()
+
+
+def test_fseventsd_is_read_by_pgrep_and_top_and_what_cannot_be_read_fails(tools, tmp_path):
+    def use(**given):
+        frame.use_tools(**{**tools.tools(), **given})
+    use(pgrep=_printing(tmp_path / "p0", "301\n\n 302 \n"),
+        top=_printing(tmp_path / "t0", "Processes: 600 total\nMEM\n120M\n\n  \n"))
+    assert frame._read_fseventsd() == 120 * MIB
+    use(pgrep=_printing(tmp_path / "p1", "", code=1))  # none runs
+    assert frame._read_fseventsd() is None
+    for name, pgrep in (("p2", _printing(tmp_path / "p2", "", code=2)), ("p3", f"{NOWHERE}/pgrep")):
+        use(pgrep=pgrep)
+        with pytest.raises(frame._ReadingFailed):
+            frame._read_fseventsd()
+    for name, out, code in (("t1", "", 1), ("t2", "", 0), ("t3", "Processes\nMEM\nx\n", 0)):
+        use(pgrep=_printing(tmp_path / f"p-{name}", "301\n"), top=_printing(tmp_path / name, out, code=code))
+        with pytest.raises(frame._ReadingFailed):
+            frame._read_fseventsd()
+
+
+def test_with_the_swap_line_set_the_reading_is_made_and_is_crossed_at_and_above_the_line(tools, tmp_path,
+                                                                                          monkeypatch):
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    _use(tools, sysctl=_sysctl(tmp_path / "s"))
+    monkeypatch.setitem(frame.SETTINGS, "swap_used_gb", 4)
+    assert frame.readings() == {"free_disk": 100 * GIB, "pressure": 1, "fseventsd": 120 * MIB,
+                                "swap_used": int(3072.5 * MIB)}
+    quiet = {"free_disk": 100 * GIB, "pressure": 1, "fseventsd": None}
+    assert frame.crossed({**quiet, "swap_used": 4 * GIB}, None) == "swap_used"
+    assert frame.crossed({**quiet, "swap_used": 4 * GIB - 1}, None) is None
+
+
+def test_a_reading_that_fails_twice_is_named_by_its_text_or_by_its_kind(tools, monkeypatch):
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    _use(tools, sysctl=f"{NOWHERE}/sysctl")
+    assert frame.readings() == {"failed": "pressure"}
+
+    def no_disk(path):
+        raise OSError()
+    monkeypatch.setattr(frame, "free_disk", no_disk)
+    assert frame.readings() == {"failed": "OSError"}
+
+
+def test_an_opening_refused_for_swap_and_a_stop_for_a_drop_of_disk_carry_their_own_words(tools, tmp_path,
+                                                                                          monkeypatch, capsys):
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 3600)
+    monkeypatch.setitem(frame.SETTINGS, "swap_used_gb", 1)
+    _use(tools, sysctl=_sysctl(tmp_path / "s"))
+    with pytest.raises(frame.FrameRefused) as said:
+        frame.Batch().open()
+    assert (said.value.said["reason"], said.value.said["message"]) == ("swap_used", "swap in use reached the line")
+    monkeypatch.setitem(frame.SETTINGS, "swap_used_gb", None)
+    with frame.Batch() as held:
+        capsys.readouterr()
+        held.stop("disk_drop", {"free_disk": 1})
+        lines = _frame_lines(capsys.readouterr().err)
+    assert lines == [{"stopped": "disk_drop", "message": "free disk fell further below the start than the line allows",
+                      "readings": {"free_disk": 1}, "run": held.run_id}]
+
+
+# --- the reading while a batch runs ----------------------------------------------------------------------------------
+
+def test_elsewhere_than_this_computer_no_reading_starts_with_a_batch(tools):
+    with frame.Batch() as held:
+        assert held._watch is None
+
+
+def test_a_running_batch_reads_again_stops_only_past_a_line_and_its_reading_ends_with_it(tools, monkeypatch):
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    real = frame.readings
+    read = []
+    monkeypatch.setattr(frame, "readings", lambda: (read.append(1), real())[1])
+    # no line crossed: it reads again and again, stops nothing, and its reading ends when the batch closes
+    stops: list = []
+    held = frame.Batch(on_stop=stops.append).open()
+    try:
+        deadline = time.monotonic() + 20
+        while len(read) < 3 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(read) >= 3 and stops == [] and held.stopped is None
+    finally:
+        held.close()
+    held._watch.join(5)
+    assert not held._watch.is_alive(), "the batch's reading went on after the batch was closed"
+    # a line crossed: it stops once, and says so to whoever runs the batch
+    held = frame.Batch(on_stop=stops.append).open()
+    try:
+        tools.pressure(2)
+        deadline = time.monotonic() + 20
+        while held.stopped is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert stops == ["pressure"] and held.stopped == "pressure"
+    finally:
+        held.close()
+
+
+def test_a_line_crossed_while_the_batch_is_closing_stops_nothing(tools, monkeypatch):
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    stops: list = []
+    held = frame.Batch(on_stop=stops.append).open()
+
+    def closing_meanwhile() -> dict:
+        held._ended.set()  # the batch is closed while the reading is made
+        return {"free_disk": 100 * GIB, "pressure": 4, "fseventsd": None}
+    monkeypatch.setattr(frame, "readings", closing_meanwhile)
+    held._watch.join(5)
+    held.close()
+    assert stops == [] and held.stopped is None and not held._watch.is_alive()
+
+
+def test_a_stop_without_whoever_runs_the_batch_says_the_stop_and_nothing_else(tools, capsys):
+    with frame.Batch() as held:
+        capsys.readouterr()
+        held.stop("pressure")
+        lines = _frame_lines(capsys.readouterr().err)
+    assert lines == [{"stopped": "pressure", "message": "memory pressure reached the line", "readings": None,
+                      "run": held.run_id}]
+
+
+READING_PROGRAM = r'''
+import json, sys
+from pathlib import Path
+from dodambench import frame
+frame.ROOT = Path(sys.argv[1])
+frame.PLATFORM = "darwin"
+frame.SETTINGS["every_seconds"] = 3600
+frame.free_disk = lambda path: 100 * 2**30
+frame.use_tools(**json.loads(sys.argv[2]))
+frame.run(["docker", "create", "dodam-bench/python:dev"], capture_output=True, check=True)
+print("made", flush=True)
+'''
+
+
+def test_a_program_whose_batch_reads_on_this_computer_ends_at_its_end(tools, tmp_path):
+    root = tmp_path / "child-root"
+    done = subprocess.run([sys.executable, "-c", READING_PROGRAM, str(root), json.dumps(tools.tools())], cwd=BENCH,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and done.stdout == "made\n", done.stderr
+    assert list((root / "runs").iterdir()) == [], "the batch was not closed at the program's end"
+
+
+# --- the closed table: its words, read and written ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("words, reason, message", [
+    (["podman", "ps"], "command", "a container command begins with the word docker"),
+    (["docker"], "command", "the frame does not pass the command (none)"),
+    (["docker", "stop", "x"], "command", "the frame does not pass the command stop x"),
+    (["docker", "image", "ls"], "command", "the frame does not pass the command image ls"),
+    (["docker", "volume"], "command", "the frame does not pass the command volume"),
+    (["docker", "-H", "tcp://x", "ps"], "daemon_option",
+     "the frame does not pass -H: the container tool talks to the container machine of this computer only, with its "
+     "own settings"),
+    (["docker", "create"], "value", "no image is named"),
+    (["docker", "create", "--rm"], "value", "no image is named"),
+    (["docker", "create", "--name"], "option", "--name has no value"),
+    (["docker", "create", "--env", "A=1", IMAGE], "option", "the frame does not pass the option --env in this form"),
+    (["docker", "create", "--user", "1000", IMAGE], "value", "the frame does not pass --user with the value '1000'"),
+    (["docker", "create", "-e", "lower=1", IMAGE], "value", "the frame does not pass -e with the value 'lower=1'"),
+    (["docker", "create", "-e", "A=1\nB=2", IMAGE], "value", "the frame does not pass -e with the value 'A=1\\nB=2'"),
+    (["docker", "create", "dodam-bench/python:latest"], "value",
+     "the frame does not pass the image with the value 'dodam-bench/python:latest'"),
+    (["docker", "inspect", "--format"], "option", "--format has no value"),
+    (["docker", "inspect", "--format", "{{json .}}", "a"], "value",
+     "the frame does not pass --format with the value '{{json .}}'"),
+    (["docker", "inspect", "--type", "container", "a"], "option", "the frame does not pass --type with inspect"),
+    (["docker", "start", "a", "b"], "value", "start is not given that many names here"),
+    (["docker", "start"], "value", "start is not given that many names here"),
+    (["docker", "cp", "a:/x"], "value", "cp is not given that many names here"),
+    (["docker", "info"], "option", "info is passed with one of its two formats only"),
+    (["docker", "info", "--format", "{{.MemTotal}}", "x"], "value", "info is not given that many names here"),
+    (["docker", "rm", "../x"], "value", "'../x' is not a name the frame passes"),
+    (["docker", "volume", "create", "a", "b"], "value", "volume create is not given that many names here"),
+    (["docker", "image", "inspect", "alpine"], "value", "the frame does not pass the image with the value 'alpine'"),
+])
+def test_each_refusal_of_the_table_says_its_own_words(words, reason, message):
+    assert _said_of(words) == (reason, message)
+
+
+@pytest.mark.parametrize("words, structure", [
+    (["docker", "rm", "--force", "--", "a", "b"], {"command": "rm", "options": [("--force", None)], "names": ["a", "b"]}),
+    (["docker", "rm", "a"], {"command": "rm", "options": [], "names": ["a"]}),
+    (["docker", "volume", "rm", "--force", "v"], {"command": "volume rm", "options": [("--force", None)], "names": ["v"]}),
+    (["docker", "volume", "rm", "v"], {"command": "volume rm", "options": [], "names": ["v"]}),
+    (["docker", "inspect", "--format", "{{.Id}}", "a"], {"command": "inspect", "options": [], "names": ["a"]}),
+    (["docker", "start", "--attach", "a"], {"command": "start", "options": [("--attach", None)], "names": ["a"]}),
+    (["docker", "info", "--format", "{{.CgroupDriver}}"], {"command": "info", "options": [("--format", "{{.CgroupDriver}}")]}),
+    (["docker", "image", "inspect", IMAGE], {"command": "image inspect", "options": [], "names": [IMAGE]}),
+    (["docker", "volume", "create", "v"], {"command": "volume create", "options": [], "names": ["v"]}),
+    (["docker", "cp", "a:/x", "/y"], {"command": "cp", "options": [], "from": "a:/x", "to": "/y"}),
+    (["docker", "create", "--rm", "--name", "n", IMAGE, "x"],
+     {"command": "create", "options": [("--rm", None), ("--name", "n")], "image": IMAGE, "args": ["x"]}),
+])
+def test_what_the_table_has_is_read_into_this_structure(words, structure):
+    assert frame.read_command(words) == structure
+
+
+@pytest.mark.parametrize("structure, words", [
+    ({"command": "inspect", "options": [], "names": ["a"]}, ["inspect", "--type", "container", "--format", "{{.Id}}", "--", "a"]),
+    ({"command": "rm", "options": [("--force", None)], "names": ["a", "b"]}, ["rm", "--force", "--", "a", "b"]),
+    ({"command": "rm", "options": [], "names": ["a"]}, ["rm", "--", "a"]),
+    ({"command": "volume rm", "options": [], "names": ["v"]}, ["volume", "rm", "--", "v"]),
+    ({"command": "volume rm", "options": [("--force", None)], "names": ["v"]}, ["volume", "rm", "--force", "--", "v"]),
+    ({"command": "start", "options": [("--attach", None)], "names": ["a"]}, ["start", "--attach", "a"]),
+    ({"command": "info", "options": [("--format", "{{.MemTotal}}")]}, ["info", "--format", "{{.MemTotal}}"]),
+    ({"command": "image inspect", "options": [], "names": [IMAGE]}, ["image", "inspect", IMAGE]),
+    ({"command": "volume create", "options": [], "names": ["v"]}, ["volume", "create", "v"]),
+    ({"command": "cp", "options": [], "from": "a:/x", "to": "/y"}, ["cp", "a:/x", "/y"]),
+    ({"command": "create", "options": [("--name", "n")], "image": IMAGE, "args": ["x"]}, ["create", "--name", "n", IMAGE, "x"]),
+])
+def test_each_command_is_written_from_its_structure_in_these_words(structure, words):
+    assert frame.write_command(structure) == words
+
+
+ONCE_VALUES = {"--name": "a", "--network": "none", "--user": "0", "--memory": "256m", "--memory-swap": "256m",
+               "--cpus": "2", "--pids-limit": "64", "--entrypoint": "/opt/judge/bin/python", "--rm": None,
+               "--detach": None, "--label": "dodam-gemini-run=0123456789abcdef",
+               "--security-opt": "seccomp=unconfined", "--cap-add": "LINUX_IMMUTABLE"}
+
+
+def test_the_options_given_once_are_these_and_each_is_refused_twice():
+    assert frame.ONCE == set(ONCE_VALUES)
+    for option, value in ONCE_VALUES.items():
+        given = [option] if value is None else [option, value]
+        assert _said_of(["docker", "create", *given, *given, IMAGE]) == (
+            "option", f"the frame does not pass {option} twice"), option
+    # two given twice: the first by its name is said
+    assert _said_of(["docker", "create", "--rm", "--name", "a", "--rm", "--name", "a", IMAGE]) == (
+        "option", "the frame does not pass --name twice")
+    # what may be given more than once
+    assert frame.read_command(["docker", "create", "-e", "A=1", "-e", "B=2", "--volume", "/a:/a", "--volume", "/b:/b",
+                               IMAGE])["options"] == [("-e", "A=1"), ("-e", "B=2"), ("--volume", "/a:/a"),
+                                                      ("--volume", "/b:/b")]
+
+
+# --- the checks of a batch ---------------------------------------------------------------------------------------------
+
+def _checked_said(held, words, **kw) -> tuple[str, str]:
+    with pytest.raises(frame.FrameRefused) as refusal:
+        held.checked(frame.read_command(words), **kw)
+    return refusal.value.said["reason"], refusal.value.said["message"]
+
+
+def test_the_command_on_the_path_is_refused_what_only_code_passes_and_names_its_caps(tools):
+    with frame.Batch() as held:
+        on_path = {"code": False}
+        assert _checked_said(held, ["docker", "create", "--security-opt", "seccomp=unconfined", *CAPS, IMAGE],
+                             **on_path) == ("option", "only the frame's code passes --security-opt with that value")
+        assert _checked_said(held, ["docker", "create", "--cap-add", "LINUX_IMMUTABLE", *CAPS, IMAGE], **on_path) == (
+            "option", "only the frame's code passes --cap-add with that value")
+        assert _checked_said(held, ["docker", "create", "--tmpfs", "/strict:strictatime", *CAPS, IMAGE], **on_path) == (
+            "option", "only the frame's code passes --tmpfs with that value")
+        cases = "/dodam-cases:rw,exec,nosuid,nodev,size=32m,mode=0711"
+        written = held.checked(frame.read_command(["docker", "create", "--tmpfs", cases, *CAPS, IMAGE]), **on_path)
+        assert written[7:] == ["--tmpfs", cases, *CAPS, "--network", "none", IMAGE]
+        prefix = "the command on the path names --memory, --memory-swap, --pids-limit on every start; this one does not name"
+        assert _checked_said(held, ["docker", "create", IMAGE], **on_path) == ("option", f"{prefix} --memory")
+        assert _checked_said(held, ["docker", "create", "--memory", "256m", IMAGE], **on_path) == (
+            "option", f"{prefix} --memory-swap")
+        assert _checked_said(held, ["docker", "create", "--memory", "256m", "--memory-swap", "256m", IMAGE],
+                             **on_path) == ("option", f"{prefix} --pids-limit")
+        assert _checked_said(held, ["docker", "create", "--memory", "256m", "--memory-swap", "512m", "--pids-limit", "64",
+                                    IMAGE], **on_path) == ("value", "on the path, a start's --memory-swap is its --memory")
+        assert _checked_said(held, ["docker", "create", "--memory", "256m", "--memory-swap", "256m", "--pids-limit",
+                                    "1025", IMAGE], **on_path) == (
+            "value", "on the path, a start's --pids-limit is at most 1024")
+        last = held.checked(frame.read_command(["docker", "create", "--memory", "256m", "--memory-swap", "256m",
+                                                "--pids-limit", "1024", IMAGE]), **on_path)
+        assert last[7:] == ["--memory", "256m", "--memory-swap", "256m", "--pids-limit", "1024", "--network", "none", IMAGE]
+        # code names what it needs, and no cap is asked of it
+        start = held.checked(frame.read_command(["docker", "create", "--security-opt", "seccomp=unconfined", IMAGE]))
+        assert start[:2] == ["create", "--label"] and start[2] == f"dodam.frame.run={held.run_id}"
+        assert start[3] == "--cidfile" and Path(start[4]).parent == held.folder / "cids"
+        assert start[5:] == ["--pull", "never", "--security-opt", "seccomp=unconfined", "--network", "none", IMAGE]
+        given = held.checked(frame.read_command(["docker", "create", "--network", "none", IMAGE]))
+        assert given[7:] == ["--network", "none", IMAGE]
+
+
+def test_the_allowed_folders_are_judged_once_for_a_command_and_on_every_command_that_names_one(tools, tmp_path,
+                                                                                                monkeypatch):
+    made_id = frame.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True, text=True,
+                        check=True).stdout.strip()
+    given = tmp_path / "given"
+    given.mkdir()
+    for n in range(3):
+        (given / f"f{n}").write_text("")
+        (given / f"link{n}").symlink_to(given / f"f{n}")
+    judged = []
+    real = frame.named_folder
+    monkeypatch.setattr(frame, "named_folder", lambda path: (judged.append(str(path)), real(path))[1])
+    assert refused(["docker", "cp", f"{given}/.", "mine:/t"], allow=[given]) is None
+    assert judged == [str(given)]
+    # a command that names no folder of this computer still has its named folders judged
+    assert refused(["docker", "start", made_id], allow=["/"]) == "mount"
+    assert refused(["docker", "info", "--format", "{{.MemTotal}}"], allow=["/"]) == "mount"
+
+
+def test_a_folder_in_the_batchs_own_temporary_folder_is_its_own_whatever_its_path_names(tools, tmp_path, monkeypatch):
+    monkeypatch.setattr(frame, "ROOT", tmp_path / "dodam-frame-x")
+    with frame.Batch() as held:
+        made_here = held.tmp / "case"
+        made_here.mkdir()
+        held.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True, check=True)
+        assert held.run(["docker", "cp", f"{made_here}/.", "mine:/t"], capture_output=True,
+                        allow=[made_here]).returncode == 0
+
+
+def test_the_questions_and_the_volumes_of_a_batch_pass_only_as_its_own(tools):
+    with frame.Batch() as held:
+        assert held.checked(frame.read_command(["docker", "info", "--format", "{{.CgroupDriver}}"])) == [
+            "info", "--format", "{{.CgroupDriver}}"]
+        assert held.checked(frame.read_command(["docker", "image", "inspect", IMAGE])) == ["image", "inspect", IMAGE]
+        assert held.run(["docker", "volume", "create", "v1"], capture_output=True).returncode == 0
+        assert held.run(["docker", "volume", "rm", "--force", "v1"], capture_output=True).returncode == 0
+        assert tools.volumes() == []
+        # a volume whose name the batch keeps but whose mark is another's, and one marked as the batch's that it did
+        # not make
+        (held.folder / "volumes" / "v2").write_text("")
+        tools.add_volume("v2", {"dodam.frame.run": "b" * 32})
+        tools.add_volume("v3", {"dodam.frame.run": held.run_id})
+        for name in ("v2", "v3"):
+            assert _checked_said(held, ["docker", "volume", "rm", name]) == ("not_own", f"{name} is not a volume of this batch")
+            assert _checked_said(held, ["docker", "create", "--volume", f"{name}:/v", IMAGE]) == (
+                "mount", f"the volume {name} was not made by this batch")
+        _use(tools, docker=f"{NOWHERE}/docker")
+        assert _checked_said(held, ["docker", "volume", "create", "v4"]) == (
+            "not_own", "a volume named v4 is there already, or the tool did not answer")
+        assert not (held.folder / "volumes" / "v4").exists()
+
+
+# --- the folders of this computer ----------------------------------------------------------------------------------------
+
+def test_the_sensitive_names_and_the_names_never_on_the_way_are_these():
+    assert frame.SENSITIVE == (".dodam", ".dodam-desk", ".ssh", ".gnupg", ".aws", ".config", ".docker", ".colima",
+                               ".claude", ".codex", ".gemini", ".orca", ".kube", ".netrc", "Library", ".git-credentials")
+    assert frame.NEVER_ON_THE_WAY == ("dodam-frame", "dodam-gemini", "claude-", "git-credentials", ".dodam",
+                                      ".dodam-desk", ".ssh", ".gnupg", ".aws", ".config", ".docker", ".colima", ".claude",
+                                      ".codex", ".gemini", ".orca", ".kube", ".netrc", ".git-credentials")
+
+
+def test_each_refusal_of_a_named_folder_says_its_own_words(tools, tmp_path, monkeypatch):
+    area = _area()
+    try:
+        plain = area / "plain"
+        plain.write_text("")
+        assert _mount_said(plain) == f"{plain} is not a folder of this account"
+        assert _mount_said(area / "missing") == f"{area / 'missing'} is not a folder of this account"
+        for name in ("git-credentials-x", "dodam-gemini-1"):
+            (area / name).mkdir()
+            assert _mount_said(area / name) == f"{area / name} lies in a folder of another run, job or session, or a sensitive one"
+        (area / "Library-x").mkdir()
+        assert _mount_said(area / "Library-x") is None
+        # the home folder, a folder above it and a sensitive folder, with a home of the test's own
+        fake = area / "home"
+        (fake / "Library" / "x").mkdir(parents=True)
+        (fake / "work").mkdir()
+        monkeypatch.setattr(frame, "home", lambda: fake)
+        for named in (fake, area, fake / "Library" / "x"):
+            assert _mount_said(named) == f"{named} is the home folder, above it, or a sensitive folder"
+        assert _mount_said(fake / "work") is None  # below the temporary area
+        # neither below the temporary area nor in a work tree: a .git above the home folder makes no work tree
+        monkeypatch.setattr(frame, "_temporary_roots", lambda: [])
+        assert _mount_said(fake / "work") == f"{fake / 'work'} is neither inside a work tree nor below the temporary area"
+        (area / ".git").mkdir()  # a work tree that holds the home folder is none
+        assert _mount_said(fake / "work") == f"{fake / 'work'} is neither inside a work tree nor below the temporary area"
+        (area / "tree" / ".git").mkdir(parents=True)
+        (area / "tree" / "in").mkdir()
+        assert _mount_said(area / "tree" / "in") is None  # in a work tree that holds no home folder
+        monkeypatch.setattr(frame, "_temporary_roots", lambda: [area / "tree"])
+        assert _mount_said(area / "tree") == f"{area / 'tree'} is the temporary area itself"
+        # a folder of another account
+        monkeypatch.setattr(frame.os, "getuid", lambda: os.stat(area).st_uid + 1)
+        assert _mount_said(area / "tree") == f"{area / 'tree'} is not a folder of this account"
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+
+
+def test_a_folder_below_var_tmp_is_refused_by_its_own_words(tools):
+    below = Path(os.path.realpath(tempfile.mkdtemp(prefix="frame-lines-", dir="/var/tmp")))
+    try:
+        assert _mount_said(below) == f"{below} lies below /var/tmp"
+    finally:
+        shutil.rmtree(below, ignore_errors=True)
+
+
+def test_a_socket_is_never_mounted_or_copied_but_may_lie_in_a_copied_folder(tools):
+    area = _area("fl-")
+    try:
+        held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held.bind(str(area / "s"))
+        try:
+            with pytest.raises(frame.FrameRefused) as said:
+                frame._host_path_allowed(str(area / "s"), [area])
+            assert said.value.said == {"refused": True, "reason": "mount", "message": f"{area / 's'} is a socket"}
+            assert frame._host_path_allowed(str(area), [area]) == area
+            frame.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True, check=True)
+            assert refused(["docker", "cp", f"{area}/.", "mine:/t"], allow=[area]) is None
+        finally:
+            held.close()
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+
+
+def test_a_copy_names_one_container_of_the_batch_and_a_side_of_this_computer_in_the_allowed_folders(tools, tmp_path,
+                                                                                                    monkeypatch):
+    frame.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True, check=True)
+    frame.run(["docker", "create", "--name", "also", IMAGE], capture_output=True, check=True)
+    given = tmp_path / "given"
+    (given / "in").mkdir(parents=True)
+    words = ("value", "a copy goes between this computer and one container of this batch")
+    with frame.batch() as held:
+        assert _checked_said(held, ["docker", "cp", "mine:/x", "also:/y"]) == words
+        assert _checked_said(held, ["docker", "cp", f"{given}/a", f"{given}/b"], allow=[given]) == words
+        assert _checked_said(held, ["docker", "cp", "mine:x", str(given)], allow=[given]) == (
+            "value", "the path in the container, 'x', is not absolute")
+        assert _checked_said(held, ["docker", "cp", "other:/x", str(given)], allow=[given]) == (
+            "not_own", "other is not a container of this batch")
+        # a path of this computer is read from the working folder only when it is relative
+        monkeypatch.chdir(given)
+        assert refused(["docker", "cp", "mine:/x", "in"], allow=[given]) is None
+        assert tools.calls()[-1][-2:] == ["mine:/x", os.path.realpath(given / "in")]
+        # the root of this computer, with or without the dot that copies what a folder holds, is in no allowed folder
+        assert refused(["docker", "cp", "mine:/x", "/."], allow=[given]) == "mount"
+        assert refused(["docker", "cp", "/.", "mine:/x"], allow=[given]) == "mount"
+        assert refused(["docker", "cp", "mine:/x", "/"], allow=[given]) == "mount"
+        # a link below a copied folder that leads out of the allowed folders
+        (given / "in" / "out").symlink_to(ACCOUNT_HOME)
+        assert refused(["docker", "cp", f"{given}/.", "mine:/x"], allow=[given]) == "mount"
+
+
+def test_the_record_of_a_batch_is_written_once_whatever_becomes_of_its_folder(tools):
+    with frame.Batch() as held:
+        held.run(["docker", "create", IMAGE], capture_output=True, check=True)
+        os.chmod(held.folder, 0o500)  # a program of the batch, as the same account, takes writes away
+        try:
+            assert held.run(["docker", "create", "--name", "b", IMAGE], capture_output=True).returncode in (0, 125)
+        except frame.FrameRefused as refusal:
+            raise AssertionError(f"a second start was refused: {refusal.said}") from None
+        finally:
+            os.chmod(held.folder, 0o700)
+
+
+
+# --- the records of batches, and what earlier batches left ---------------------------------------------------------------
+
+def _record(root: Path, run: str, state) -> Path:
+    folder = root / "runs" / run
+    folder.mkdir(parents=True)
+    if state is not None:
+        (folder / "state.json").write_text(state if isinstance(state, str) else json.dumps(state), encoding="utf-8")
+    return folder
+
+
+def _age(folder: Path, seconds: float) -> None:
+    then = time.time() - seconds
+    os.utime(folder, (then, then))
+
+
+def test_a_record_that_cannot_be_read_or_is_not_an_object_is_none(tmp_path):
+    for n, text in enumerate(("{", "[1]", '"x"')):
+        assert frame._read_state(_record(tmp_path, f"{n:032x}", text)) is None
+    assert frame._read_state(_record(tmp_path, "f" * 32, None)) is None
+    folder = _record(tmp_path, "e" * 32, None)
+    (folder / "state.json").mkdir()
+    assert frame._read_state(folder) is None
+    assert frame._read_state(_record(tmp_path, "d" * 32, {"a": 1})) == {"a": 1}
+
+
+def test_what_earlier_batches_left_is_cleaned_only_when_their_process_is_gone(tools, tmp_path, capsys):
+    root = tmp_path / "root"
+    me = os.getpid()
+    young = _record(root, "1" * 32, "[1]")
+    _age(young, 3500)
+    old = _record(root, "2" * 32, "[1]")
+    _age(old, 3700)
+    old_unread = _record(root, "3" * 32, None)
+    _age(old_unread, 3700)
+    not_a_run = _record(root, "g" * 32, None)
+    _age(not_a_run, 3700)
+    live = _record(root, "4" * 32, {"pid": me, "started": frame.started_at(me)})
+    dead = _record(root, "5" * 32, {"pid": _dead_pid(), "started": "Thu Jan  1 00:00:00 1970"})
+    own = _record(root, "6" * 32, {"pid": _dead_pid(), "started": "Thu Jan  1 00:00:00 1970"})
+    capsys.readouterr()
+    frame.clean_earlier(root, own="6" * 32)
+    assert sorted(p.name for p in (root / "runs").iterdir()) == ["1" * 32, "4" * 32, "6" * 32, "g" * 32]
+    assert _frame_lines(capsys.readouterr().err) == [{"cleaned": "5" * 32}]
+
+
+COLLECT_DOCKER = r'''
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+said = json.load(open(os.path.join(here, "answers.json"), encoding="utf-8"))
+args = sys.argv[1:]
+with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\n")
+key = " ".join(args[:2]) if args[:1] == ["volume"] else args[0]
+if key in ("inspect", "volume inspect"):
+    label = said.get(key, {}).get(args[-1])
+    if label is None:
+        sys.exit(1)
+    if isinstance(label, list):  # an answer with its code
+        sys.stdout.write(label[1])
+        sys.exit(label[0])
+    print(label)
+    sys.exit(0)
+code, out = said.get(key, [0, ""])
+sys.stdout.write(out)
+sys.exit(code)
+'''
+
+
+class _Answering:
+    """A container tool that answers what a test sets, command by command, and keeps what it was asked."""
+
+    def __init__(self, folder: Path, answers: dict):
+        self.folder = folder
+        folder.mkdir(parents=True)
+        (folder / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+        self.path = _program(folder / "docker", COLLECT_DOCKER)
+
+    def calls(self) -> list[list[str]]:
+        place = self.folder / "calls.jsonl"
+        return [json.loads(line) for line in place.read_text().splitlines()] if place.exists() else []
+
+
+def _run_folder(tmp_path: Path, cids=(), volumes=(), made=False) -> Path:
+    folder = tmp_path / "run"
+    for name in ("cids", "volumes"):
+        (folder / name).mkdir(parents=True)
+    for n, ident in enumerate(cids):
+        (folder / "cids" / f"c{n}").write_text(ident + "\n")
+    for name in volumes:
+        (folder / "volumes" / name).write_text("")
+    (folder / "state.json").write_text(json.dumps({"made": made}))
+    return folder
+
+
+def test_a_batch_is_collected_by_the_ids_it_holds_and_lists_and_only_those_that_carry_its_mark(tools, tmp_path):
+    folder = _run_folder(tmp_path, cids=[FIRST, "short"], volumes=["v1", "v2"])
+    tool = _Answering(tmp_path / "tool", {"ps": [0, f"{SECOND}\nnot-an-id\n"],
+                                          "inspect": {FIRST: RUN, SECOND: "c" * 32, "short": RUN},
+                                          "volume inspect": {"v1": RUN, "v2": "c" * 32}})
+    _use(tools, docker=tool.path)
+    assert frame.collect(folder, RUN) is True
+    calls = tool.calls()
+    assert calls[0] == ["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label=dodam.frame.run={RUN}"]
+    assert [c[-1] for c in calls if c[:1] == ["inspect"]] == [FIRST, SECOND]
+    assert [c for c in calls if c[:1] == ["rm"]] == [["rm", "--force", "--", FIRST]]
+    assert [c for c in calls if c[:2] == ["volume", "rm"]] == [["volume", "rm", "--force", "--", "v1"]]
+
+
+@pytest.mark.parametrize("answers, whole", [
+    ({"inspect": {FIRST: RUN}, "rm": [1, ""]}, False),
+    ({"inspect": {FIRST: RUN}, "volume inspect": {"v1": RUN}, "volume rm": [1, ""]}, False),
+    ({"inspect": {FIRST: RUN}, "volume inspect": {"v1": RUN}}, True),
+])
+def test_a_removal_that_fails_leaves_the_batch_not_whole(tools, tmp_path, answers, whole):
+    folder = _run_folder(tmp_path, cids=[FIRST], volumes=["v1"])
+    _use(tools, docker=_Answering(tmp_path / "tool", answers).path)
+    assert frame.collect(folder, RUN) is whole
+
+
+def test_a_tool_that_does_not_answer_the_listing_leaves_the_batch_and_says_so(tools, tmp_path, capsys):
+    folder = _run_folder(tmp_path, made=True)
+    tool = _Answering(tmp_path / "tool", {"ps": [1, ""]})
+    _use(tools, docker=tool.path)
+    capsys.readouterr()
+    assert frame.collect(folder, RUN) is False
+    assert _frame_lines(capsys.readouterr().err) == [{"collect": "the container tool did not answer", "run": RUN}]
+    assert [c[:1] for c in tool.calls()] == [["ps"]]
+
+
+def test_a_batch_that_named_and_made_nothing_asks_the_tool_nothing(tools, tmp_path):
+    folder = _run_folder(tmp_path)
+    tool = _Answering(tmp_path / "tool", {})
+    _use(tools, docker=tool.path)
+    assert frame.collect(folder, RUN) is True
+    assert tool.calls() == []
+
+
+def test_a_mark_is_read_only_from_an_answer_that_succeeded(tools, tmp_path):
+    for given in (_printing(tmp_path / "failing", RUN + "\n", code=1), f"{NOWHERE}/docker"):
+        _use(tools, docker=given)
+        assert frame._label_of("x") is None
+        assert frame._volume_label_of("x") is None
+    _use(tools)
+    held = frame.Batch().open()
+    try:
+        held.run_id = RUN  # what the failing tool prints is this batch's mark
+        _use(tools, docker=_printing(tmp_path / "failing", RUN + "\n", code=1))
+        (held.folder / "volumes" / "v").write_text("")
+        for words in (["docker", "start", "x"], ["docker", "rm", "--force", "x"], ["docker", "inspect", "x"]):
+            assert _checked_said(held, words) == ("not_own", "x is not a container of this batch"), words
+        assert _checked_said(held, ["docker", "volume", "rm", "v"]) == ("not_own", "v is not a volume of this batch")
+    finally:
+        _use(tools)
+        (held.folder / "volumes" / "v").unlink()
+        held.close()
+
+
+def test_a_batch_removes_nothing_whose_mark_comes_from_an_answer_that_failed(tools, tmp_path):
+    folder = _run_folder(tmp_path, cids=[FIRST], volumes=["v1"])
+    tool = _Answering(tmp_path / "tool", {"inspect": {FIRST: [1, RUN + "\n"]}, "volume inspect": {"v1": [1, RUN + "\n"]}})
+    _use(tools, docker=tool.path)
+    assert frame.collect(folder, RUN) is True
+    assert [c[:2] for c in tool.calls()] == [["ps", "--all"], ["inspect", "--type"], ["volume", "inspect"]]
+
+
+# --- ending a group of programs ----------------------------------------------------------------------------------------
+
+GROUP = 4_300_000
+
+
+def _groups(monkeypatch, *, exists: bool, group: bool, start: str | None, ends_on: int | None,
+            refuses: int | None = None) -> list[tuple[int, int]]:
+    """The signals sent to groups, by a spy; a group ends when it is sent the signal named, and refuses one named."""
+    sent: list[tuple[int, int]] = []
+
+    def killpg(pgid: int, sig: int) -> None:
+        if sig == 0:
+            if ends_on is not None and ends_on in [s for _, s in sent]:
+                raise ProcessLookupError
+            return
+        sent.append((pgid, sig))
+        if sig == refuses:
+            raise PermissionError
+    monkeypatch.setattr(frame.os, "killpg", killpg)
+    monkeypatch.setattr(frame, "_exists", lambda pid: exists)
+    monkeypatch.setattr(frame, "_group_exists", lambda pgid: group)
+    monkeypatch.setattr(frame, "started_at", lambda pid: start)
+    return sent
+
+
+@pytest.mark.parametrize("pgid, started, gone", [(None, "s", False), (0, "s", False), (1, "s", False),
+                                                 (GROUP, None, False)])
+def test_no_group_is_signalled_without_a_number_above_one_and_a_start_or_a_reaped_leader(monkeypatch, pgid, started,
+                                                                                          gone):
+    sent = _groups(monkeypatch, exists=True, group=True, start="s", ends_on=signal.SIGTERM)
+    frame.end_group(pgid, started, grace=0.1, leader_gone=gone)
+    assert sent == []
+
+
+@pytest.mark.parametrize("exists, group, start, gone, sent_signals", [
+    (False, False, None, True, []),                       # the leader reaped and its group gone
+    (False, True, None, True, [signal.SIGTERM]),          # the leader reaped and its group there
+    (True, True, "other", False, []),                     # a live leader of another start
+    (True, True, "s", False, [signal.SIGTERM]),           # the leader as recorded
+    (False, False, "s", False, []),                       # neither the leader nor its group
+    (False, True, "s", False, [signal.SIGTERM]),          # the leader gone and its group there
+])
+def test_a_group_is_asked_to_end_only_when_it_is_confirmed_as_the_one_recorded(monkeypatch, exists, group, start, gone,
+                                                                                sent_signals):
+    sent = _groups(monkeypatch, exists=exists, group=group, start=start, ends_on=signal.SIGTERM)
+    frame.end_group(GROUP, "s", grace=0.1, leader_gone=gone)
+    assert sent == [(GROUP, s) for s in sent_signals]
+
+
+def test_a_group_that_does_not_end_when_asked_is_made_to_after_the_grace_of_the_settings(monkeypatch):
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 0.1)
+    sent = _groups(monkeypatch, exists=True, group=True, start="s", ends_on=signal.SIGKILL)
+    began = time.monotonic()
+    frame.end_group(GROUP, "s")
+    assert sent == [(GROUP, signal.SIGTERM), (GROUP, signal.SIGKILL)]
+    assert time.monotonic() - began < 2
+
+
+def test_a_group_that_cannot_be_signalled_is_left(monkeypatch):
+    sent = _groups(monkeypatch, exists=True, group=True, start="s", ends_on=None, refuses=signal.SIGTERM)
+    frame.end_group(GROUP, "s", grace=0.1)
+    assert sent == [(GROUP, signal.SIGTERM)]
+
+
+# --- giving space back ------------------------------------------------------------------------------------------------
+
+def test_space_is_given_back_only_on_this_computer_with_the_machine_running_and_no_container_running(tools, tmp_path,
+                                                                                                     monkeypatch, capsys):
+    frame.give_space_back()  # elsewhere than this computer
+    assert tools.machine_calls() == [] and tools.calls() == []
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    (tools.data / "machine-running").unlink()
+    frame.give_space_back()
+    assert tools.machine_calls() == [["status"]] and tools.calls() == []
+    (tools.data / "machine-running").write_text("")
+    tools.add_container(FIRST, {}, running=True)
+    frame.give_space_back()
+    assert tools.machine_calls() == [["status"], ["status"]] and tools.calls() == [["ps", "--quiet"]]
+    (tools.data / "containers.json").write_text("[]")
+    capsys.readouterr()
+    frame.give_space_back()
+    assert tools.machine_calls()[2:] == [["status"], ["ssh", "--", "sudo", "fstrim", "-a"]]
+    assert _frame_lines(capsys.readouterr().err) == []
+    (tools.data / "down").write_text("")  # the container tool does not answer
+    frame.give_space_back()
+    assert tools.machine_calls()[4:] == [["status"]]
+    (tools.data / "down").unlink()
+    _use(tools, colima=_program(tmp_path / "colima", "import sys\nsys.exit(sys.argv[1] != 'status')\n"))
+    frame.give_space_back()
+    assert _frame_lines(capsys.readouterr().err) == [{"trim": "the container machine's disk was not trimmed"}]
+
+
+def test_a_batch_that_made_a_container_by_another_way_gives_space_back_at_its_end(tools, monkeypatch):
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 3600)
+    with frame.Batch():
+        pass
+    assert tools.machine_calls() == []
+    with frame.Batch() as held:
+        held.made()
+        assert frame._read_state(held.folder)["made"] is True
+        assert frame._read_state(held.folder)["by_other_way"] is True
+    assert tools.machine_calls() == [["status"], ["ssh", "--", "sudo", "fstrim", "-a"]]
+
+
+# --- a batch's edges ----------------------------------------------------------------------------------------------------
+
+def test_the_programs_of_a_batch_get_its_run_and_its_temporary_folder_and_the_command_only_when_it_has_one(tools,
+                                                                                                         monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    with frame.Batch() as held:
+        assert not (held.folder / "bin" / "docker").exists()
+        assert held.env() == {"DODAM_FRAME_RUN": held.run_id, "TMPDIR": str(held.tmp)}
+    with frame.Batch(shim=True) as held:
+        assert held.env() == {"DODAM_FRAME_RUN": held.run_id, "TMPDIR": str(held.tmp),
+                              "PATH": f"{held.folder / 'bin'}:/usr/bin:/bin"}
+        assert (held.folder / "bin" / "docker").read_text().endswith(f"sys.exit(frame.shim({str(held.folder)!r}, 'check', sys.argv[1:]))\n")
+    with frame.Batch(shim="refuse") as held:
+        assert (held.folder / "bin" / "docker").read_text().endswith(f"sys.exit(frame.shim({str(held.folder)!r}, 'refuse', sys.argv[1:]))\n")
+
+
+def test_closing_a_batch_that_never_opened_removes_nothing(tools, tmp_path, monkeypatch):
+    here = tmp_path / "here"
+    here.mkdir()
+    (here / "marker").write_text("")
+    monkeypatch.chdir(here)
+    frame.Batch().close()
+    assert sorted(p.name for p in here.iterdir()) == ["marker"]
+
+
+def test_what_cannot_be_removed_in_a_batchs_folder_does_not_keep_its_end_from_letting_the_lock_go(tools):
+    held = frame.Batch().open()
+    stuck = held.tmp / "kept"
+    (stuck / "in").mkdir(parents=True)
+    stuck.chmod(0o500)
+    try:
+        held.close()
+        with frame.Batch():
+            pass
+    finally:
+        stuck.chmod(0o700)
+
+
+def test_the_frames_state_folder_is_made_by_it_and_is_this_users_alone(tools, tmp_path, monkeypatch):
+    def unsafe(root) -> str:
+        monkeypatch.setattr(frame, "ROOT", root)
+        with pytest.raises(frame.FrameRefused) as said:
+            frame._safe_root()
+        assert said.value.said["reason"] == "root_unsafe"
+        return said.value.said["message"]
+    unsafe_words = "is a link, not a folder, not this user's, or open to others"
+    assert unsafe(tmp_path / "no" / "root").startswith("the frame's state folder cannot be made: ")
+    (tmp_path / "file").write_text("")
+    assert unsafe(tmp_path / "file") == f"the frame's state folder {tmp_path / 'file'} {unsafe_words}"
+    (tmp_path / "real").mkdir(mode=0o700)
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    assert unsafe(tmp_path / "link") == f"the frame's state folder {tmp_path / 'link'} {unsafe_words}"
+    (tmp_path / "open").mkdir()
+    (tmp_path / "open").chmod(0o750)
+    assert unsafe(tmp_path / "open") == f"the frame's state folder {tmp_path / 'open'} {unsafe_words}"
+    real_getuid = os.getuid
+    monkeypatch.setattr(frame.os, "getuid", lambda: real_getuid() + 1)
+    assert unsafe(tmp_path / "real") == f"the frame's state folder {tmp_path / 'real'} {unsafe_words}"
+    monkeypatch.setattr(frame.os, "getuid", real_getuid)
+    monkeypatch.setattr(frame, "ROOT", tmp_path / "made")
+    assert frame._safe_root() == tmp_path / "made"
+    assert stat_mode(tmp_path / "made") == 0o700 and stat_mode(tmp_path / "made" / "runs") == 0o700
+
+
+def stat_mode(path: Path) -> int:
+    return os.stat(path).st_mode & 0o777
+
+
+def test_the_frame_run_this_process_is_inside_lends_its_temporary_folder_from_the_frames_own_place(tools, tmp_path,
+                                                                                                  monkeypatch):
+    root = tmp_path / "dodam-frame-own"
+    monkeypatch.setattr(frame, "default_root", lambda: root)
+    folder = _record(root, RUN, {"pid": os.getpid(), "started": frame.started_at(os.getpid())})
+    (folder / "tmp").mkdir()
+    monkeypatch.setenv("DODAM_FRAME_RUN", RUN)
+    assert frame._outer_temporary() == [Path(os.path.realpath(folder / "tmp"))]
+    monkeypatch.setenv("DODAM_FRAME_RUN", RUN + "0")
+    assert frame._outer_temporary() == []
+    monkeypatch.setenv("DODAM_FRAME_RUN", RUN)
+    (folder / "state.json").write_text(json.dumps({"pid": os.getpid(), "started": "Thu Jan  1 00:00:00 1970"}))
+    assert frame._outer_temporary() == []
+    (folder / "state.json").unlink()
+    assert frame._outer_temporary() == []
+
+
+# --- the batch of a process, the questions, a block of work ------------------------------------------------------------
+
+def test_without_the_tool_at_its_place_a_command_is_refused_and_nothing_is_started(tools, tmp_path):
+    plain = tmp_path / "plain"
+    plain.write_text("")
+    for missing in ("", f"{NOWHERE}/docker", str(plain)):
+        _use(tools, docker=missing)
+        assert refused(["docker", "info", "--format", "{{.MemTotal}}"]) == "no_tool", missing
+        assert refused(["docker", "create", IMAGE]) == "no_tool", missing
+        frame.close()
+
+
+def test_a_question_takes_no_lock_and_opens_no_batch_unless_it_names_a_folder(tools, tmp_path):
+    assert frame.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode == 0
+    assert frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True).returncode == 0
+    assert frame.current() is None and not (frame.ROOT / "lock").exists()
+    given = tmp_path / "given"
+    given.mkdir()
+    frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, allow=[given])
+    assert isinstance(frame.current(), frame.Batch) and (frame.ROOT / "lock").exists()
+
+
+def test_a_batch_whose_record_says_it_stopped_starts_nothing(tools):
+    with frame.Batch() as held:
+        state = frame._read_state(held.folder)
+        state["stopped"] = "fseventsd"
+        frame._write_state(held.folder, state)
+        with pytest.raises(frame.FrameStopped) as said:
+            held.run(["docker", "create", IMAGE], capture_output=True)
+        assert said.value.said == {"refused": True, "reason": "fseventsd",
+                                   "message": "fseventsd holds more memory than the line"}
+
+
+def test_a_block_of_work_takes_the_batch_already_open_or_one_of_its_own_that_ends_with_it(tools, monkeypatch):
+    with frame.batch() as first:
+        assert frame.current() is first
+        with frame.batch() as inner:
+            assert inner is first
+        assert frame.current() is first
+    assert frame.current() is None and first._closed
+    with frame.batch() as second:
+        frame.close()  # the block's batch ended inside it, and the process opened another
+        frame.run(["docker", "create", IMAGE], capture_output=True, check=True)
+        other = frame.current()
+        assert other is not second
+    assert frame.current() is other and not other._closed
+    frame.close()
+    with frame.Batch() as held:
+        monkeypatch.setenv("DODAM_FRAME_RUN", held.run_id)
+        with frame.batch() as joined:
+            assert isinstance(joined, frame.Joined) and joined.run_id == held.run_id
+        assert frame.current() is None
+
+
+def test_a_batch_of_a_process_ends_it_at_a_request_to_end_unless_the_process_answers_that_itself(tools, handlers):
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _bounded(lambda: frame.run(["docker", "create", IMAGE], capture_output=True, check=True), 30)  # not the main thread
+    assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+    frame.close()
+    frame.run(["docker", "create", IMAGE], capture_output=True, check=True)
+    assert signal.getsignal(signal.SIGTERM) == frame._on_term
+    frame.close()
+
+    def own(signum, frame_):
+        pass
+    signal.signal(signal.SIGTERM, own)
+    frame.run(["docker", "create", IMAGE], capture_output=True, check=True)
+    assert signal.getsignal(signal.SIGTERM) == own
+    with pytest.raises(SystemExit) as ended:
+        frame._on_term(signal.SIGTERM, None)
+    assert ended.value.code == 143
+
+
+ENDED_PROGRAM = r'''
+import json, sys, time
+from pathlib import Path
+from dodambench import frame
+frame.ROOT = Path(sys.argv[1])
+frame.PLATFORM = "linux"
+frame.use_tools(**json.loads(sys.argv[2]))
+frame.run(["docker", "create", "dodam-bench/python:dev"], capture_output=True, check=True)
+print("made", flush=True)
+time.sleep(60)
+'''
+
+
+def test_a_program_asked_to_end_ends_its_batch_with_it(tools, tmp_path):
+    root = tmp_path / "child-root"
+    child = subprocess.Popen([sys.executable, "-c", ENDED_PROGRAM, str(root), json.dumps(tools.tools())], cwd=BENCH,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline() == "made\n"
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(30) == 143
+    finally:
+        child.kill()
+        child.wait()
+    assert list((root / "runs").iterdir()) == []
+    assert tools.containers() == []
+
+
+def test_the_command_on_the_path_without_the_tool_at_its_place_says_there_is_no_batch_or_tool(tools):
+    _use(tools, docker=f"{NOWHERE}/docker")
+    with frame.Batch(shim=True) as held:
+        done = subprocess.run([str(held.folder / "bin" / "docker"), "info", "--format", "{{.MemTotal}}"],
+                              capture_output=True, text=True, timeout=60)
+    assert done.returncode == 2
+    assert json.loads(done.stderr.strip().splitlines()[-1]) == {
+        "refused": True, "reason": "no_batch", "message": "the frame's batch or the container tool is not there"}
+
+
+# --- the frame's diagnostic line ---------------------------------------------------------------------------------------
+
+def test_a_diagnostic_line_is_written_out_when_it_is_said_whatever_stream_holds_the_place_of_stderr(monkeypatch):
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(io.BufferedWriter(raw, buffer_size=1 << 16), encoding="utf-8")
+    monkeypatch.setattr(sys, "stderr", stream)
+    frame._say({"a": 1})
+    assert raw.getvalue() == b'{"frame": {"a": 1}}\n'
+    stream.close()
+    frame._say({"b": 2})  # a closed stream: nothing raised
+
+
+# --- the account's temporary folder -------------------------------------------------------------------------------------
+
+def test_the_accounts_temporary_folder_is_asked_of_the_tool_at_its_fixed_place_on_this_computer_only(tools, tmp_path,
+                                                                                                    monkeypatch):
+    base = sorted({Path(os.path.realpath("/tmp")), Path(os.path.realpath("/private/tmp"))})
+    mine = _area("getconf-")
+    try:
+        monkeypatch.setattr(frame, "PLATFORM", "darwin")
+        _use(tools, getconf=_printing(tmp_path / "getconf", f"{mine}/\n"))
+        assert frame._temporary_roots() == sorted({*base, mine})
+        assert _mount_said(mine) == f"{mine} is the temporary area itself"
+        for name, out, code in (("failing", f"{mine}\n", 1), ("relative", "relative/x\n", 0)):
+            _use(tools, getconf=_printing(tmp_path / name, out, code=code))
+            assert frame._temporary_roots() == base, name
+        _use(tools, getconf=f"{NOWHERE}/getconf")
+        assert frame._temporary_roots() == base
+        asked = tmp_path / "asked"
+        _use(tools, getconf=_program(tmp_path / "telling", f"open({str(asked)!r}, 'w').write('1')\nprint({str(mine)!r})\n"))
+        assert frame._temporary_roots() == sorted({*base, mine}) and asked.exists()
+        asked.unlink()
+        monkeypatch.setattr(frame, "PLATFORM", "linux")
+        assert frame._temporary_roots() == base and not asked.exists()
+    finally:
+        shutil.rmtree(mine, ignore_errors=True)
+
+
+
+# --- the command: a program in a batch of its own ----------------------------------------------------------------------
+
+def _python(code: str, *args: str) -> list[str]:
+    return [sys.executable, "-c", code, *args]
+
+
+def test_the_command_gives_back_the_programs_code_or_the_signal_that_ended_it(tools, handlers, capsys):
+    assert frame.run_command(_python("import sys; sys.exit(7)"), []) == 7
+    assert frame.run_command(_python("import os, signal; os.kill(os.getpid(), signal.SIGKILL)"), []) == 137
+    capsys.readouterr()
+    assert frame.run_command([f"{NOWHERE}/program"], []) == 2
+    said = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert (said["refused"], said["reason"]) == (True, "command")
+    assert list((frame.ROOT / "runs").iterdir()) == []
+
+
+def test_the_command_says_why_its_batch_did_not_open(tools, handlers, tmp_path, monkeypatch, capsys):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setattr(frame, "ROOT", tmp_path / "file")
+    capsys.readouterr()
+    assert frame.run_command(_python("pass"), []) == 2
+    said = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert said == {"refused": True, "reason": "root_unsafe", "message": f"the frame's state folder {tmp_path / 'file'} "
+                                                                       "is a link, not a folder, not this user's, or "
+                                                                       "open to others"}
+
+
+def test_in_the_automatic_check_the_programs_container_command_refuses_every_call(tools, handlers, tmp_path):
+    out = tmp_path / "said"
+    code = ("import subprocess, sys\nr = subprocess.run(['docker', 'ps'], capture_output=True, text=True)\n"
+            "open(sys.argv[1], 'w').write(r.stderr)\nsys.exit(r.returncode)\n")
+    assert frame.run_command(_python(code, str(out)), [], refuse_all=True) == 2
+    assert json.loads(out.read_text()) == {"refused": True, "reason": "refuse_all",
+                                           "message": "in the automatic check the container tool is reached only "
+                                                      "through the frame's code"}
+    assert tools.calls() == []
+
+
+def test_a_line_crossed_while_the_program_runs_ends_it_and_the_command_says_so(tools, handlers, monkeypatch, capsys):
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 0.5)
+    pressure = tools.data / "pressure"
+    # the program crosses the line itself, and does not end when asked: it is made to after the grace
+    code = (f"import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nopen({str(pressure)!r}, 'w').write('2')\n"
+            "time.sleep(60)\n")
+    capsys.readouterr()
+    began = time.monotonic()
+    assert frame.run_command(_python(code), []) == 3
+    assert time.monotonic() - began < 20
+    lines = capsys.readouterr().err.strip().splitlines()
+    assert json.loads(lines[-1]) == {"stopped": "pressure", "message": "memory pressure reached the line"}
+
+
+def test_what_the_program_leaves_in_its_group_is_ended_at_its_end_without_waiting_for_the_grace(tools, handlers,
+                                                                                                tmp_path, monkeypatch):
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 60)
+    left = tmp_path / "left"
+    code = ("import subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+            "open(sys.argv[1], 'w').write(str(child.pid))\n")
+    began = time.monotonic()
+    assert frame.run_command(_python(code, str(left)), []) == 0
+    assert time.monotonic() - began < 10
+    pid = int(left.read_text())
+    deadline = time.monotonic() + 10
+    while frame._exists(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not frame._exists(pid)
+
+
+def test_a_request_to_end_the_command_ends_its_program_and_is_given_back_as_the_signal(tools, handlers, tmp_path):
+    ready = tmp_path / "ready"
+    code = (f"import signal, sys, time\nsignal.signal(signal.SIGTERM, lambda s, f: sys.exit(7))\n"
+            f"open({str(ready)!r}, 'w').write('1')\ntime.sleep(60)\n")
+
+    def ask_to_end():
+        deadline = time.monotonic() + 30
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+    asking = threading.Thread(target=ask_to_end, daemon=True)
+    asking.start()
+    began = time.monotonic()
+    assert frame.run_command(_python(code), []) == 143
+    assert time.monotonic() - began < 20
+    asking.join(5)
+
+
+def test_no_signal_reaches_the_programs_group_once_the_program_is_reaped(tools, handlers, monkeypatch):
+    command = _python("import time; time.sleep(0.2)")
+    sent: list[tuple[int, int, bool]] = []
+    state = {"reaped": False, "pid": None}
+    real_killpg = os.killpg
+
+    def killpg(pgid, sig):
+        sent.append((pgid, sig, state["reaped"]))
+        return real_killpg(pgid, sig)
+
+    class Reaping(subprocess.Popen):
+        def wait(self, timeout=None):
+            code = super().wait(timeout)
+            if self.args == command and not state["reaped"]:
+                state["reaped"], state["pid"] = True, self.pid
+                os.kill(os.getpid(), signal.SIGTERM)  # a request to end that comes just after the reap
+            return code
+    monkeypatch.setattr(frame.os, "killpg", killpg)
+    monkeypatch.setattr(frame.subprocess, "Popen", Reaping)
+    assert frame.run_command(command, []) == 143
+    assert (state["pid"], signal.SIGTERM, False) in sent  # the spy sees what is sent before the reap
+    assert [s for s in sent if s[0] == state["pid"] and s[1] != 0 and s[2]] == []
+
+
+def test_the_program_is_waited_for_without_being_reaped_before_what_is_left_of_its_group_is_asked_to_end(
+        tools, handlers, monkeypatch):
+    asked = []
+    real_waitid = os.waitid
+
+    def waitid(idtype, ident, options):
+        asked.append((idtype, ident, options))
+        return real_waitid(idtype, ident, options)
+    monkeypatch.setattr(frame.os, "waitid", waitid)
+    assert frame.run_command(_python("pass"), []) == 0
+    assert len(asked) == 1 and asked[0][0] == os.P_PID and asked[0][2] == os.WEXITED | os.WNOWAIT
+    # where the system has no way to wait without reaping, the program is reaped and its group ended all the same
+    monkeypatch.delattr(frame.os, "waitid")
+    assert frame.run_command(_python("import sys; sys.exit(5)"), []) == 5
+
+
+# --- the command line ---------------------------------------------------------------------------------------------------
+
+USAGE = "python -m dodambench.frame run [--worktree PATH]... [--refuse-all] -- COMMAND..."
+
+
+@pytest.mark.parametrize("argv, message", [
+    ([], USAGE), (["go", "--", "x"], USAGE), (["run", "x"], USAGE), (["run", "--"], "no command"),
+    (["run", "--bogus", "--", "x"], "unknown option --bogus"), (["run", "--worktree", "--", "x"], "unknown option --worktree"),
+])
+def test_the_command_line_refuses_what_it_does_not_read_with_its_words(monkeypatch, capsys, argv, message):
+    monkeypatch.setattr(frame, "run_command", lambda *a: pytest.fail("the command was run"))
+    assert _bounded(lambda: frame.main(argv), 5) == 2
+    assert json.loads(capsys.readouterr().err.strip()) == {"refused": True, "reason": "usage", "message": message}
+
+
+def test_the_command_line_gives_the_command_its_work_trees_and_its_mode_in_any_order(monkeypatch, capsys):
+    given = []
+    monkeypatch.setattr(frame, "run_command", lambda *a: given.append(a) or 0)
+    assert frame.main(["run", "--refuse-all", "--worktree", "/w", "--worktree", "/v", "--", "x", "--worktree"]) == 0
+    assert frame.main(["run", "--worktree", "/w", "--", "x"]) == 0
+    assert given == [(["x", "--worktree"], ["/w", "/v"], True), (["x"], ["/w"], False)]
+
+    def refusing(*a):
+        raise frame.FrameRefused({"refused": True, "reason": "mount", "message": "m"})
+    monkeypatch.setattr(frame, "run_command", refusing)
+    capsys.readouterr()
+    assert frame.main(["run", "--", "x"]) == 2
+    assert json.loads(capsys.readouterr().err.strip()) == {"refused": True, "reason": "mount", "message": "m"}
+
+    def failing(*a):
+        raise ValueError("boom")
+    monkeypatch.setattr(frame, "run_command", failing)
+    assert frame.main(["run", "--", "x"]) == 2
+    assert json.loads(capsys.readouterr().err.strip()) == {"refused": True, "reason": "frame_fault",
+                                                           "message": "ValueError: boom"}
+
+
+def test_the_frame_run_as_a_module_reads_its_command_line():
+    done = subprocess.run([sys.executable, "-m", "dodambench.frame"], cwd=BENCH, capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 2
+    assert json.loads(done.stderr.strip().splitlines()[-1]) == {"refused": True, "reason": "usage", "message": USAGE}
