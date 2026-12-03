@@ -549,12 +549,18 @@ def test_a_fault_while_the_attack_batch_ends_reaches_the_job(tools, tmp_path, mo
     repo = tmp_path / "checkout"
     repo.mkdir()
     settings = types.SimpleNamespace(frame_root=str(frame.ROOT), frame_tools=tools.tools())
-    real_close = frame.Batch.close
+    loader = job.container_frame
 
-    def failing(self) -> None:
-        real_close(self)
-        raise RuntimeError("the end of the batch failed")
-    monkeypatch.setattr(frame.Batch, "close", failing)
+    def loaded():  # the job loads the frame by its path, a module of its own: its batch's end is made to fail
+        module = loader()
+        real_close = module.Batch.close
+
+        def failing(self) -> None:
+            real_close(self)
+            raise RuntimeError("the end of the batch failed")
+        module.Batch.close = failing
+        return module
+    monkeypatch.setattr(job, "container_frame", loaded)
     with pytest.raises(RuntimeError, match="the end of the batch failed"):
         with job.attack_batch("attack", {"PATH": "/usr/bin:/bin"}, repo, settings) as env:
             run = env["DODAM_FRAME_RUN"]
