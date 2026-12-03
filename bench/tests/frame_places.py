@@ -175,6 +175,10 @@ PLACES: dict[tuple[str, str], str] = {
         "process tables written as text for the process watch's tests; starts nothing",
     ('bench/tests/test_proctable.py', 'test_the_processes_whose_command_line_holds_the_token_are_found'):
         "process tables written as text for the process watch's tests; starts nothing",
+    ('bench/tests/test_protection_parts.py', 'test_the_parts_job_is_exactly_this_text'):
+        "holds the whole text of the parts job, whose step builds the image and runs the check under the frame's refusing command; starts nothing",
+    ('bench/tests/test_protection_parts.py', 'test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part'):
+        "reads the parts job's step that builds the image; starts nothing",
     ('bench/tests/test_vet.py', '_image_ready'):
         'a stand-in container tool given to the frame, and commands compared word for word; starts nothing real',
     ('bench/tests/test_vet.py', 'fake_docker'):
