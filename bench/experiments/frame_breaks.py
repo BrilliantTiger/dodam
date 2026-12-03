@@ -12,6 +12,8 @@ The rule, fixed before any run and applied by this script, so that nobody picks 
     strings, written at the top of the module, is taken out, one at a time;
   - every raw string (the repository writes its patterns as raw strings) is made a pattern that matches anything;
   - every keyword argument given as True or False is turned round.
+  The test that the module is run as a program (`if __name__ == "__main__"`) is left as it is: it decides only
+  whether the file runs as a program, which no import of the frame is.
 - In the three files (frame.py, the pilot and the Gemini job), every call of the frame's environment is taken out:
   None in its place.
 - In bench/dodambench/pilot.py and tools/gemini/job.py, what holds the frame is taken out. The names that hold it are
@@ -24,7 +26,7 @@ under which they all pass survives; a break under which they do not end within t
 end in the check either). The run prints every break, its line and, where it was not caught, the whole output.
 
     python experiments/frame_breaks.py --list            # the breaks the rule finds
-    python experiments/frame_breaks.py --part 1/7        # run one part of them
+    python experiments/frame_breaks.py --part 1/9        # run one part of them
 
 It runs in the automatic check on a side branch, never on the project's computer."""
 from __future__ import annotations
@@ -45,8 +47,10 @@ REPO = Path(__file__).resolve().parents[2]
 FRAME = "bench/dodambench/frame.py"
 PILOT = "bench/dodambench/pilot.py"
 JOB = "tools/gemini/job.py"
+# The files that stand for each file; those whose tests reach only stand-ins come first, so that a break they catch
+# ends the run of its tests (-x) before the files that start programs of their own run.
 TESTS = {
-    FRAME: ["tests/test_frame.py", "tests/test_frame_table.py", "tests/test_frame_kinds.py"],
+    FRAME: ["tests/test_frame_table.py", "tests/test_frame_kinds.py", "tests/test_frame_lines.py", "tests/test_frame.py"],
     PILOT: ["tests/test_frame_table.py", "tests/test_frame_kinds.py", "tests/test_pilot.py"],
     JOB: ["tests/test_frame_kinds.py", "tests/test_gemini.py"],
 }
@@ -90,6 +94,15 @@ def _read(file: str):
                                                     for child in ast.iter_child_nodes(node)}
 
 
+def _main_guard(node: ast.AST) -> bool:
+    """The test that the module is run as a program: `if __name__ == "__main__"`."""
+    test = getattr(node, "test", None)
+    return isinstance(node, ast.If) and isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and \
+        test.left.id == "__name__" and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq) and \
+        len(test.comparators) == 1 and isinstance(test.comparators[0], ast.Constant) and \
+        test.comparators[0].value == "__main__"
+
+
 def frame_breaks(file: str = FRAME) -> list[dict]:
     lines, tree, parents = _read(file)
     found = []
@@ -108,7 +121,7 @@ def frame_breaks(file: str = FRAME) -> list[dict]:
         if isinstance(node, ast.Raise) or refusing_return:
             span, put = _statement_out(node)
             found.append(_break(file, function, "refusal taken out", lines, span, put))
-        if isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+        if isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)) and not _main_guard(node):
             made(node.test)
         elif isinstance(node, ast.comprehension):
             for test in node.ifs:
