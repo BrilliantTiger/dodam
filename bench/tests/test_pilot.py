@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import ROOM, note_room
 from dodambench import pilot
 from dodambench.convert import to_harbor
 from dodambench.task import load_task
@@ -874,6 +875,7 @@ def gone(pid: int, within: float = 10.0) -> bool:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
+            note_room("seconds until the process was gone", time.monotonic() - (end - within), f"< {within:g}")
             return True
         time.sleep(0.05)
     return False
@@ -889,25 +891,31 @@ def wait_ready(tmp_path, within=10.0):
     end = time.monotonic() + within
     while not (tmp_path / "ready").exists() and time.monotonic() < end:
         time.sleep(0.05)
+    if (tmp_path / "ready").exists():
+        note_room("seconds until the stand-in was ready", time.monotonic() - (end - within), f"< {within:g}")
 
 
 def test_a_timeout_asks_harbor_to_stop_and_ends_its_whole_process_group(tmp_path):
-    started = time.monotonic()
-    code = pilot.run_subprocess(start_stand_in(tmp_path, "polite"), dict(os.environ), tmp_path / "h.log", 2.0,
+    started, timeout = time.monotonic(), 2.0
+    code = pilot.run_subprocess(start_stand_in(tmp_path, "polite"), dict(os.environ), tmp_path / "h.log", timeout,
                                 grace=10.0, term_grace=2.0)
     assert code == pilot.TIMEOUT_RETURNCODE
     assert (tmp_path / "stopped-politely").exists()  # Harbor gets the chance to clean up first
     assert gone(int((tmp_path / "child.pid").read_text()))
+    # the runner's timer ran out: where an idle machine stands
+    note_room("seconds", time.monotonic() - started, "< 20", start=timeout)
     assert time.monotonic() - started < 20
     assert "time limit" in (tmp_path / "h.log").read_text()
 
 
 def test_a_harbor_that_ignores_the_stop_is_killed_with_its_group(tmp_path):
-    started = time.monotonic()
-    code = pilot.run_subprocess(start_stand_in(tmp_path, "stubborn"), dict(os.environ), tmp_path / "h.log", 2.0,
-                                grace=1.0, term_grace=1.0)
+    started, timeout, grace, term_grace = time.monotonic(), 2.0, 1.0, 1.0
+    code = pilot.run_subprocess(start_stand_in(tmp_path, "stubborn"), dict(os.environ), tmp_path / "h.log", timeout,
+                                grace=grace, term_grace=term_grace)
     assert code == pilot.TIMEOUT_RETURNCODE
     assert gone(int((tmp_path / "child.pid").read_text()))
+    # the runner's timer and the two waits it gives a Harbor that ignores the stop ran out: where an idle machine stands
+    note_room("seconds", time.monotonic() - started, "< 20", start=timeout + grace + term_grace)
     assert time.monotonic() - started < 20
 
 
@@ -1199,6 +1207,7 @@ def run_watched(tmp_path, then, runner=pilot.run_subprocess):
 def test_a_table_that_cannot_be_read_in_the_middle_of_a_run_stops_harbor_for_certain(tmp_path, monkeypatch):
     break_ps(monkeypatch, "cannot-start")
     err, seconds = run_watched(tmp_path, "error")
+    note_room("seconds", seconds, "< 12")
     assert seconds < 12  # well before the 20 s time limit
     assert isinstance(err, pilot.PilotError) and not isinstance(err, pilot.TokenLeak)
     assert (tmp_path / "stopped-politely").exists()  # Harbor got the chance to remove its containers
@@ -1212,6 +1221,7 @@ def test_a_table_that_cannot_be_read_in_the_middle_of_a_run_stops_harbor_for_cer
 def test_the_token_in_the_middle_of_a_run_stops_harbor_when_ps_exits_with_an_error(tmp_path, monkeypatch):
     break_ps(monkeypatch, "fails")
     err, seconds = run_watched(tmp_path, "token")
+    note_room("seconds", seconds, "< 12")
     assert seconds < 12
     assert isinstance(err, pilot.TokenLeak) and FAKE_TOKEN not in str(err)
     assert (tmp_path / "stopped-politely").exists()
@@ -1234,6 +1244,7 @@ def test_a_stop_that_fails_ends_harbor_another_way_and_the_record_says_so(tmp_pa
     monkeypatch.setattr(pilot, "CONFIRM_SECONDS", 1.0)
     try:
         err, seconds = run_watched(tmp_path, "token", runner=functools.partial(pilot.run_subprocess, term_grace=1.0))
+        note_room("seconds", seconds, "< 12")
         assert seconds < 12
         assert isinstance(err, pilot.TokenLeak)
         watch = read_record(tmp_path)["process_watch"]
@@ -1497,7 +1508,9 @@ def test_two_pilots_cannot_both_pass_on_the_same_allowance(tmp_path, monkeypatch
 
     monkeypatch.setattr(pilot, "start_decision", decide_then_let_the_other_try)
     pilot.run_pilot(runner=FakeRunner(), **pilot_args(tmp_path))
+    waiting = time.monotonic()
     other["thread"].join(timeout=60)
+    note_room("seconds until the other pilot ended", time.monotonic() - waiting, "< 60")
     assert other["calls"] == [] and other["summary"]["runs"][0]["status"] == "not-started"
 
 
@@ -1696,6 +1709,7 @@ def start_pilot_process(tmp_path):
     while not (tmp_path / "harbor-ready").exists():
         assert proc.poll() is None and time.monotonic() < end, "the pilot did not start the stand-in Harbor"
         time.sleep(0.05)
+    note_room("seconds until the pilot started the stand-in Harbor", time.monotonic() - (end - 60), "< 60")
     return proc
 
 
@@ -1715,7 +1729,9 @@ def test_sigterm_and_hangup_are_handled_like_ctrl_c(tmp_path, sig):
     proc = start_pilot_process(tmp_path)
     try:
         proc.send_signal(sig)
+        waiting = time.monotonic()
         assert proc.wait(timeout=120) == 128 + sig
+        note_room("seconds until the pilot ended", time.monotonic() - waiting, "< 120")
         assert (tmp_path / "harbor-stopped").exists()  # Harbor was asked to stop, as on Ctrl-C
         assert gone(int((tmp_path / "harbor.pid").read_text()))
         [run] = json.loads((tmp_path / "pilot-guard.json").read_text())["runs"]
@@ -1808,6 +1824,7 @@ def wait_for_file(path: Path, proc, within=60.0):
     while not path.exists():
         assert proc.poll() is None and time.monotonic() < end, f"{path.name} did not appear"
         time.sleep(0.02)
+    note_room("seconds until the file appeared", time.monotonic() - (end - within), f"< {within:g}")
 
 
 @pytest.mark.parametrize("stage,sig", [
@@ -1833,7 +1850,9 @@ def test_a_signal_at_any_stage_never_cuts_the_stop_short(tmp_path, stage, sig):
             proc.send_signal(sig)
             time.sleep(0.5)
             proc.send_signal(sig)
+        waiting = time.monotonic()
         assert proc.wait(timeout=120) == 128 + sig
+        note_room("seconds until the pilot ended", time.monotonic() - waiting, "< 120")
         harbor_started = (tmp_path / "harbor.pid").exists()
         assert harbor_started == (stage != "before-harbor")
         if harbor_started:
@@ -1962,7 +1981,9 @@ def test_the_stop_says_what_it_is_doing(tmp_path):
         proc.send_signal(signal.SIGTERM)
         time.sleep(0.5)
         proc.send_signal(signal.SIGINT)  # held: Harbor takes 2 s to stop
+        waiting = time.monotonic()
         assert proc.wait(timeout=120) == 128 + signal.SIGTERM
+        note_room("seconds until the pilot ended", time.monotonic() - waiting, "< 120")
         said = (tmp_path / "pilot-stderr.txt").read_text()
         assert "stopping Harbor" in said and "exit when the cleanup is done" in said
         assert "SIGINT" in said and "held" in said
@@ -2461,7 +2482,20 @@ def appears(path, within=10.0):
     end = time.monotonic() + within
     while not path.exists() and time.monotonic() < end:
         time.sleep(0.01)
-    return path.exists()
+    if not path.exists():
+        return False
+    note_room("seconds until the file appeared", time.monotonic() - (end - within), f"< {within:g}")
+    return True
+
+
+
+def test_a_wait_for_a_file_or_a_stand_in_that_never_comes_gives_no_figure(tmp_path):
+    """A figure of how long a wait took stands only where what it waited for came: a file that never appears, and a
+    stand-in that is never ready, give none."""
+    before = len(ROOM)
+    assert appears(tmp_path / "never", within=0.05) is False
+    wait_ready(tmp_path, within=0.05)
+    assert ROOM[before:] == []
 
 
 SIGHTED_HARBOR = """#!{python}

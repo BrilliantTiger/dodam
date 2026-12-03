@@ -1,3 +1,6 @@
+import hashlib
+import os
+import re
 import textwrap
 from pathlib import Path
 
@@ -13,11 +16,134 @@ def note_figures(what: str, **figures: float) -> None:
     FIGURES.append(f"{what}: " + ", ".join(f"{name} {value:.2f}" for name, value in figures.items()))
 
 
+ROOM: list[str] = []
+
+
+NO_FIGURE_OF_ROOM = " | no figure of room: "
+
+
+def note_room(figure: str, measured: float, line: str, no_figure_because: str | None = None, *,
+              start: float = 0.0, read_from_text: bool = False) -> None:
+    """Keep what a test that leans on time measured, beside the line it is held to. It asserts nothing: it is
+    printed when the run ends, so that every run shows how much room each such test had. A line that shows no room,
+    such as a count its program caps by design, says so where the test prints it, and why: the check at the end of
+    a part and whoever counts the room read that from the line itself. `start` is where an idle machine stands, a
+    wait made from the very value that makes it, and `read_from_text` says that it is only read from a program's
+    text; the line names it ("from") only where it is not above the time measured."""
+    test = os.environ.get("PYTEST_CURRENT_TEST", "?").rsplit(" (", 1)[0]
+    if start and start <= measured:
+        line += f" (from {start:g}" + (", read from the program's text" if read_from_text else "") + ")"
+    ROOM.append(f"{test} | {figure} | {measured:.3f} | {line}"
+                + (f"{NO_FIGURE_OF_ROOM}{no_figure_because}" if no_figure_because else ""))
+
+
+SHARE = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
+
+
+ALONE = Path(__file__).resolve().parent / "run-alone.txt"
+
+
+def pytest_addoption(parser) -> None:
+    parser.addoption("--share", default=None, metavar="k/N",
+                     help="run only the tests of share k of N: a test's share is the SHA-256 of the UTF-8 of its node "
+                          "id, read as one big-endian number, modulo N, and the remainder 0 is share 1; the cases "
+                          "listed in run-alone.txt are in no share")
+    parser.addoption("--alone", action="store_true", default=False,
+                     help="run only the cases listed in run-alone.txt, one after another")
+
+
+def listed_alone() -> set[str]:
+    """The cases that run alone: in run-alone.txt beside this file, one a line, its node id and after "  # " its
+    reason; a line that begins with # is a comment. A line that names no reason is refused."""
+    if not ALONE.is_file():
+        return set()
+    listed = set()
+    for line in ALONE.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        node, _, reason = line.partition("  # ")
+        if not reason.strip():
+            raise pytest.UsageError(f"every case listed to run alone names its reason after '  # ': {line.strip()!r}")
+        listed.add(node.strip())
+    return listed
+
+
+JUDGES_FILE = "tests/test_cli_judge.py"
+PASSED: set[str] = set()
+
+
+def share_asked(config) -> tuple[int, int] | None:
+    value = config.getoption("--share")
+    if value is None:
+        return None
+    found = SHARE.fullmatch(value)
+    if not found:
+        raise pytest.UsageError(f"--share takes k/N, two whole numbers from 1 without leading zeros, such as 1/2, not {value!r}")
+    k, n = int(found.group(1)), int(found.group(2))
+    if k > n:
+        raise pytest.UsageError(f"--share k/N has no share above N, and k is above N in {value!r}")
+    return k, n
+
+
+def pytest_configure(config) -> None:
+    share_asked(config)   # a malformed share is refused before anything is collected
+    if config.getoption("--alone") and config.getoption("--share") is not None:
+        raise pytest.UsageError("--alone and --share are two different parts: give one of them")
+    if config.getoption("--alone") or config.getoption("--share") is not None:
+        listed_alone()    # a list whose line names no reason is refused before anything is collected
+
+
+def pytest_runtest_logreport(report) -> None:
+    if report.when == "call" and report.passed:
+        PASSED.add(report.nodeid)
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:
+    """In the judge's parts, a test of the judge's file that passed and printed no figure, and that the list of cases
+    that run alone does not name with a reason, fails the run: the figures of the room close their class only so. A
+    line that says it is no figure of room is none."""
+    config = session.config
+    if not (config.getoption("--alone") or config.getoption("--share") is not None):
+        return
+    noted = {line.split(" | ", 1)[0] for line in ROOM if NO_FIGURE_OF_ROOM not in line}
+    listed = listed_alone()
+    silent = sorted(node for node in PASSED
+                    if node.split("::", 1)[0] == JUDGES_FILE and node not in noted and node not in listed)
+    if silent:
+        for node in silent:
+            print(f"a test of the judge's file printed no figure and is listed nowhere with a reason: {node}", flush=True)
+        session.exitstatus = 1
+
+
+def pytest_collection_modifyitems(config, items) -> None:
+    asked = share_asked(config)
+    alone = config.getoption("--alone")
+    if asked is None and not alone:
+        return
+    listed = listed_alone()
+    kept, dropped = [], []
+    for item in items:
+        if alone:
+            keep = item.nodeid in listed
+        else:
+            k, n = asked
+            share = int.from_bytes(hashlib.sha256(item.nodeid.encode("utf-8")).digest(), "big") % n + 1
+            keep = share == k and item.nodeid not in listed
+        (kept if keep else dropped).append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+    items[:] = kept
+
+
 def pytest_terminal_summary(terminalreporter) -> None:
     if FIGURES:
         terminalreporter.section("what the tests measured, in MB")
         for line in FIGURES:
             terminalreporter.write_line(line)
+    if ROOM:
+        terminalreporter.section("the room of the tests that lean on time: test | figure | measured | line")
+        for line in ROOM:
+            terminalreporter.write_line("ROOM " + line)
 
 
 @pytest.fixture(autouse=True)

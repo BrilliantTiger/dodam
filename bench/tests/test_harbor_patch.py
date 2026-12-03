@@ -8,9 +8,12 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
+
+from conftest import note_room
 
 try:
     from dodambench import harbor_patch
@@ -39,9 +42,11 @@ HOST_CLI_ENV = {"HTTPS_PROXY": "http://host-proxy:3128", "OTEL_EXPORTER_OTLP_END
 
 
 def probe() -> dict:
+    started = time.monotonic()
     out = subprocess.run([str(HARBOR_VENV / "bin" / "python"), "-I", str(PROBE)], capture_output=True, text=True,
                          timeout=120, env={"DODAM_PROBE_SECRET": FAKE_SECRET, "PATH": HOST_PATH,
                                            "HOME": os.environ.get("HOME", "/tmp"), **HOST_CLI_ENV})
+    note_room("seconds of the probe in the installed Harbor", time.monotonic() - started, "< 120")
     assert out.returncode == 0, out.stderr[-2000:]
     return json.loads(out.stdout.strip().splitlines()[-1])
 
@@ -97,9 +102,11 @@ def test_the_installed_harbor_is_the_pinned_patched_one():
 
 @needs_harbor
 def test_what_harbor_runs_of_filelock_and_litellm_works_in_the_installed_harbor(tmp_path):
+    started = time.monotonic()
     out = subprocess.run([str(HARBOR_VENV / "bin" / "python"), "-I", str(USES_PROBE)], capture_output=True, text=True,
                          timeout=120, cwd=tmp_path, env={"PATH": HOST_PATH, "HOME": str(tmp_path),
                                                          "LITELLM_LOCAL_MODEL_COST_MAP": "True"})
+    note_room("seconds of the probe in the installed Harbor", time.monotonic() - started, "< 120")
     assert out.returncode == 0, out.stderr[-2000:]
     seen = json.loads(out.stdout.strip().splitlines()[-1])
     assert seen["filelock"] == PINNED["filelock"] and seen["litellm"] == PINNED["litellm"]
