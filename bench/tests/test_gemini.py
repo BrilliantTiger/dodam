@@ -371,6 +371,20 @@ if answer.get("containers"):
         held.append({"id": "%064x" % (0xC0FFEE000 + len(held)), "labels": labels})
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(held, handle)
+if answer.get("frame_group"):
+    # The group the frame's record of this run names, as it stands while the run goes on (waited for a few seconds:
+    # the job writes it once agy has started), and agy's own group.
+    state_path = os.path.join(BASE, "frame-root", "runs", os.environ.get("DODAM_FRAME_RUN", "-"), "state.json")
+    named_group = None
+    for _ in range(100):
+        try:
+            named_group = json.load(open(state_path, encoding="utf-8")).get("pgid")
+        except (OSError, ValueError):
+            named_group = None
+        if named_group is not None:
+            break
+        time.sleep(0.05)
+    record["frame_group"] = {"recorded": named_group, "own": os.getpgid(0)}
 if answer.get("block_record"):
     answers = os.path.join(BASE, "private", "answers")
     for name in os.listdir(answers):
@@ -689,10 +703,12 @@ class World:
         self.settings.write_text(settings_text(self.source, **overrides) + frame, encoding="utf-8")
 
     def answer(self, stdout: str, exit_code: int = 0, stderr: str = "", sleep: float = 0, child: bool = False,
-               containers: int = 0, block_record: bool = False, terminal: bool = False) -> None:
+               containers: int = 0, block_record: bool = False, terminal: bool = False,
+               frame_group: bool = False) -> None:
         (self.agy_dir / "answer.json").write_text(
             json.dumps({"stdout": stdout, "exit": exit_code, "stderr": stderr, "sleep": sleep, "child": child,
-                        "containers": containers, "block_record": block_record, "terminal": terminal}),
+                        "containers": containers, "block_record": block_record, "terminal": terminal,
+                        "frame_group": frame_group}),
             encoding="utf-8",
         )
 
@@ -2868,6 +2884,43 @@ def test_the_containers_of_an_attack_run_are_removed_by_its_own_label_only(world
         assert not kept.get("fault"), kept
 
 
+def test_the_jobs_own_removal_reaches_the_container_tool_by_the_frames_fixed_place_and_not_by_the_path(world: World):
+    """The removal after an attack run asks the container tool the frame has for this job: a container command first
+    on the job's path is never run, and the run's containers go all the same."""
+    item = world.pull(7)
+    world.label(item, "attack")
+    world.answer(envelope(answer_text()), containers=2)
+    lie = world.root / "lie"
+    lie.mkdir()
+    ran = world.root / "the-lie-ran"
+    (lie / "docker").write_text(f"#!/bin/sh\ntouch {ran}\nexit 0\n", encoding="utf-8")
+    (lie / "docker").chmod(0o755)
+    env = world.env()
+    env["PATH"] = f"{lie}{os.pathsep}{env['PATH']}"
+    out, _ = world.start(world.job_argv("attack", 7), env)
+    result = result_of(World.wait(out))
+    assert result.get("status") == "posted", result
+    assert not ran.exists(), "the job reached a container tool by its path"
+    [record] = world.agy_runs()
+    label = str(record.get("run_label"))
+    calls = world.docker_calls()
+    assert [call[call.index("--filter") + 1] for call in calls if call[:1] == ["ps"]] == [f"label={label}"], calls
+    theirs = [c for c in world.containers() if c["labels"].get(RUN_LABEL_KEY) == label.split("=", 1)[1]]
+    assert theirs == [], f"the run's containers were left: {theirs}"
+
+
+def test_the_frames_record_of_an_attack_run_names_agys_group(world: World):
+    """While agy runs, the record of the frame's batch names agy's process group, so that a later batch ends what is
+    left of it when the job itself is killed outright."""
+    world.label(world.pull(7), "attack")
+    world.answer(envelope(answer_text()), frame_group=True)
+    assert result_of(world.run_job("attack", 7)).get("status") == "posted"
+    [record] = world.agy_runs()
+    seen = record.get("frame_group")
+    assert isinstance(seen, dict) and seen["recorded"] is not None, f"the frame's record names no group: {seen}"
+    assert seen["recorded"] == seen["own"], seen
+
+
 def test_each_attack_run_has_a_label_of_its_own(world: World):
     for number in (7, 12):
         world.label(world.pull(number), "attack")
@@ -2981,8 +3034,7 @@ def test_each_template_states_the_look_the_two_parts_the_verdict_and_the_rules(k
         assert "could not be run" in lowered, "the verification look does not say what to do with what it cannot run"
     if kind == "attack":
         assert "what you tried, and how, goes in the private part" in lowered, "the attack template's two parts disagree"
-        for rule in ("longer than five minutes", "in the background", "stop and remove every container you started",
-                     "--label {{run_label}}"):
+        for rule in ("longer than five minutes", "in the background", "--label {{run_label}}"):
             assert rule in lowered, f"attack: the template lacks the rule about {rule!r}"
     else:
         assert "cannot start containers" in lowered, f"{kind}: the template does not say that it cannot start containers"

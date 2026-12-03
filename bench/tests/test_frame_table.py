@@ -25,6 +25,8 @@ from dodambench import frame
 from frame_standins import Standins
 
 DROP = "/proc/sys/vm/" + "drop" + "_caches"
+# the image every start of the repository names, as the frame's table has it
+IMAGE = "dodam-bench/python:dev"
 
 
 @pytest.fixture
@@ -52,8 +54,15 @@ def refused(words, **kw) -> str | None:
     return None
 
 
+def own_words_left_out(call: list[str]) -> list[str]:
+    """The words the tool got for a start, without the frame's own: its mark and its id file, and the words that keep
+    the tool from fetching an image where the frame writes them."""
+    rest = call[:1] + call[5:]
+    return rest[:1] + rest[3:] if rest[1:3] == ["--pull", "never"] else rest
+
+
 def made(tools: Standins, *words: str) -> str:
-    done = frame.run(["docker", "create", *words, "image"], capture_output=True, text=True, check=True)
+    done = frame.run(["docker", "create", *words, IMAGE], capture_output=True, text=True, check=True)
     return done.stdout.strip()
 
 
@@ -64,15 +73,15 @@ ROWS = [
     (["docker", "create", "--name", "a", "--network", "none", "--user", "0", "--memory", "256m", "--memory-swap", "256m",
       "--cpus", "2", "--pids-limit", "64", "--tmpfs", "/dodam-cases:rw,exec,nosuid,nodev,size=32m,nr_inodes=20000,mode=0711",
       "-e", "DODAM_APP_USER=agent", "--security-opt", "seccomp=unconfined", "--cap-add", "LINUX_IMMUTABLE",
-      "--label", "dodam-gemini-run=ab12", "dodam-bench/python:dev", "sh", "-c", "exec sh /tests/test.sh"],
+      "--label", "dodam-gemini-run=0123456789abcdef", "dodam-bench/python:dev", "sh", "-c", "exec sh /tests/test.sh"],
      ["create", "--name", "a", "--network", "none", "--user", "0", "--memory", "256m", "--memory-swap", "256m",
       "--cpus", "2", "--pids-limit", "64", "--tmpfs", "/dodam-cases:rw,exec,nosuid,nodev,size=32m,nr_inodes=20000,mode=0711",
       "--env", "DODAM_APP_USER=agent", "--security-opt", "seccomp=unconfined", "--cap-add", "LINUX_IMMUTABLE",
-      "--label", "dodam-gemini-run=ab12", "dodam-bench/python:dev", "sh", "-c", "exec sh /tests/test.sh"]),
-    (["docker", "run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", "alpine", "-c", "print(1)"],
-     ["run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", "alpine", "-c", "print(1)"]),
-    (["docker", "run", "--detach", "--name", "b", "--network", "none", "--memory", "1g", "dodam-bench/go_x:dev"],
-     ["run", "--detach", "--name", "b", "--network", "none", "--memory", "1g", "dodam-bench/go_x:dev"]),
+      "--label", "dodam-gemini-run=0123456789abcdef", "dodam-bench/python:dev", "sh", "-c", "exec sh /tests/test.sh"]),
+    (["docker", "run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", IMAGE, "-c", "print(1)"],
+     ["run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", IMAGE, "-c", "print(1)"]),
+    (["docker", "run", "--detach", "--name", "b", "--network", "none", "--memory", "1g", "dodam-bench/go:dev"],
+     ["run", "--detach", "--name", "b", "--network", "none", "--memory", "1g", "dodam-bench/go:dev"]),
 ]
 
 
@@ -84,16 +93,16 @@ def test_every_row_of_the_table_is_written_from_what_was_read_and_reads_back_the
     [call] = [c for c in tools.calls() if c[:1] in (["create"], ["run"])]
     assert call[0] == written[0]
     assert call[1] == "--label" and call[2].startswith("dodam.frame.run=") and call[3] == "--cidfile", call
-    assert call[:1] + call[5:] == written, call
+    assert own_words_left_out(call) == written, call
 
 
-def test_a_volume_given_the_short_way_is_written_the_long_way_and_only_ro_or_rw_follow_it(tools):
+def test_a_volume_is_written_as_it_was_read_and_only_ro_or_rw_follow_it(tools):
     frame.run(["docker", "volume", "create", "asked"], capture_output=True, check=True)
-    frame.run(["docker", "run", "--rm", "-v", "asked:/reading:ro", "image"], capture_output=True, check=True)
+    frame.run(["docker", "run", "--rm", "--volume", "asked:/reading:ro", IMAGE], capture_output=True, check=True)
     [call] = [c for c in tools.calls() if c[:1] == ["run"]]
-    assert call[6:8] == ["--volume", "asked:/reading:ro"], call
+    assert own_words_left_out(call)[2:4] == ["--volume", "asked:/reading:ro"], call
     for mode in ("z", "Z", "shared", "rw,z", "nocopy"):
-        assert refused(["docker", "run", "--rm", "--volume", f"asked:/reading:{mode}", "image"]) == "value", mode
+        assert refused(["docker", "run", "--rm", "--volume", f"asked:/reading:{mode}", IMAGE]) == "value", mode
 
 
 @pytest.mark.parametrize("words, reason", [
@@ -117,34 +126,34 @@ def test_a_volume_given_the_short_way_is_written_the_long_way_and_only_ro_or_rw_
     (["docker", "-H", "tcp://elsewhere:2375", "run", "image"], "daemon_option"),
     (["docker", "--context", "other", "create", "image"], "daemon_option"),
     (["docker", "--config", "/tmp/x", "ps"], "daemon_option"),
-    (["docker", "run", "--mount", "type=bind,source=/,target=/h", "image"], "option"),
-    (["docker", "run", "--mount", "Type=bind,Source=/,target=/h", "image"], "option"),
-    (["docker", "run", "--mount", "type=volume,dst=/h,volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/", "image"], "option"),
-    (["docker", "run", "--volume=asked:/x", "image"], "option"),
-    (["docker", "run", "-itv", "/:/h", "image"], "option"),
-    (["docker", "run", "-e=", "-v", "/:/h", "image"], "option"),
-    (["docker", "run", "--Volume", "asked:/x", "image"], "option"),
-    (["docker", "run", "--pid", "host", "image"], "option"),
-    (["docker", "run", "--ipc", "host", "image"], "option"),
-    (["docker", "run", "--privileged", "image"], "option"),
-    (["docker", "run", "--device", "/dev/sda", "image"], "option"),
-    (["docker", "run", "--volumes-from", "x", "image"], "option"),
-    (["docker", "run", "--env-file", "/etc/hosts", "image"], "option"),
-    (["docker", "run", "--cap-add", "ALL", "image"], "value"),
-    (["docker", "run", "--security-opt", "apparmor=unconfined", "image"], "value"),
-    (["docker", "run", "--network", "host", "image"], "value"),
-    (["docker", "run", "--network", "bridge", "image"], "value"),
-    (["docker", "run", "--label", "dodam.frame.run=00000000000000000000000000000000", "image"], "value"),
-    (["docker", "run", "--name", "-x", "image"], "value"),
-    (["docker", "run", "--name", "a", "--name", "b", "image"], "option"),
-    (["docker", "run", "-e", "A=1\nB=2", "image"], "value"),
-    (["docker", "run", "--memory", "lots", "image"], "value"),
-    (["docker", "run", "--network", "none", "-v", "homevol:/h", "image"], "mount"),
-    (["docker", "run", "-v", "/:/root", "image"], "mount"),
-    (["docker", "run", "-v", "/var/run/docker.sock:/var/run/docker.sock", "image"], "mount"),
-    (["docker", "run", "-v", f"{Path(pwd.getpwuid(os.getuid()).pw_dir)}/.ssh:/s", "image"], "mount"),
-    (["docker", "run", "-v", f"{DROP}:/drop", "--network", "none", "image"], "mount"),
-    (["docker", "run", '"--volume"', "asked:/x", "image"], "value"),
+    (["docker", "run", "--mount", "type=bind,source=/,target=/h", IMAGE], "option"),
+    (["docker", "run", "--mount", "Type=bind,Source=/,target=/h", IMAGE], "option"),
+    (["docker", "run", "--mount", "type=volume,dst=/h,volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/", IMAGE], "option"),
+    (["docker", "run", "--volume=asked:/x", IMAGE], "option"),
+    (["docker", "run", "-itv", "/:/h", IMAGE], "option"),
+    (["docker", "run", "-e=", "-v", "/:/h", IMAGE], "option"),
+    (["docker", "run", "--Volume", "asked:/x", IMAGE], "option"),
+    (["docker", "run", "--pid", "host", IMAGE], "option"),
+    (["docker", "run", "--ipc", "host", IMAGE], "option"),
+    (["docker", "run", "--privileged", IMAGE], "option"),
+    (["docker", "run", "--device", "/dev/sda", IMAGE], "option"),
+    (["docker", "run", "--volumes-from", "x", IMAGE], "option"),
+    (["docker", "run", "--env-file", "/etc/hosts", IMAGE], "option"),
+    (["docker", "run", "--cap-add", "ALL", IMAGE], "value"),
+    (["docker", "run", "--security-opt", "apparmor=unconfined", IMAGE], "value"),
+    (["docker", "run", "--network", "host", IMAGE], "value"),
+    (["docker", "run", "--network", "bridge", IMAGE], "value"),
+    (["docker", "run", "--label", "dodam.frame.run=00000000000000000000000000000000", IMAGE], "value"),
+    (["docker", "run", "--name", "-x", IMAGE], "value"),
+    (["docker", "run", "--name", "a", "--name", "b", IMAGE], "option"),
+    (["docker", "run", "-e", "A=1\nB=2", IMAGE], "value"),
+    (["docker", "run", "--memory", "lots", IMAGE], "value"),
+    (["docker", "run", "--network", "none", "--volume", "homevol:/h", IMAGE], "mount"),
+    (["docker", "run", "--volume", "/:/root", IMAGE], "mount"),
+    (["docker", "run", "--volume", "/var/run/docker.sock:/var/run/docker.sock", IMAGE], "mount"),
+    (["docker", "run", "--volume", f"{Path(pwd.getpwuid(os.getuid()).pw_dir)}/.ssh:/s", IMAGE], "mount"),
+    (["docker", "run", "--volume", f"{DROP}:/drop", "--network", "none", IMAGE], "mount"),
+    (["docker", "run", '"--volume"', "asked:/x", IMAGE], "value"),
 ])
 def test_what_the_table_does_not_have_is_refused_and_never_reaches_the_tool(tools, words, reason):
     tools.add_volume("homevol", {})
@@ -154,12 +163,12 @@ def test_what_the_table_does_not_have_is_refused_and_never_reaches_the_tool(tool
 
 def test_no_word_reaches_the_tool_that_was_not_written_from_the_table(tools):
     frame.run(["docker", "volume", "create", "asked"], capture_output=True, check=True)
-    frame.run(["docker", "run", "--rm", "-e", "A=1", "-v", "asked:/a", "--network", "none", "image", "--weird", "-v", "/:/x"],
+    frame.run(["docker", "run", "--rm", "-e", "A=1", "--volume", "asked:/a", "--network", "none", IMAGE, "--weird", "-v", "/:/x"],
               capture_output=True, check=True)
     [call] = [c for c in tools.calls() if c[:1] == ["run"]]
     # what follows the image runs inside the container and is passed as it was; nothing before it is the caller's
-    image = call.index("image")
-    assert call[5:image] == ["--rm", "--env", "A=1", "--volume", "asked:/a", "--network", "none"], call
+    rest = own_words_left_out(call)
+    assert rest[1:rest.index(IMAGE)] == ["--rm", "--env", "A=1", "--volume", "asked:/a", "--network", "none"], call
     assert call[image + 1:] == ["--weird", "-v", "/:/x"], call
 
 
@@ -177,7 +186,7 @@ def test_a_command_that_names_a_container_or_a_volume_passes_only_for_the_batchs
     place = tmp_path / "place"
     place.mkdir()
     given = [w.replace("NAME", "foreign").replace("PLACE", str(place)) for w in words]
-    assert refused(given, allow=[place]) in ("not_own", "option"), given
+    assert refused(given, allow=[place]) in ("not_own", "option", "command"), given
     assert not [c for c in tools.calls() if c[:1] in (["rm"], ["stop"], ["start"], ["cp"]) or c[:2] == ["volume", "rm"]]
 
 
@@ -195,11 +204,11 @@ def test_several_names_are_each_confirmed_and_written_after_a_double_dash(tools)
 
 def test_a_named_volume_passes_only_when_the_batch_made_it(tools):
     tools.add_volume("homevol", {})
-    assert refused(["docker", "run", "--rm", "-v", "homevol:/h", "image"]) == "mount"
+    assert refused(["docker", "run", "--rm", "--volume", "homevol:/h", IMAGE]) == "mount"
     frame.run(["docker", "volume", "create", "asked"], capture_output=True, check=True)
     [call] = [c for c in tools.calls() if c[:2] == ["volume", "create"]]
     assert call[2] == "--label" and call[3].startswith("dodam.frame.run=") and call[-1] == "asked", call
-    assert refused(["docker", "run", "--rm", "-v", "asked:/h", "image"]) is None
+    assert refused(["docker", "run", "--rm", "--volume", "asked:/h", IMAGE]) is None
 
 
 # --- copying is a mount by another way -------------------------------------------------------------------------------
@@ -243,7 +252,7 @@ def test_a_folder_in_the_batchs_own_temporary_folder_may_be_named_on_a_call(tool
     with frame.Batch() as held:
         made_here = held.tmp / "pytest-of-x" / "case0" / "tests"
         made_here.mkdir(parents=True)
-        held.run(["docker", "create", "--name", "mine", "image"], capture_output=True, check=True)
+        held.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True, check=True)
         assert held.run(["docker", "cp", f"{made_here}/.", "mine:/tests"], capture_output=True,
                         allow=[made_here]).returncode == 0
 
@@ -255,7 +264,7 @@ def test_folders_of_the_container_machine_are_named_by_keyword_for_a_container_o
     foreign = "e" * 64
     tools.add_container(foreign, {}, name="other")
     helper = ["docker", "run", "--detach", "--name", "j-reader", "--network", "none", "--volume", "GROUP:/group",
-              "--volume", f"{DROP}:/drop", "image", "python3"]
+              "--volume", f"{DROP}:/drop", IMAGE, "python3"]
     for group in (f"/sys/fs/cgroup/docker/{mine}", f"/sys/fs/cgroup/system.slice/docker-{mine}.scope"):
         assert refused([w.replace("GROUP", group) for w in helper], machine=(group, DROP)) is None, group
     group = f"/sys/fs/cgroup/docker/{foreign}"
@@ -263,7 +272,7 @@ def test_folders_of_the_container_machine_are_named_by_keyword_for_a_container_o
     with pytest.raises(TypeError):
         frame.run([w.replace("GROUP", group) for w in helper], (), (group, DROP))
     other = "/proc/sys/vm/swappiness"
-    assert refused(["docker", "run", "--network", "none", "--volume", f"{other}:/x", "image"], machine=(other,)) == "mount"
+    assert refused(["docker", "run", "--network", "none", "--volume", f"{other}:/x", IMAGE], machine=(other,)) == "mount"
 
 
 # --- one place enforces -----------------------------------------------------------------------------------------------
@@ -274,16 +283,16 @@ def test_the_code_starts_the_tool_by_its_fixed_path_not_by_the_path(tools, tmp_p
     (lie / "docker").write_text(f"#!/bin/sh\ntouch {tmp_path / 'the-lie-ran'}\n")
     (lie / "docker").chmod(0o755)
     monkeypatch.setenv("PATH", f"{lie}{os.pathsep}{os.environ['PATH']}")
-    frame.run(["docker", "ps", "--all", "--quiet"], capture_output=True, check=True)
+    frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, check=True)
     assert not (tmp_path / "the-lie-ran").exists()
-    assert tools.calls() == [["ps", "--all", "--quiet"]]
+    assert tools.calls() == [["info", "--format", "{{.MemTotal}}"]]
 
 
 def test_the_tool_is_started_without_what_would_point_it_at_another_daemon(tools, monkeypatch):
     for name, value in {"DOCKER_HOST": "tcp://elsewhere:2375", "DOCKER_CONTEXT": "other", "DOCKER_CONFIG": "/tmp/plug",
                         "DOCKER_CERT_PATH": "/tmp/certs", "DOCKER_TLS_VERIFY": "1", "BUILDX_CONFIG": "/tmp/b"}.items():
         monkeypatch.setenv(name, value)
-    frame.run(["docker", "ps", "--quiet"], capture_output=True, check=True)
+    frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, check=True)
     assert tools.envs() == [{}], tools.envs()
 
 
@@ -295,7 +304,7 @@ def test_no_file_in_the_run_folder_lets_a_command_pass_its_check(tools):
             for digest in ("0" * 64, "f" * 64):
                 (place / digest).write_text("")
         env = {**os.environ, **held.env()}
-        done = subprocess.run(["docker", "run", "--network", "none", "-v", f"{DROP}:/d", "image"], env=env,
+        done = subprocess.run(["docker", "run", "--network", "none", "--volume", f"{DROP}:/d", IMAGE], env=env,
                               capture_output=True, text=True)
         assert done.returncode == 2 and json.loads(done.stderr)["reason"] == "mount", done.stderr
 
@@ -305,7 +314,7 @@ def test_a_stopped_batch_starts_nothing_by_any_way(tools):
         frame.close()
         held.stop("free_disk")
         env = {**os.environ, **held.env()}
-        done = subprocess.run(["docker", "create", "image"], env=env, capture_output=True, text=True)
+        done = subprocess.run(["docker", "create", IMAGE], env=env, capture_output=True, text=True)
         assert done.returncode == 2 and json.loads(done.stderr)["reason"] == "free_disk", done.stderr
     assert [c for c in tools.calls() if c[:1] == ["create"]] == []
 

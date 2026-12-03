@@ -107,6 +107,42 @@ PLACES: dict[tuple[str, str], str] = {
         "the frame's own tests, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame.py', 'test_the_container_command_of_a_frame_run_works_with_an_environment_of_its_own'):
         "the frame's own tests, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_a_volume_named_on_a_start_is_asked_for_the_batchs_mark'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_a_volume_whose_name_is_taken_is_not_made_again'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_no_refusal_ends_in_a_traceback'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_space_is_given_back_when_the_batch_made_a_container_whatever_its_files_hold'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_the_command_on_the_path_starts_nothing_for_a_batch_whose_process_is_gone'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_the_pilots_own_calls_reach_the_tool_by_its_fixed_path_with_the_built_environment'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_the_tool_is_started_with_an_environment_built_from_fixed_parts'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_what_no_start_of_the_repository_uses_is_not_in_the_table'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_what_only_code_may_pass_the_command_on_the_path_refuses'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_the_attack_template_asks_only_for_what_the_table_passes'):
+        "reads the attack template's words about containers; starts nothing",
+    ('bench/tests/test_frame_kinds.py', 'test_a_link_in_the_folder_a_copy_writes_into_does_not_lead_out_of_it'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_code_gives_the_strict_folder_that_the_command_on_the_path_may_not'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_every_start_the_frame_writes_fetches_no_image'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_every_start_the_frame_writes_has_no_network'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_the_command_on_the_path_caps_every_start'):
+        "the frame's tests by kind, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_kinds.py', 'test_no_folder_named_on_a_call_has_a_tools_own_folder_on_its_way'):
+        "names the folders the tools keep their settings in, to see that no folder on whose way one stands is named; starts nothing",
+    ('bench/tests/test_frame_kinds.py', 'test_the_breaking_rule_finds_the_places_written_here'):
+        "names places in the frame and the pilot that the breaking rule must find; starts nothing",
+    ('bench/tests/test_gemini.py', 'test_the_jobs_own_removal_reaches_the_container_tool_by_the_frames_fixed_place_and_not_by_the_path'):
+        "a stand-in container tool for the Gemini job's tests, and a container command on the path that must never run; starts nothing",
     ('bench/tests/test_frame_table.py', '<top>'):
         "the tests of the frame's table, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_table.py', 'made'):
@@ -121,7 +157,7 @@ PLACES: dict[tuple[str, str], str] = {
         "the tests of the frame's table, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_table.py', 'test_a_stopped_batch_starts_nothing_by_any_way'):
         "the tests of the frame's table, whose commands reach a stand-in through the frame",
-    ('bench/tests/test_frame_table.py', 'test_a_volume_given_the_short_way_is_written_the_long_way_and_only_ro_or_rw_follow_it'):
+    ('bench/tests/test_frame_table.py', 'test_a_volume_is_written_as_it_was_read_and_only_ro_or_rw_follow_it'):
         "the tests of the frame's table, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_table.py', 'test_copying_keeps_a_trailing_dot_and_checks_the_side_of_this_computer'):
         "the tests of the frame's table, whose commands reach a stand-in through the frame",

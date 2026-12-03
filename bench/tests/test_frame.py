@@ -31,6 +31,8 @@ from frame_standins import Standins
 BENCH = Path(__file__).resolve().parents[1]
 REPO = BENCH.parent
 GIB = 2**30
+# the image every start of the repository names, as the frame's table has it
+IMAGE = "dodam-bench/python:dev"
 
 
 @pytest.fixture
@@ -60,7 +62,7 @@ def this_computer(standins, monkeypatch) -> dict:
 
 def started(batch, *words: str) -> str:
     """Start a container through the stand-in, as a caller does: the frame's words, then the caller's run."""
-    done = batch.run(["docker", "create", "--name", "x", *words, "image", "true"],
+    done = batch.run(["docker", "create", "--name", "x", *words, IMAGE, "true"],
                           capture_output=True, text=True, check=True)
     return done.stdout.strip()
 
@@ -177,7 +179,7 @@ def test_a_batch_stops_itself_when_a_reading_crosses_its_line(this_computer, sta
         assert stops == [reason]
         assert ident not in [c["id"] for c in standins.containers()]
         with pytest.raises(frame.FrameStopped):
-            batch.run(["docker", "create", "image"], capture_output=True)
+            batch.run(["docker", "create", IMAGE], capture_output=True)
     finally:
         batch.close()
 
@@ -238,8 +240,8 @@ def test_a_second_batch_waits_and_is_then_refused_with_the_holders_process(stand
 
 
 def test_the_container_calls_of_one_process_are_one_batch_until_it_is_closed(standins):
-    frame.run(["docker", "create", "image"], capture_output=True, check=True)
-    frame.run(["docker", "run", "--rm", "image"], capture_output=True, check=True)
+    frame.run(["docker", "create", IMAGE], capture_output=True, check=True)
+    frame.run(["docker", "run", "--rm", IMAGE], capture_output=True, check=True)
     first, second = [c for c in standins.calls() if c[:1] in (["create"], ["run"])]
     assert "--label" in first and "--label" in second, (first, second)
     label = first[first.index("--label") + 1]
@@ -258,7 +260,7 @@ def test_a_process_inside_a_frame_run_joins_that_batch_and_waits_for_no_lock(sta
         from dodambench import frame
         frame.ROOT = Path({str(frame.ROOT)!r})
         frame.use_tools(docker={str(standins.bin / "docker")!r})
-        frame.run(["docker", "create", "image"], capture_output=True, check=True)
+        frame.run(["docker", "create", IMAGE], capture_output=True, check=True)
         Path({str(said)!r}).write_text(json.dumps(frame.current().run_id))
     ''')
     held = holder(standins, frame.ROOT, sys.executable, "-c", child)
@@ -277,7 +279,7 @@ def test_naming_another_run_in_the_environment_does_not_let_a_process_into_it(st
         wait_for(ready)
         monkeypatch.setenv("DODAM_FRAME_RUN", Path(f"{ready}.id").read_text().strip())
         with pytest.raises(frame.FrameRefused) as refused:
-            frame.run(["docker", "create", "image"], capture_output=True)
+            frame.run(["docker", "create", IMAGE], capture_output=True)
         assert refused.value.said["reason"] == "lock_held"
     finally:
         os.killpg(held.pid, signal.SIGKILL)
@@ -303,7 +305,7 @@ def test_the_end_collects_exactly_the_containers_it_started_by_their_id(standins
 
 def test_a_container_whose_id_never_reached_its_file_is_found_by_the_exact_mark_of_the_run(standins):
     batch = frame.Batch().open()
-    batch.run(["docker", "create", "image"], capture_output=True)  # made: and one killed before its id was written
+    batch.run(["docker", "create", IMAGE], capture_output=True)  # made: and one killed before its id was written
     standins.add_container("a" * 64, {"dodam.frame.run": batch.run_id})
     standins.add_container("b" * 64, {"dodam.frame.run": batch.run_id + "0"})
     batch.close()
@@ -334,7 +336,7 @@ def test_the_temporary_folder_of_a_batch_is_gone_at_its_end(standins):
 
 KILLED = '''
 set -e
-docker create --name a image true > /dev/null
+docker create --name a dodam-bench/python:dev true > /dev/null
 sleep 300 &
 echo $$ $! > {pids}
 echo $TMPDIR > {tmp}
@@ -450,7 +452,8 @@ def test_the_container_command_of_a_frame_run_works_with_an_environment_of_its_o
     """The Gemini job gives agy a fixed list of names; the command finds its batch without them."""
     with frame.Batch(shim=True) as batch:
         env = {"PATH": batch.env().get("PATH", ""), "FRAME_STANDIN": os.environ["FRAME_STANDIN"]}
-        made = subprocess.run(["docker", "create", "image"], env=env, capture_output=True, text=True)
+        made = subprocess.run(["docker", "create", "--memory", "256m", "--memory-swap", "256m", "--pids-limit", "64", IMAGE],
+                              env=env, capture_output=True, text=True)
         assert made.returncode == 0, made.stderr
         assert [c["labels"] for c in standins.containers()] == [{"dodam.frame.run": batch.run_id}]
 

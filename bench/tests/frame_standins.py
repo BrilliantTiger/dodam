@@ -1,6 +1,7 @@
 """Stand-ins for the container command, for the container machine's command and for the readings of this
-computer, so that the frame's tests run without a container. Each keeps what it was asked in a folder named by
-FRAME_STANDIN, and what it answers is set by the files a test leaves there."""
+computer, so that the frame's tests run without a container. Each keeps what it was asked in the folder data beside
+its own folder, found from its own path and not from the environment (the frame gives the tool none of the caller's),
+and what it answers is set by the files a test leaves there."""
 from __future__ import annotations
 
 import json
@@ -11,12 +12,14 @@ from pathlib import Path
 
 DOCKER = r'''
 import json, os, secrets, sys
-DATA = os.environ["FRAME_STANDIN"]
+DATA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 args = sys.argv[1:]
 with open(os.path.join(DATA, "calls.jsonl"), "a", encoding="utf-8") as handle:
     handle.write(json.dumps(args) + "\n")
 with open(os.path.join(DATA, "envs.jsonl"), "a", encoding="utf-8") as handle:
     handle.write(json.dumps({k: v for k, v in os.environ.items() if k.startswith(("DOCKER", "BUILDX"))}) + "\n")
+with open(os.path.join(DATA, "whole-envs.jsonl"), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(dict(os.environ)) + "\n")
 path = os.path.join(DATA, "containers.json")
 held = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else []
 vpath = os.path.join(DATA, "volumes.json")
@@ -110,13 +113,18 @@ elif args[:2] == ["volume", "rm"]:
     named = {a for a in args[2:] if not a.startswith("-")}
     volumes = [v for v in volumes if v["name"] not in named]
     save()
+elif args[:1] == ["ls"] or args[:2] == ["network", "ls"]:
+    # `container ls` (its first word is dropped above) or `network ls`: what a test sets the listing to, line by line
+    listed = os.path.join(DATA, ("network" if args[0] == "network" else "container") + "-ls.txt")
+    if os.path.exists(listed):
+        print(open(listed, encoding="utf-8").read(), end="")
 else:
     print("other")
 '''
 
 COLIMA = r'''
 import json, os, sys
-DATA = os.environ["FRAME_STANDIN"]
+DATA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 with open(os.path.join(DATA, "colima.jsonl"), "a", encoding="utf-8") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\n")
 if sys.argv[1:2] == ["status"]:
@@ -125,7 +133,7 @@ if sys.argv[1:2] == ["status"]:
 
 SYSCTL = r'''
 import os, sys
-DATA = os.environ["FRAME_STANDIN"]
+DATA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 place = os.path.join(DATA, "pressure")
 once = os.path.join(DATA, "pressure-fail-once")
 if os.path.exists(once):
@@ -138,7 +146,7 @@ print(open(place).read().strip())
 
 PGREP = r'''
 import os, sys
-DATA = os.environ["FRAME_STANDIN"]
+DATA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 place = os.path.join(DATA, "fseventsd-pids")
 pids = open(place).read().split() if os.path.exists(place) else []
 print("\n".join(pids))
@@ -147,7 +155,7 @@ sys.exit(0 if pids else 1)
 
 TOP = r'''
 import os, sys
-DATA = os.environ["FRAME_STANDIN"]
+DATA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 pid = sys.argv[sys.argv.index("-pid") + 1]
 place = os.path.join(DATA, f"mem-{pid}")
 if not os.path.exists(place):
@@ -197,9 +205,18 @@ class Standins:
         place = self.data / "envs.jsonl"
         return [json.loads(line) for line in place.read_text().splitlines()] if place.exists() else []
 
+    def whole_envs(self) -> list[dict]:
+        """The whole environment the container tool was started with, call by call."""
+        place = self.data / "whole-envs.jsonl"
+        return [json.loads(line) for line in place.read_text().splitlines()] if place.exists() else []
+
     def tools(self) -> dict[str, str]:
         """The stand-ins by the names the frame knows its tools by."""
         return {name: str(self.bin / name) for name in ("docker", "colima", "sysctl", "pgrep", "top")}
+
+    def list_as(self, kind: str, text: str) -> None:
+        """What the tool lists for `container ls` or `network ls`."""
+        (self.data / f"{kind}-ls.txt").write_text(text, encoding="utf-8")
 
     def calls(self) -> list[list[str]]:
         place = self.data / "calls.jsonl"

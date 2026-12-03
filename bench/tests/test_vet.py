@@ -307,6 +307,15 @@ def fake_docker(tmp_path, monkeypatch, frame_apart):
     # the frame starts the container tool itself, so the stand-in is given to it, not put on the path
     from dodambench import frame
     before = frame.use_tools(docker=str(bin_dir / "docker"))
+    # the frame gives the tool none of the caller's environment; the stand-in's own three settings, which no real
+    # tool reads, are added to what the frame builds, so that each test can still set them
+    built = frame.tool_env
+
+    def with_the_stand_ins_settings(*given):
+        env = built(*given)
+        env.update({name: os.environ[name] for name in ("FAKE_LEAVES", "FAKE_LOG", "FAKE_EXIT") if name in os.environ})
+        return env
+    monkeypatch.setattr(frame, "tool_env", with_the_stand_ins_settings)
     monkeypatch.setenv("FAKE_LEAVES", str(leaves))
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "docker.log"))
     yield leaves
