@@ -1186,11 +1186,15 @@ class ReadyTables:
 
 
 def break_ps(monkeypatch, how):
-    """Make every `ps` this process starts fail: it cannot be started, or it exits with status 1."""
+    """Make every `ps` this process starts fail: it cannot be started, or it exits with status 1. One reading is
+    left as it is: the frame's reading of the start of its batch's own process (this process), which it makes when
+    the batch opens, before Harbor starts; a batch that cannot make it does not open, which the frame's own tests
+    show."""
     real = subprocess.run
 
     def run(args, *a, **kw):
-        if args and str(args[0]).rsplit("/", 1)[-1] == "ps":
+        if args and str(args[0]).rsplit("/", 1)[-1] == "ps" and \
+                list(args[1:]) != ["-o", "lstart=", "-p", str(os.getpid())]:
             if how == "cannot-start":
                 raise BlockingIOError(11, "Resource temporarily unavailable")
             return subprocess.CompletedProcess(args, 1, "" if kw.get("text") else b"", "" if kw.get("text") else b"")

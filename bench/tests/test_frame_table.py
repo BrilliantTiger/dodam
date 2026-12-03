@@ -76,7 +76,7 @@ ROWS = [
       "--label", "dodam-gemini-run=0123456789abcdef", "dodam-bench/python:dev", "sh", "-c", "exec sh /tests/test.sh"],
      ["create", "--name", "a", "--network", "none", "--user", "0", "--memory", "256m", "--memory-swap", "256m",
       "--cpus", "2", "--pids-limit", "64", "--tmpfs", "/dodam-cases:rw,exec,nosuid,nodev,size=32m,nr_inodes=20000,mode=0711",
-      "--env", "DODAM_APP_USER=agent", "--security-opt", "seccomp=unconfined", "--cap-add", "LINUX_IMMUTABLE",
+      "-e", "DODAM_APP_USER=agent", "--security-opt", "seccomp=unconfined", "--cap-add", "LINUX_IMMUTABLE",
       "--label", "dodam-gemini-run=0123456789abcdef", "dodam-bench/python:dev", "sh", "-c", "exec sh /tests/test.sh"]),
     (["docker", "run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", IMAGE, "-c", "print(1)"],
      ["run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", IMAGE, "-c", "print(1)"]),
@@ -168,7 +168,7 @@ def test_no_word_reaches_the_tool_that_was_not_written_from_the_table(tools):
     [call] = [c for c in tools.calls() if c[:1] == ["run"]]
     # what follows the image runs inside the container and is passed as it was; nothing before it is the caller's
     rest = own_words_left_out(call)
-    assert rest[1:rest.index(IMAGE)] == ["--rm", "--env", "A=1", "--volume", "asked:/a", "--network", "none"], call
+    assert rest[1:rest.index(IMAGE)] == ["--rm", "-e", "A=1", "--volume", "asked:/a", "--network", "none"], call
     assert call[call.index(IMAGE) + 1:] == ["--weird", "-v", "/:/x"], call
 
 

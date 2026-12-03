@@ -336,7 +336,7 @@ def test_the_temporary_folder_of_a_batch_is_gone_at_its_end(standins):
 
 KILLED = '''
 set -e
-docker create --name a dodam-bench/python:dev true > /dev/null
+docker create --name a --memory 64m --memory-swap 64m --pids-limit 64 dodam-bench/python:dev true > /dev/null
 sleep 300 &
 echo $$ $! > {pids}
 echo $TMPDIR > {tmp}
