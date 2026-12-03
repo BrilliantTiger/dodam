@@ -544,6 +544,24 @@ def test_the_attack_batch_takes_the_jobs_tools_puts_its_command_first_and_ends_w
         assert env == {"PATH": "/usr/bin"} and job._BATCH == []
 
 
+def test_a_fault_while_the_attack_batch_ends_reaches_the_job(tools, tmp_path, monkeypatch):
+    job = _job()
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    settings = types.SimpleNamespace(frame_root=str(frame.ROOT), frame_tools=tools.tools())
+    real_close = frame.Batch.close
+
+    def failing(self) -> None:
+        real_close(self)
+        raise RuntimeError("the end of the batch failed")
+    monkeypatch.setattr(frame.Batch, "close", failing)
+    with pytest.raises(RuntimeError, match="the end of the batch failed"):
+        with job.attack_batch("attack", {"PATH": "/usr/bin:/bin"}, repo, settings) as env:
+            run = env["DODAM_FRAME_RUN"]
+    assert job._BATCH == []
+    assert not (frame.ROOT / "runs" / run).exists()
+
+
 def test_the_jobs_removal_by_its_runs_label_reaches_the_tool_with_the_frames_environment_and_records_it(
         tools, tmp_path, monkeypatch):
     job = _job()

@@ -239,17 +239,25 @@ PLACES: dict[tuple[str, str], str] = {
         "a stand-in container tool that answers what a test of the frame sets; starts nothing",
     ('bench/tests/test_frame_lines.py', 'test_a_batch_of_a_process_ends_it_at_a_request_to_end_unless_the_process_answers_that_itself'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_batch_whose_record_cannot_be_read_starts_stops_and_ends_by_what_it_holds_itself'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_batch_whose_record_says_it_stopped_starts_nothing'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_block_of_work_takes_the_batch_already_open_or_one_of_its_own_that_ends_with_it'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_call_of_the_frame_that_does_not_end_is_bounded_by_its_seconds_or_by_the_settings'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_command_of_no_words_is_refused_as_one_that_does_not_begin_with_the_tool'):
+        "reads the words of a refusal that name the container tool; starts nothing",
     ('bench/tests/test_frame_lines.py', 'test_a_copy_names_one_container_of_the_batch_and_a_side_of_this_computer_in_the_allowed_folders'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_copy_to_or_from_the_root_is_refused_in_words_that_name_the_root'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_folder_in_the_batchs_own_temporary_folder_is_its_own_whatever_its_path_names'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_mark_is_read_only_from_an_answer_that_succeeded'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_question_asked_while_the_process_has_its_batch_goes_through_that_batch'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_question_takes_no_lock_and_opens_no_batch_unless_it_names_a_folder'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
@@ -262,6 +270,8 @@ PLACES: dict[tuple[str, str], str] = {
     ('bench/tests/test_frame_lines.py', 'test_in_the_automatic_check_the_programs_container_command_refuses_every_call'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_space_is_given_back_only_on_this_computer_with_the_machine_running_and_no_container_running'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_space_is_not_given_back_without_an_answer_of_each_tool_and_a_trim_without_answer_is_said'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_the_allowed_folders_are_judged_once_for_a_command_and_on_every_command_that_names_one'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
