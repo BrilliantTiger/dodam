@@ -1,3 +1,5 @@
+# On a side branch only, never merged: the job times. The head's jobs measured in this push, each as many
+# times as asked, and the head's own workflow put back in place for the tests that read it.
 # Runs the benchmark tool's tests on every push to any branch and on every pull request.
 # Pull requests from forks get a read-only token and no secrets, and this workflow needs neither.
 name: ci
@@ -18,165 +20,6 @@ env:
   DODAM_PILOT_VARIANTS: skip
 
 jobs:
-  bench:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Install the judge's pinned packages
-        working-directory: bench
-        run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Install the pinned Harbor
-        working-directory: bench
-        run: |
-          python -m venv .harbor-venv
-          .harbor-venv/bin/python -m pip install --quiet --require-hashes --only-binary=:all: -r harbor/requirements.txt
-      - name: Check that the leak test catches the released Harbor
-        working-directory: bench
-        run: |
-          set +e
-          out=$(python -m pytest -q -p no:cacheprovider "tests/test_harbor_patch.py::test_a_listed_credential_stays_off_the_command_line_and_reaches_the_docker_cli_environment" 2>&1)
-          code=$?
-          set -e
-          if [ "$code" -ne 1 ] || ! printf '%s' "$out" | grep -q "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-PROBE"; then
-            printf '%s\n' "$out"
-            echo "The leak test did not find the made-up secret on the command line of the released Harbor."
-            exit 1
-          fi
-          echo "As expected, the leak test fails on the released Harbor: the made-up secret is on the command line."
-      - name: Apply Dodam's patch to Harbor
-        working-directory: bench
-        run: python -m dodambench.harbor_patch apply
-      # The tests that judge inside a container are skipped here, where the image is not built; the
-      # job below runs them. The desk's own tests run in the job "desk" of the workflow "site", so that
-      # this job stays inside its line for job times. For the same reason
-      # the tests of the command-line judge run in two processes beside the others, each with one share of that
-      # file (the option --share of the tests' conftest);
-      # the step fails where any of the three fails. The three are started together; each prints a line for
-      # each test, unbuffered and marked, so that the job's log keeps them all also when the job is cut off,
-      # and each has a temporary base of its own outside the repository. After them the cases listed in the
-      # tests' run-alone.txt run alone, one after another, with nothing else of the job beside them: by the rule
-      # for the room their figures left too little room under three processes; the step fails where they fail.
-      - name: Run the tests
-        working-directory: bench
-        env:
-          PYTHONUNBUFFERED: "1"
-        run: |
-          base=$(mktemp -d)
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv --share 1/2 --basetemp="$base/judge-1" tests/test_cli_judge.py 2>&1 | sed -u "s/^/judge 1| /" ) &
-          first=$!
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv --share 2/2 --basetemp="$base/judge-2" tests/test_cli_judge.py 2>&1 | sed -u "s/^/judge 2| /" ) &
-          second=$!
-          set +e
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider --basetemp="$base/rest" --ignore=tests/test_gemini.py --ignore=tests/test_desk.py --ignore=tests/test_desk_lock.py --ignore=tests/test_cli_judge.py 2>&1 | sed -u "s/^/rest| /" )
-          rest=$?
-          wait "$first"
-          judged_1=$?
-          wait "$second"
-          judged_2=$?
-          echo "The three processes ended: rest $rest, judge 1 $judged_1, judge 2 $judged_2"
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv --alone --basetemp="$base/alone" tests/test_cli_judge.py 2>&1 | sed -u "s/^/alone| /" )
-          alone=$?
-          echo "The part alone ended: $alone"
-          [ "$rest" -eq 0 ] && [ "$judged_1" -eq 0 ] && [ "$judged_2" -eq 0 ] && [ "$alone" -eq 0 ]
-
-  # For every test about the pilot, one broken variant of the files; each test must fail on its variant.
-  # It needs only the test runner, and it runs beside the job above so that neither comes near its time limit.
-  # The checks on the Gemini job (tools/gemini) run here as well: they need only the test runner and git. Measured
-  # on 19 November 2026: in the job above, when they all failed before the job existed, that job took 7 minutes
-  # 29 seconds of its 15; here, passing, 103 of them took 32 seconds and this whole job 2 minutes 18 seconds.
-  variants:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      DODAM_PILOT_VARIANTS: run
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Install the judge's pinned packages
-        working-directory: bench
-        run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Check that every pilot test fails on its broken variant
-        working-directory: bench
-        run: |
-          out=$(python -m pytest -q -p no:cacheprovider -rs tests/test_pilot_variants.py 2>&1) || { printf '%s\n' "$out"; exit 1; }
-          printf '%s\n' "$out"
-          if printf '%s' "$out" | grep -q "skipped"; then
-            echo "A part of the variants check was skipped in the job that is there to run it."
-            exit 1
-          fi
-      - name: Run the checks on the Gemini job
-        working-directory: bench
-        run: python -m pytest -q -p no:cacheprovider tests/test_gemini.py
-
-  # The estimates' recorded outputs, worked out again in full: every seed and every case, not only the first
-  # seed that the tests recompute. The scripts use the standard library only.
-  recorded:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        # Each check is spread over machines so that every job ends well inside half of its limit.
-        check:
-          - pilot_replan.py --check --part schedule
-          - pilot_replan.py --check --part forecast
-          - claude_only.py --check --part 1/3
-          - claude_only.py --check --part 2/3
-          - claude_only.py --check --part 3/3
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Check that the recorded output is what the script gives
-        working-directory: tools/plan
-        run: python ${{ matrix.check }}
-
-  # What a judged program, its build and a served web program can reach, tried from inside the
-  # verifier's container: the judge runs as root in a container of the Python image, without network
-  # and under caps, as the verifier does. The other six images are checked on the project's own
-  # machine, where they are already built.
-  # An ordinary run ends in less than half of the time limit. The rest is room for a run in which tests
-  # fail: a failing test in a container waits out its own time limit before it reports.
-  attacks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Install the judge's pinned packages
-        working-directory: bench
-        run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Build the Python language image
-        working-directory: bench/images
-        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      # Inside the frame through which every container is started, as on the project's own machine: here without
-      # that machine's readings, which the frame makes on macOS only. The frame's command first on the path refuses
-      # every call here: the tests reach the container tool only through the frame's code, so that a start in any
-      # other spelling is refused when it runs. Building the image, above, is the one step outside it.
-      - name: Run the tests that judge inside the image
-        working-directory: bench
-        run: python -m dodambench.frame run --refuse-all -- python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
-
   # Every protection of the judging is broken in turn, in a copy; a test must then fail. A
   # protection that can be removed without a test noticing fails this job.
   # The list runs in parts, each on a machine of its own, at the same time: an entry's part is given by its
@@ -215,6 +58,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
+        run: |
+          git show 71a8d8c7880994a1f7291e9a5727837ba1dc5b6f:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -229,18 +76,75 @@ jobs:
         working-directory: bench
         run: python -m dodambench.frame run --refuse-all -- python experiments/check_protections.py --part ${{ matrix.part }}
 
-  protections:
+  # What a judged program, its build and a served web program can reach, tried from inside the
+  # verifier's container: the judge runs as root in a container of the Python image, without network
+  # and under caps, as the verifier does. The other six images are checked on the project's own
+  # machine, where they are already built.
+  # An ordinary run ends in less than half of the time limit. The rest is room for a run in which tests
+  # fail: a failing test in a container waits out its own time limit before it reports.
+  attacks:
     runs-on: ubuntu-24.04
-    needs: protection-parts
-    if: always()
-    timeout-minutes: 5
+    timeout-minutes: 60
     steps:
-      - name: Pass only when every part passed
-        env:
-          RESULT: ${{ needs.protection-parts.result }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
         run: |
-          echo "The parts ended: $RESULT"
-          test "$RESULT" = success
+          git show 71a8d8c7880994a1f7291e9a5727837ba1dc5b6f:.github/workflows/ci.yml > .github/workflows/ci.yml
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Build the Python language image
+        working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      # Inside the frame through which every container is started, as on the project's own machine: here without
+      # that machine's readings, which the frame makes on macOS only. The frame's command first on the path refuses
+      # every call here: the tests reach the container tool only through the frame's code, so that a start in any
+      # other spelling is refused when it runs. Building the image, above, is the one step outside it.
+      - name: Run the tests that judge inside the image
+        working-directory: bench
+        run: python -m dodambench.frame run --refuse-all -- python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
+
+  # What a judged program, its build and a served web program can reach, tried from inside the
+  # verifier's container: the judge runs as root in a container of the Python image, without network
+  # and under caps, as the verifier does. The other six images are checked on the project's own
+  # machine, where they are already built.
+  # An ordinary run ends in less than half of the time limit. The rest is room for a run in which tests
+  # fail: a failing test in a container waits out its own time limit before it reports.
+  attacks-b:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
+        run: |
+          git show 71a8d8c7880994a1f7291e9a5727837ba1dc5b6f:.github/workflows/ci.yml > .github/workflows/ci.yml
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Build the Python language image
+        working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      # Inside the frame through which every container is started, as on the project's own machine: here without
+      # that machine's readings, which the frame makes on macOS only. The frame's command first on the path refuses
+      # every call here: the tests reach the container tool only through the frame's code, so that a start in any
+      # other spelling is refused when it runs. Building the image, above, is the one step outside it.
+      - name: Run the tests that judge inside the image
+        working-directory: bench
+        run: python -m dodambench.frame run --refuse-all -- python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
 
   second-lines:
     runs-on: ubuntu-24.04
@@ -255,6 +159,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
+        run: |
+          git show 71a8d8c7880994a1f7291e9a5727837ba1dc5b6f:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
