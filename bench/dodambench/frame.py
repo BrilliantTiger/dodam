@@ -375,7 +375,7 @@ START_OPTIONS = {
     "--cpus": (("--cpus",), r"[1-9]\d?"),
     "--pids-limit": (("--pids-limit",), r"[1-9]\d{0,5}"),
     "--tmpfs": (("--tmpfs",), CASES_FOLDER + "|" + STRICT_TIMES),
-    "--env": (("-e",), r"[A-Z_][A-Z0-9_]*=[^\n\r\x00]*"),
+    "-e": (("-e",), r"[A-Z_][A-Z0-9_]*=[^\n\r\x00]*"),
     "--volume": (("--volume",), r"[^:\s\x00]+:/[^:\s\x00]*(?::(?:ro|rw))?"),
     "--entrypoint": (("--entrypoint",), r"/opt/judge/bin/python"),
     "--security-opt": (("--security-opt",), r"seccomp=unconfined"),
