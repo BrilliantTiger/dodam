@@ -64,7 +64,10 @@ STATE_FILE = "state.json"
 CREDENTIAL_NAMES = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # Host variables that could steer the agent to another credential or provider.
 DROPPED_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "CLAUDE_FORCE_", "OPENAI_", "CODEX_", "GEMINI_",
-                        "GOOGLE_API", "AWS_BEARER", "PYTHON")  # PYTHON*: Harbor's Python must load the checked Harbor
+                        "GOOGLE_API", "AWS_BEARER", "PYTHON",  # PYTHON*: Harbor's Python must load the checked Harbor
+                        "DOCKER_", "COMPOSE_", "BUILDX_")  # nothing points Harbor's container tool elsewhere
+# Ids of containers and networks as the container tool lists them, short or whole.
+LISTED_ID = re.compile(r"[0-9a-f]{12,64}")
 
 
 class PilotError(Exception):
@@ -571,8 +574,18 @@ def _errors(stop_request: StopRequest | None) -> list[str] | None:
     return stop_request.errors if stop_request is not None else None
 
 
+def _docker(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """The pilot's own calls of the container tool, outside the frame's table (Harbor's containers carry no mark
+    of the frame): the tool at the frame's fixed place, with the environment the frame builds, never one found on
+    the path."""
+    program = frame.tool("docker")
+    if program is None:
+        raise PilotError("the container tool is not at its fixed place")
+    return subprocess.run([program, *args], env=frame.tool_env(), **kwargs)
+
+
 def image_present(image: str) -> None:
-    result = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
+    result = _docker(["image", "inspect", image], capture_output=True)
     if result.returncode != 0:
         raise PilotError(f"the image {image} is not in Docker; build it from bench/images (see its README)")
 
@@ -613,16 +626,16 @@ class DockerContainers:
     """The containers and networks Harbor's Docker environments create, found by compose project."""
 
     def _by_project(self, kind: str) -> dict[str, list[str]]:
-        cmd = ["docker", kind, "ls", "-a"] if kind == "container" else ["docker", kind, "ls"]
+        cmd = [kind, "ls", "-a"] if kind == "container" else [kind, "ls"]
         cmd += ["--filter", "label=com.docker.compose.project",
                 "--format", '{{.ID}} {{.Label "com.docker.compose.project"}}']
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        result = _docker(cmd, capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
             raise PilotError(f"cannot list Docker {kind}s: {result.stderr.strip()[:200]}")
         projects: dict[str, list[str]] = {}
         for line in result.stdout.splitlines():
             ident, _, project = line.strip().partition(" ")
-            if ident and project:
+            if LISTED_ID.fullmatch(ident) and project:
                 projects.setdefault(project, []).append(ident)
         return projects
 
@@ -634,10 +647,10 @@ class DockerContainers:
         projects that still have containers."""
         for project, ids in self._by_project("container").items():
             if project.startswith(prefix):
-                subprocess.run(["docker", "rm", "-f", *ids], capture_output=True, timeout=300)
+                _docker(["rm", "--force", "--", *ids], capture_output=True, timeout=300)
         for project, ids in self._by_project("network").items():
             if project.startswith(prefix):
-                subprocess.run(["docker", "network", "rm", *ids], capture_output=True, timeout=120)
+                _docker(["network", "rm", "--", *ids], capture_output=True, timeout=120)
         return self.leftovers(prefix)
 
 

@@ -181,9 +181,18 @@ jobs:
   # protection that can be removed without a test noticing fails this job.
   # The list runs in parts, each on a machine of its own, at the same time: an entry's part is given by its
   # first named test, so it keeps its part when others come in. Each part first runs, with nothing taken out,
-  # the tests its own entries name. The line for job times: over a job's last 20 green first attempts the median
-  # takes at most 0.42 of the time limit and the largest at most 0.58; 0.42 is one over 1.31 times 1.82, the
-  # factor of the slowest runner seen times the factor of a run in which tests fail. Beyond that the limit holds
+  # the tests its own entries name. The line for job times is read for one job at one head: its six first attempts
+  # at that head, against that head's limit; runs at other heads, of other branches or under an earlier limit are
+  # not counted. The median of the six (the mean of the third and the fourth) takes at most 0.42 of the limit and
+  # the largest at most 0.58; 0.42 is one over 1.31 times 1.82, the factor of the slowest runner seen times the
+  # factor of a run in which tests fail. On main a job is read from its push runs since the last merge that brought
+  # it six such attempts, filled up to six from that pull request's latest runs; the reading is made by hand at
+  # each merge, and the check calls no service of GitHub's for it. Over the line, a work item is opened at once,
+  # and no change that makes the job longer is merged until it is closed. A pull request brings six first attempts
+  # at its own head for a job when it changes the job's steps or limit, when it changes the frame through which
+  # containers start or the judge, or when it changes the code or tests the job's steps run and the job's first
+  # attempt at its head took more than 0.30 of the limit: 0.42 less 0.12, the most a first attempt was seen below
+  # the median of its job (recorded, its slowest part: 2.8 against 4.5 of 15 minutes). Beyond that the limit holds
   # room for one test that does not end: the tool gives it up after 15 minutes, or 28 for the tests run with
   # nothing taken out, and fails in its own words. So the limit is the smallest multiple of 5 minutes at least the
   # median over 0.42, the largest over 0.58, the largest and 20, and half a minute of set-up, 28 and 5 more. Over

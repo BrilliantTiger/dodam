@@ -840,6 +840,9 @@ def gate(settings: Settings, state: dict[str, object]) -> str | None:
 # --- Running agy ----------------------------------------------------------------------------------------
 
 _RUNNING: dict[int, subprocess.Popen[bytes]] = {}
+# The frame's batch of an attack run while it is open: agy's group is written into its record, so that a later batch
+# ends what is left of it if this job is killed outright.
+_BATCH: list = []
 MINUTE = 60
 
 
@@ -964,6 +967,9 @@ def run_agy(
             start_new_session=True, close_fds=True, pass_fds=(lock,),
         )
         _RUNNING[proc.pid] = proc
+        for held in _BATCH:
+            if hasattr(held, "record_group"):  # a batch of the job's own; a run the job is inside keeps its own record
+                held.record_group(proc.pid)
         timed_out = False
         began = time.monotonic()
         told = 0
@@ -1004,8 +1010,6 @@ def run_agy(
 # --- Containers an attack run leaves --------------------------------------------------------------------
 
 RUN_LABEL_KEY = "dodam-gemini-run"
-# What the container tool needs to find where its containers run, beside the names agy gets.
-CONTAINER_NAMES = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")
 CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
 
 
@@ -1058,11 +1062,13 @@ def attack_batch(kind: str, env: dict[str, str], repo: Path, settings: Settings)
     except frame.FrameRefused as exc:
         raise JobError("container_frame", ["container_frame", str(exc.said.get("reason"))]) from exc
     try:
+        _BATCH.append(given)
         path = env.get("PATH", "")
         if (given.folder / "bin" / "docker").exists():
             path = f"{given.folder / 'bin'}{os.pathsep}{path}"
-        yield {**env, "DODAM_FRAME_RUN": given.run_id, "PATH": path}
+        yield {**env, "DODAM_FRAME_RUN": given.run_id, "PATH": path, "TMPDIR": str(given.tmp)}
     finally:
+        _BATCH.clear()
         held.__exit__(None, None, None)
 
 
@@ -1087,16 +1093,20 @@ def _container_tool(argv: list[str], env: dict[str, str], seconds: int) -> str:
     return proc.stdout
 
 
-def remove_run_containers(run_label: str, answer: Path, seconds: int) -> None:
+def remove_run_containers(run_label: str, answer: Path, seconds: int, settings: Settings) -> None:
     """After an attack run, however it ended: remove the containers that carry this run's label, and no other.
-    Two calls of the container tool at most, each within its bound of time. What happened is recorded in the
+    Two calls of the container tool at most, each within its bound of time. The tool is the frame's, at its fixed
+    place and with the environment the frame builds, never one found on the path. What happened is recorded in the
     answer folder; a missing tool, a fault or a record that cannot be written changes nothing else about the run."""
     record: dict[str, object] = {"label": run_label, "found": [], "removed": [], "fault": None}
     try:
-        program = shutil.which("docker", path=os.environ.get("PATH"))
+        frame = container_frame()
+        if settings.frame_tools:
+            frame.use_tools(**settings.frame_tools)
+        program = frame.tool("docker")
         if program is None:
             raise ContainerFault("no_container_tool")
-        env = {name: os.environ[name] for name in (*PASSED_THROUGH, *CONTAINER_NAMES) if name in os.environ}
+        env = frame.tool_env()
         listed = _container_tool(
             [program, "ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={run_label}"], env, seconds,
         )
@@ -1524,7 +1534,7 @@ def _job(
         finally:
             # However the run ended (an answer, its time up, an error, a signal), its containers go.
             if kind == "attack" and result["ran"]:
-                remove_run_containers(run_label, answer, settings.container_seconds)
+                remove_run_containers(run_label, answer, settings.container_seconds, settings)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     status, reasons, response = interpret(run, settings.max_answer_bytes)

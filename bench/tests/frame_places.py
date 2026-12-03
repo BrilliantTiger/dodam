@@ -33,10 +33,8 @@ PLACES: dict[tuple[str, str], str] = {
         "the pilot's named exception: lists Harbor's compose containers by their compose project, which carry no mark of the frame",
     ('bench/dodambench/pilot.py', 'harbor_command'):
         "names Harbor's docker environment on Harbor's command line; Harbor starts its containers through compose, the pilot's named exception",
-    ('bench/dodambench/pilot.py', 'image_present'):
-        'the pilot asks whether an image is there before it starts; it asks and starts nothing',
-    ('bench/dodambench/pilot.py', 'remove'):
-        "the pilot's named exception: removes Harbor's compose containers of its own trials by their compose projects, inside the frame's batch",
+    ('bench/dodambench/pilot.py', '_docker'):
+        "the pilot's own calls outside the table (whether an image is there; Harbor's compose containers, which carry no mark of the frame, listed and removed by their compose projects inside the frame's batch): the tool at the frame's fixed place, with the frame's environment",
     ('bench/dodambench/vet.py', 'docker_create_cmd'):
         "writes the words of the vetting tool's container, which go to the frame's run only",
     ('bench/dodambench/vet.py', 'judge_in_image'):
