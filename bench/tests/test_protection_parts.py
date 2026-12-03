@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import note_room
+
 BENCH = Path(__file__).resolve().parents[1]
 CI = BENCH.parent / ".github" / "workflows" / "ci.yml"
 
@@ -344,9 +346,13 @@ def test_the_run_with_nothing_taken_out_is_given_up_at_its_bound_though_a_descen
     started = time.monotonic()
     code = check.main(["--part", "1/1"])
     took = time.monotonic() - started
+    said = json.loads(capsys.readouterr().out)
+    given_up = [bad.get("what") for bad in said.get("not_pinned", [])] == [
+        f"the tests the entries name did not end within {BOUND} s with every protection in place"]
+    # the bound ran out where the run was given up at it: where an idle machine stands
+    note_room("seconds", took, f"< {BOUND + MARGIN}", start=BOUND if given_up else 0)
     assert took < BOUND + MARGIN, f"the tool came back after {took:.1f} s for a bound of {BOUND} s"
     assert code == 1
-    said = json.loads(capsys.readouterr().out)
     assert said.get("pinned") == 0
     assert [bad.get("what") for bad in said.get("not_pinned", [])] == [
         f"the tests the entries name did not end within {BOUND} s with every protection in place"]
@@ -359,6 +365,7 @@ def test_a_variant_whose_test_leaves_a_descendant_holding_the_output_is_given_up
     started = time.monotonic()
     result = check.check(check.protections()[0])
     took = time.monotonic() - started
+    note_room("seconds", took, f"< {BOUND + MARGIN}", start=BOUND if result["verdict"] == "the tests did not end" else 0)
     assert took < BOUND + MARGIN, f"the tool came back after {took:.1f} s for a bound of {BOUND} s"
     assert result["verdict"] == "the tests did not end"
 
@@ -369,8 +376,10 @@ def test_a_variant_whose_test_leaves_a_descendant_holding_the_output_is_given_up
 def job_block(name: str) -> str:
     text = CI.read_text(encoding="utf-8")
     jobs = text.split("\njobs:\n", 1)[1]
+    # a name that stood twice would let one of its two texts go unread: it stands exactly once
+    times = len(re.findall(rf"(?m)^  {re.escape(name)}:$", jobs))
+    assert times == 1, f"the job {name} stands {times} times in the workflow"
     found = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs)
-    assert found, f"the workflow has no job {name}"
     return found.group(1)
 
 
@@ -395,6 +404,36 @@ def test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part():
     assert limit * 60 >= 30 + 1680 + 300
     # the image the container tests need is built in every leg
     assert "run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .\n" in block
+
+
+def test_the_top_of_the_workflow_is_exactly_this_text():
+    """Everything above the jobs, written out: the events it runs on, its token's permissions, which runs cancel
+    each other, and the settings every job gets. A change there reaches every job, required or not, so it is a change
+    of this test."""
+    text = CI.read_text(encoding="utf-8")
+    assert text.count("\njobs:\n") == 1
+    assert text.split("\njobs:\n", 1)[0] + "\njobs:\n" == (
+        "# Runs the benchmark tool's tests on every push to any branch and on every pull request.\n"
+        '# Pull requests from forks get a read-only token and no secrets, and this workflow needs neither.\n'
+        'name: ci\n'
+        '\n'
+        'on:\n'
+        '  push:\n'
+        '  pull_request:\n'
+        '\n'
+        'permissions:\n'
+        '  contents: read\n'
+        '\n'
+        'concurrency:\n'
+        '  group: ci-${{ github.ref }}\n'
+        '  cancel-in-progress: true\n'
+        '\n'
+        '# The check that breaks the pilot\'s files once per test runs in the job "variants", beside the other tests.\n'
+        'env:\n'
+        '  DODAM_PILOT_VARIANTS: skip\n'
+        '\n'
+        'jobs:\n'
+    )
 
 
 def test_the_parts_job_is_exactly_this_text():

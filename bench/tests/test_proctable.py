@@ -12,6 +12,8 @@ import uuid
 
 import pytest
 
+from conftest import note_room
+
 try:
     from dodambench import proctable
 except ImportError:  # each test then fails on its own instead of stopping the whole run
@@ -49,6 +51,7 @@ def wait_for(cond, seconds=10.0):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if cond():
+            note_room("seconds until it came", time.monotonic() - (end - seconds), f"< {seconds:g}")
             return True
         time.sleep(0.01)
     return cond()
