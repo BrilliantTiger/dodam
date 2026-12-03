@@ -39,8 +39,9 @@ from typing import Callable, Iterable
 from .convert import to_harbor
 from .harbor_patch import HarborSetupError, check as harbor_setup_check
 from .languages import LANGUAGES
+from .places import output_problem, task_is_private
 from .proctable import ProcessTableWatch, process_table
-from .task import load_task
+from .task import load_task, validate
 
 BENCH = Path(__file__).resolve().parents[1]
 REPO = BENCH.parent  # a token file inside it is refused
@@ -1115,6 +1116,19 @@ class Guard:
             raise GuardError(self.path, f"cannot be written ({err.strerror})", WRITE_ADVICE) from None
 
 
+# Of a run of a private task the guard's file holds these five fields and nothing else: the file stands beside the
+# token, outside the private checkout, because it must count every run of the account.
+PRIVATE_GUARD_FIELDS = ("id", "started_at", "max_seconds", "ended_at", "agent_seconds")
+
+
+def guard_form(entry: dict) -> dict:
+    """What the guard's file holds of a run: a public task's entry whole; of a private task's run the five fields.
+    The entry in memory keeps the language for the messages."""
+    if not entry.get("private_task"):
+        return entry
+    return {key: entry[key] for key in PRIVATE_GUARD_FIELDS}
+
+
 def end_guard_run(guard: Guard, entry: dict, ended_at: float, agent_seconds: float) -> tuple[list[dict], str | None]:
     """Give the run its end in the guard file. When that fails the run stays counted at its whole possible
     duration, and the returned problem stops the batch."""
@@ -1123,7 +1137,7 @@ def end_guard_run(guard: Guard, entry: dict, ended_at: float, agent_seconds: flo
               "agent_seconds": round(float(agent_seconds), 1)}
     try:
         with guard.locked():
-            runs = [r for r in guard.read() if r.get("id") != entry["id"]] + [closed]
+            runs = [r for r in guard.read() if r.get("id") != entry["id"]] + [guard_form(closed)]
             guard.write(runs, ended_at)
         return runs, None
     except GuardError as err:
@@ -1311,6 +1325,9 @@ def run_pilot(task_path: Path, languages: list[str], out_root: Path, token_file:
     if not max_agent_minutes_per_5h > 0:
         raise PilotError(f"the five-hour guard must allow some agent minutes, not {max_agent_minutes_per_5h:g}")
     task = load_task(Path(task_path))
+    refused = "; ".join(validate(task)) or output_problem(task, out_root, "pilot's output")
+    if refused:
+        raise PilotError(refused)
     for lang in languages:
         if lang not in LANGUAGES or lang not in task.languages:
             raise PilotError(f"task {task.id} does not run in {lang}")
@@ -1331,7 +1348,9 @@ def run_pilot(task_path: Path, languages: list[str], out_root: Path, token_file:
     batch.mkdir(parents=True, exist_ok=True)
     windows = load_state(out_root)
     guard = Guard(guard_path(token_file))
-    summary = {"timestamp": timestamp, "task": task.id, "languages": languages, "claude_code_pinned": claude_version,
+    summary = {"timestamp": timestamp, "task": task.id, "summary_schema": 1,
+               "visibility": "private" if task_is_private(task) else "public",
+               "languages": languages, "claude_code_pinned": claude_version,
                "model": model or "agent default", "agent_hosts": list(allow_hosts), "time_limit_seconds": timeout,
                "limits": {"max_five_hour_percent": max_five_hour, "max_weekly_percent": max_weekly,
                           "wait_for_reset": wait_for_reset,
@@ -1362,8 +1381,9 @@ def run_pilot(task_path: Path, languages: list[str], out_root: Path, token_file:
                         minutes_before = agent_minutes(runs, now())
                         entry = {"id": uuid.uuid4().hex, "batch": timestamp, "language": lang, "pid": os.getpid(),
                                  "started_at": now(), "max_seconds": open_run_seconds(task, timeout),
-                                 "ended_at": None, "agent_seconds": None}
-                        guard.write(runs + [entry], now())
+                                 "ended_at": None, "agent_seconds": None,
+                                 **({"private_task": True} if task_is_private(task) else {})}
+                        guard.write(runs + [guard_form(entry)], now())
                         break
                 gate.raise_held()  # nothing was entered: a signal held meanwhile stops the batch before any wait
                 if wait_for_reset and decision.wait_until and waits < MAX_WAITS:
