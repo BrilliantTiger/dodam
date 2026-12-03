@@ -169,7 +169,7 @@ def test_no_word_reaches_the_tool_that_was_not_written_from_the_table(tools):
     # what follows the image runs inside the container and is passed as it was; nothing before it is the caller's
     rest = own_words_left_out(call)
     assert rest[1:rest.index(IMAGE)] == ["--rm", "--env", "A=1", "--volume", "asked:/a", "--network", "none"], call
-    assert call[image + 1:] == ["--weird", "-v", "/:/x"], call
+    assert call[call.index(IMAGE) + 1:] == ["--weird", "-v", "/:/x"], call
 
 
 # --- what names a container or a volume: only the batch's -----------------------------------------------------------

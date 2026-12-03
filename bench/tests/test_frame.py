@@ -260,7 +260,7 @@ def test_a_process_inside_a_frame_run_joins_that_batch_and_waits_for_no_lock(sta
         from dodambench import frame
         frame.ROOT = Path({str(frame.ROOT)!r})
         frame.use_tools(docker={str(standins.bin / "docker")!r})
-        frame.run(["docker", "create", IMAGE], capture_output=True, check=True)
+        frame.run(["docker", "create", {IMAGE!r}], capture_output=True, check=True)
         Path({str(said)!r}).write_text(json.dumps(frame.current().run_id))
     ''')
     held = holder(standins, frame.ROOT, sys.executable, "-c", child)
