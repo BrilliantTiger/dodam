@@ -482,3 +482,37 @@ def test_every_place_that_names_a_container_tool_is_on_the_closed_list_with_its_
     unlisted = sorted(places - set(PLACES))
     assert unlisted == [], "places that name a container tool and are not on the list: " + json.dumps(unlisted)
     assert all(isinstance(reason, str) and len(reason) > 20 for reason in PLACES.values())
+
+
+
+def test_each_refusal_of_a_folder_of_the_container_machine_says_its_own_words(tools, tmp_path):
+    made(tools, "--name", "judged")
+    foreign = "e" * 64
+    tools.add_container(foreign, {}, name="other")
+    group = f"/sys/fs/cgroup/docker/{foreign}"
+    given = tmp_path / "given"
+    given.mkdir()
+    with frame.batch() as held:
+        def said(words, **kw) -> tuple[str, str]:
+            with pytest.raises(frame.FrameRefused) as refusal:
+                held.checked(frame.read_command(words), **kw)
+            return refusal.value.said["reason"], refusal.value.said["message"]
+        assert said(["docker", "run", "--network", "none", "--volume", f"{group}:/g", IMAGE], machine=(group,)) == (
+            "mount", f"{group} is not a folder of the container machine that a container of this batch may be given")
+        alone = ("mount", "the folders of the container machine are given only to a container without network and "
+                          "without any folder of this computer")
+        assert said(["docker", "run", "--volume", f"{DROP}:/drop", IMAGE], machine=(DROP,)) == alone
+        assert said(["docker", "run", "--network", "none", "--volume", f"{DROP}:/drop", "--volume", f"{given}:/g", IMAGE],
+                    machine=(DROP,), allow=[given]) == alone
+        written = held.checked(frame.read_command(["docker", "run", "--network", "none", "--volume", f"{DROP}:/drop",
+                                                   IMAGE]), machine=(DROP,))
+        assert written[7:] == ["--network", "none", "--volume", f"{DROP}:/drop", IMAGE]
+        odd = "/proc/sys/vm/../vm/" + "drop" + "_caches"
+        assert said(["docker", "run", "--network", "none", "--volume", f"{odd}:/drop", IMAGE], machine=(odd,)) == (
+            "mount", f"the frame does not mount or copy {odd}: only its own temporary folder and the folders named on "
+                     "the call")
+
+
+def test_a_question_that_names_folders_of_the_container_machine_is_asked_in_a_batch(tools):
+    frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, machine=(DROP,))
+    assert isinstance(frame.current(), frame.Batch) and (frame.ROOT / "lock").exists()
