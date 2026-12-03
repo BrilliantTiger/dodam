@@ -1447,6 +1447,16 @@ def test_a_batch_whose_record_cannot_be_read_starts_stops_and_ends_by_what_it_ho
     assert not held.folder.exists()
 
 
+def test_a_batch_that_named_nothing_and_whose_record_cannot_be_read_is_collected_without_asking_the_tool(tools,
+                                                                                                          tmp_path):
+    folder = _run_folder(tmp_path)
+    (folder / "state.json").write_text("{", encoding="utf-8")
+    tool = _Answering(tmp_path / "tool", {})
+    _use(tools, docker=tool.path)
+    assert frame.collect(folder, RUN) is True
+    assert tool.calls() == []
+
+
 @pytest.mark.parametrize("answers", [
     {"rm": [1, ""]},            # the containers' removal fails, and the volume's that follows succeeds
     {"silent": ["rm"]},         # the containers' removal does not answer in its time
@@ -1589,6 +1599,32 @@ def test_what_the_program_leaves_in_its_group_and_does_not_end_when_asked_is_mad
     monkeypatch.setitem(frame.SETTINGS, "end_seconds", 0.5)
     left = tmp_path / "left"
     assert frame.run_command(_python(LEAVING_PROGRAM, IGNORING_CHILD, str(left)), []) == 0
+    pid = int(left.read_text())
+    try:
+        deadline = time.monotonic() + 10
+        while frame._exists(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not frame._exists(pid)
+    finally:
+        if frame._exists(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_what_the_program_leaves_is_ended_at_its_end_even_when_the_programs_start_could_not_be_read(
+        tools, handlers, tmp_path, monkeypatch):
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 0.5)
+    real_started_at = frame.started_at
+    monkeypatch.setattr(frame, "started_at", lambda pid: real_started_at(pid) if pid == os.getpid() else None)
+    recorded = []
+    real_record_group = frame.Batch.record_group
+
+    def record_group(self, pgid):
+        recorded.append(real_record_group(self, pgid))
+        return recorded[-1]
+    monkeypatch.setattr(frame.Batch, "record_group", record_group)
+    left = tmp_path / "left"
+    assert frame.run_command(_python(LEAVING_PROGRAM, IGNORING_CHILD, str(left)), []) == 0
+    assert recorded == [None]  # the batch's record has no start of the program, so its end cannot confirm the group
     pid = int(left.read_text())
     try:
         deadline = time.monotonic() + 10
