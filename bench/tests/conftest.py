@@ -1,8 +1,11 @@
+import contextlib
 import hashlib
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -88,6 +91,7 @@ def share_asked(config) -> tuple[int, int] | None:
 
 
 def pytest_configure(config) -> None:
+    put_the_guard_in_place()
     share_asked(config)   # a malformed share is refused before anything is collected
     if config.getoption("--alone") and config.getoption("--share") is not None:
         raise pytest.UsageError("--alone and --share are two different parts: give one of them")
@@ -101,9 +105,17 @@ def pytest_runtest_logreport(report) -> None:
 
 
 def pytest_sessionfinish(session, exitstatus) -> None:
-    """In the judge's parts, a test of the judge's file that passed and printed no figure, and that the list of cases
+    """A refusing stand-in reached where no test's failure named it (while the test files were read, between tests,
+    in a fixture of a test that did not get to its end) fails the run, and each such call is said with what ran then.
+    In the judge's parts, a test of the judge's file that passed and printed no figure, and that the list of cases
     that run alone does not name with a reason, fails the run: the figures of the room close their class only so. A
     line that says it is no figure of room is none."""
+    say_what_runs("(the end of the run)")
+    unnamed = [(what, call) for what, call in reached() if what not in NAMED]
+    for what, call in unnamed[:50]:
+        print(f"{GUARD_SAYS} where no test named it ({what}): {call}", flush=True)
+    if unnamed:
+        session.exitstatus = 1
     config = session.config
     if not (config.getoption("--alone") or config.getoption("--share") is not None):
         return
@@ -137,6 +149,15 @@ def pytest_collection_modifyitems(config, items) -> None:
     items[:] = kept
 
 
+def pytest_unconfigure(config) -> None:
+    """The stand-ins' folder goes with the run; the frame keeps no tool of it, so nothing that runs after the run
+    reaches a tool through the frame."""
+    if GUARD:
+        GUARD["frame"]._fixed_tools = GUARD["fixed"]
+        shutil.rmtree(GUARD["folder"], ignore_errors=True)
+        GUARD.clear()
+
+
 def pytest_terminal_summary(terminalreporter) -> None:
     if REAL_TOOLS_TAKEN:
         terminalreporter.section(f"the tests that took the real tools: {len(REAL_TOOLS_TAKEN)}")
@@ -156,52 +177,149 @@ def pytest_terminal_summary(terminalreporter) -> None:
 # tool, the container machine's command and the readings of this computer. ps is read at its fixed place: it reads and
 # changes nothing, and the frame's tests ask it about processes they started themselves.
 REFUSED_TOOLS = ("docker", "colima", "sysctl", "pgrep", "top")
-# what the guard says of a test that reached one, on the first line of its failure
+# what the guard says of a reach of one of them, on the first line of the failure
 GUARD_SAYS = "reached a refused tool"
 REAL_TOOLS_TAKEN: list[str] = []
+# the guard of this run: its folder, the refusing stand-ins, the frame and the frame's own way to its fixed places
+GUARD: dict = {}
+# the tests whose failure already named what they reached
+NAMED: set[str] = set()
+STARTS: dict[str, int] = {}
 
 
-@pytest.fixture(scope="session")
-def refusing_tools(tmp_path_factory) -> tuple[dict[str, str], Path]:
-    """Stand-ins that refuse every call and note it, made once for the session."""
-    here = tmp_path_factory.mktemp("refusing-tools")
-    noted = here / "reached"
+def put_the_guard_in_place() -> None:
+    """From the loading of the suite's settings to the end of the run, the frame's fixed places of the refused tools
+    are refusing stand-ins: what runs while the test files are read, a fixture of any scope and every test get them,
+    and so does a test that names stand-ins of its own for some tools only. Each call is noted with what ran then.
+    Where the bench package is not there (a tree of examples a test makes, with a copy of these settings), nothing
+    can reach a tool through the frame, and nothing is put in place; any other failure of the import is an error."""
+    if GUARD:
+        return
+    try:
+        from dodambench import frame
+    except ModuleNotFoundError as err:
+        if err.name != "dodambench":
+            raise
+        return
+    folder = Path(tempfile.mkdtemp(prefix="dodam-refused-tools-"))
+    noted, now = folder / "reached", folder / "now"
+    now.write_text("(the reading of the test files)", encoding="utf-8")
+    refusing = {}
     for name in REFUSED_TOOLS:
-        place = here / name
+        place = folder / name
         place.write_text("#!/bin/sh\n"
-                         f"printf '%s %s\\n' {name} \"$*\" >> {shlex.quote(str(noted))}\n"
+                         f"printf '%s\\t%s %s\\n' \"$(cat {shlex.quote(str(now))})\" {name} \"$*\" >> {shlex.quote(str(noted))}\n"
                          "exit 97\n", encoding="utf-8")
         place.chmod(0o755)
-    return {name: str(here / name) for name in REFUSED_TOOLS}, noted
+        refusing[name] = str(place)
+    fixed = frame._fixed_tools
+
+    def fixed_or_refused() -> dict[str, str]:
+        return {name: refusing.get(name, place) for name, place in fixed().items()}
+    frame._fixed_tools = fixed_or_refused
+    frame.use_tools()
+    GUARD.update(frame=frame, folder=folder, noted=noted, now=now, fixed=fixed)
+
+
+def reached() -> list[tuple[str, str]]:
+    """Every call of a refusing stand-in so far: what ran then, and the call."""
+    noted = GUARD.get("noted")
+    if noted is None or not noted.exists():
+        return []
+    lines = noted.read_bytes().decode("utf-8", errors="replace").splitlines()
+    return [tuple(line.split("\t", 1)) if "\t" in line else ("(unknown)", line) for line in lines]
+
+
+def say_what_runs(what: str) -> None:
+    if GUARD:
+        GUARD["now"].write_text(what, encoding="utf-8")
+
+
+@contextlib.contextmanager
+def tools_in_place(real: bool):
+    """The frame's tools at their fixed places (real) or the refusing stand-ins, for as long as the block runs; then
+    what was there before."""
+    if not GUARD:
+        yield None
+        return
+    frame = GUARD["frame"]
+    before = frame.use_tools(**GUARD["fixed"]()) if real else frame.use_tools()
+    try:
+        yield frame
+    finally:
+        frame.use_tools(**before)
+
+
+def the_real_tools():
+    return tools_in_place(True)
+
+
+def took_the_real_tools(item) -> bool:
+    return "real_tools" in getattr(item, "fixturenames", ())
+
+
+def pytest_runtest_logstart(nodeid, location) -> None:
+    say_what_runs(nodeid)
+    STARTS[nodeid] = len(reached())
+
+
+def pytest_runtest_logfinish(nodeid, location) -> None:
+    say_what_runs(f"(after {nodeid})")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_setup(item):
+    """A test that took the real tools is set up, runs and is taken down with them in place; every other test with the
+    refusing stand-ins."""
+    with tools_in_place(took_the_real_tools(item)):
+        yield
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    if took_the_real_tools(item):
+        REAL_TOOLS_TAKEN.append(item.nodeid)
+    with tools_in_place(took_the_real_tools(item)):
+        yield
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    with tools_in_place(took_the_real_tools(item)):
+        yield
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef, request):
+    """A fixture that takes the real tools is set up and taken down with them in place; a fixture of a wider scope than
+    a test that does not take them, with the refusing stand-ins, whichever test it is set up for; a fixture of a test
+    that does not take them, with what its test has."""
+    if not GUARD:
+        yield
+        return
+    takes = fixturedef.argname == "real_tools" or "real_tools" in fixturedef.argnames
+    if takes or fixturedef.scope != "function":
+        # the fixture's own end runs between the two: the last one added runs first
+        given = []
+        fixturedef.addfinalizer(lambda: GUARD and given and GUARD["frame"].use_tools(**given.pop()))
+        with tools_in_place(takes):
+            yield
+        fixturedef.addfinalizer(lambda: GUARD and given.append(GUARD["frame"].use_tools(**GUARD["fixed"]())
+                                                               if takes else GUARD["frame"].use_tools()))
+    else:
+        yield
 
 
 @pytest.fixture(autouse=True)
-def tools_refused(refusing_tools, request):
-    """Every test gets the refusing stand-ins in the frame's place. A test that wants a tool gets a stand-in by
-    parameter (the fixtures of the frame's stand-ins), and the real tools only through real_tools; a program a test
-    writes and runs is given the test's tools in its arguments. A test that reaches a refusing one fails, and the
-    failure names the tool and what it was asked. Where the frame cannot be imported (a tree of examples made by a
-    test), nothing reaches a tool through it, and nothing is put in place."""
-    try:
-        from dodambench import frame
-    except ImportError:
-        yield
-        return
-    if "real_tools" in request.fixturenames:
-        # the test took the real tools: they are in place for it, whatever was put in place before it
-        REAL_TOOLS_TAKEN.append(request.node.nodeid)
-        before = frame.use_tools()
-        yield
-        frame.use_tools(**before)
-        return
-    paths, noted = refusing_tools
-    start = noted.stat().st_size if noted.exists() else 0
-    before = frame.use_tools(**paths)
+def tools_refused(request):
+    """A test fails when a refusing stand-in was reached from its start to its end, by the test or by a fixture of
+    any scope set up for it, and the failure names the tool and what it was asked."""
     yield
-    frame.use_tools(**before)
-    reached = noted.read_bytes()[start:].decode("utf-8", errors="replace").splitlines() if noted.exists() else []
-    if reached:
-        pytest.fail(f"{request.node.nodeid} {GUARD_SAYS}: " + "; ".join(reached[:20]), pytrace=False)
+    nodeid = request.node.nodeid
+    calls = [call for _, call in reached()[STARTS.get(nodeid, 0):]]
+    if calls:
+        NAMED.add(nodeid)
+        pytest.fail(f"{nodeid} {GUARD_SAYS}: " + "; ".join(calls[:20]), pytrace=False)
 
 
 class RealTools:
@@ -211,10 +329,11 @@ class RealTools:
         self.frame = frame
 
     def need(self, image: str, name: str) -> None:
-        try:
-            done = self.frame.run(["docker", "image", "inspect", image], capture_output=True)
-        except (OSError, self.frame.FrameRefused):
-            done = None
+        with the_real_tools():
+            try:
+                done = self.frame.run(["docker", "image", "inspect", image], capture_output=True)
+            except (OSError, self.frame.FrameRefused):
+                done = None
         if done is None or done.returncode != 0:
             pytest.skip(f"needs Docker and the {name} image")
 
@@ -222,13 +341,14 @@ class RealTools:
 @pytest.fixture(scope="module")
 def real_tools():
     """The one way a test reaches the real container tool, the container machine's command and the readings of this
-    computer: the frame's tools at their fixed places, for the file of the tests that take it, so that a fixture of
-    the file's that starts containers can take it too. The test is skipped where the container tool is not at its
-    place or its daemon does not answer, and need(image) skips it where an image is not built; a test that does not
-    take this fixture never asks. The run prints which tests took it."""
-    from dodambench import frame
-    before = frame.use_tools()
-    try:
+    computer: the frame's tools at their fixed places, put in place for it only while a test that took it is set up,
+    runs and is taken down, and while a fixture that takes it is set up and taken down; at the end of the file the batch its tests opened ends with them. The
+    test is skipped where the container tool is not at its place or its daemon does not answer, and need(image)
+    skips it where an image is not built; a test that does not take this fixture never asks. The run prints which
+    tests took it."""
+    if not GUARD:
+        pytest.skip("the frame is not here")
+    with the_real_tools() as frame:
         if frame.tool("docker") is None:
             pytest.skip("needs Docker at its fixed place")
         try:
@@ -238,9 +358,9 @@ def real_tools():
             answered = None
         if answered is None or answered.returncode != 0 or not answered.stdout.strip().isdigit():
             pytest.skip("needs Docker and its daemon")
-        yield RealTools(frame)
-    finally:
-        frame.use_tools(**before)
+    yield RealTools(frame)
+    with the_real_tools():
+        frame.close()
 
 
 @pytest.fixture(autouse=True)
