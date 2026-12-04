@@ -442,7 +442,7 @@ def test_the_parts_job_is_exactly_this_text():
     that part's entries unchecked while every job is green; any change of this job is a change of this test."""
     assert job_block("protection-parts") == (
         '    runs-on: ubuntu-24.04\n'
-        '    timeout-minutes: 35\n'
+        '    timeout-minutes: 40\n'
         '    strategy:\n'
         '      fail-fast: false\n'
         '      matrix:\n'
