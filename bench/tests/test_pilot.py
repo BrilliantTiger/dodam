@@ -1993,6 +1993,35 @@ def test_a_signal_while_the_start_is_decided_stops_the_batch_before_any_wait(tmp
     assert slept == [] and runner.calls == []
 
 
+def test_a_signal_while_the_frames_batch_opens_is_held_and_the_batch_ends_with_the_run(tmp_path, monkeypatch):
+    """A stop signal that comes while the run opens the frame's batch, after the batch is open and before the run
+    holds its end, is held: Harbor is not started, and the batch is closed with the run's other steps, never left
+    open with its lock."""
+    real = frame.batch
+    opened = []
+
+    class OpenThenSignal:
+        def __init__(self, **options):
+            self.inner = real(**options)
+
+        def __enter__(self):
+            made = self.inner.__enter__()
+            opened.append(made)
+            os.kill(os.getpid(), signal.SIGTERM)  # the batch is open; the run does not hold its end yet
+            return made
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+    monkeypatch.setattr(frame, "batch", OpenThenSignal)
+    runner = FakeRunner()
+    with pytest.raises(KeyboardInterrupt):
+        pilot.run_pilot(runner=runner, **pilot_args(tmp_path))
+    assert runner.calls == []
+    assert len(opened) == 1 and opened[0]._closed, "the frame's batch was left open"
+    assert frame._current is None
+
+
 
 def test_the_stop_says_what_it_is_doing(tmp_path):
     proc = launch_pilot(tmp_path, mode="slow-stop")
