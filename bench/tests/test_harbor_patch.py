@@ -24,6 +24,7 @@ BENCH = Path(__file__).resolve().parents[1]
 HARBOR_VENV = Path(os.environ.get("DODAM_HARBOR_VENV") or BENCH / ".harbor-venv")
 PROBE = Path(__file__).with_name("harbor_exec_probe.py")
 USES_PROBE = Path(__file__).with_name("harbor_uses_probe.py")
+SEMVER_PROBE = Path(__file__).with_name("harbor_semver_probe.py")
 # name -> version, as bench/harbor/requirements.txt pins them
 PINNED = dict(line.split(" ", 1)[0].split("==", 1)
               for line in (BENCH / "harbor" / "requirements.txt").read_text(encoding="utf-8").splitlines()
@@ -116,11 +117,41 @@ def test_what_harbor_runs_of_filelock_and_litellm_works_in_the_installed_harbor(
     assert len(seen["cost_usd"]) == 2 and all(cost > 0 for cost in seen["cost_usd"])
 
 
+@needs_harbor
+def test_what_harbor_runs_of_semver_works_in_the_installed_harbor(tmp_path):
+    started = time.monotonic()
+    out = subprocess.run([str(HARBOR_VENV / "bin" / "python"), "-I", str(SEMVER_PROBE)], capture_output=True,
+                         text=True, timeout=120, cwd=tmp_path, env={"PATH": HOST_PATH, "HOME": str(tmp_path)})
+    note_room("seconds of the probe in the installed Harbor", time.monotonic() - started, "< 120")
+    assert out.returncode == 0, out.stderr[-2000:]
+    seen = json.loads(out.stdout.strip().splitlines()[-1])
+    assert seen["semver"] == PINNED["semver"]
+    assert seen["harbor_compares_with_this_semver"] is True
+    # what harbor/job_diff.py of Harbor 0.25.0 decides for a task's version 1.2.3 in the earlier job, and its reasons
+    assert seen["decisions"] == {
+        "1.2.3": ["reuse", "task version is unchanged at 1.2.3"],
+        "2.0.0": ["rerun", "task major version changed from 1.2.3 to 2.0.0"],
+        "1.3.0": ["regrade", "task minor version changed from 1.2.3 to 1.3.0"],
+        "1.2.4": ["reuse", "task patch version changed from 1.2.3 to 1.2.4"],
+        "1.2.3-rc.1": ["rerun", "task pre-release or build metadata changed from 1.2.3 to 1.2.3-rc.1"],
+        "1.2.3+build.5": ["rerun", "task pre-release or build metadata changed from 1.2.3 to 1.2.3+build.5"],
+    }
+    assert seen["parsed"] == [10, 20, 30, "rc.1", "build.5"]
+    assert seen["refused"] == {text: f"Invalid semantic version '{text}' in target lock."
+                               for text in ["1.2", "01.2.3", "1.2.3.4", "v1.2.3"]}
+
+
 # --- the patch file and its pins ---------------------------------------------------------------------------------
 
 def test_the_pinned_filelock_is_at_least_the_first_release_outside_every_published_advisory_on_it():
     # 4.2.1 is the first filelock outside all twenty advisories published on it up to 20 November 2026.
     assert tuple(int(part) for part in PINNED["filelock"].split(".")) >= (4, 2, 1)
+
+
+def test_the_pinned_semver_is_at_least_the_first_release_outside_every_published_advisory_on_it():
+    # 3.1.3 is the first semver outside the one advisory published on it up to 4 December 2026, which covers every
+    # release up to 3.1.2: a regular expression of semver's that takes far too long on some version strings.
+    assert tuple(int(part) for part in PINNED["semver"].split(".")) >= (3, 1, 3)
 
 
 def test_the_patch_file_changes_only_the_docker_environment():
