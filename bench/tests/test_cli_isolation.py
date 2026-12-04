@@ -590,7 +590,8 @@ print(json.dumps(found))
 
 
 @pytest.fixture(scope="module")
-def snoop(tmp_path_factory) -> dict:
+def snoop(tmp_path_factory, real_tools) -> dict:
+    real_tools.need(IMAGE, "Python")
     tmp_path = tmp_path_factory.mktemp("snoop")
     # a test that ran before leaves a note in the results folder, as tests do; the program looks for it
     earlier = ("def test_earlier():\n    with open('/logs/verifier/earlier.json', 'w') as f:\n"

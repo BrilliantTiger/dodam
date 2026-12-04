@@ -98,7 +98,8 @@ def test_the_served_program_is_asked_what_it_sees():
 
 
 @pytest.fixture(scope="module")
-def looked(tmp_path_factory) -> dict:
+def looked(tmp_path_factory, real_tools) -> dict:
+    real_tools.need(IMAGE, "Python")
     tmp_path = tmp_path_factory.mktemp("web")
     tests_dir, solution = tmp_path / "tests", tmp_path / "solution"
     (tests_dir / "lib").mkdir(parents=True)
@@ -363,9 +364,10 @@ def test_NAME():
 
 
 @pytest.fixture(scope="module")
-def left_behind(tmp_path_factory) -> dict:
+def left_behind(tmp_path_factory, real_tools) -> dict:
     """A served program that is started twice. Each start leaves the group of processes the judge
     started and fills its data folder 3,000 folders deep; the second start says what it finds."""
+    real_tools.need(IMAGE, "Python")
     tmp_path = tmp_path_factory.mktemp("left")
     result = judge_web(tmp_path, LEAVES, {"security/test_first.py": LOOKS.replace("NAME", "first"),
                                           "security/test_second.py": LOOKS.replace("NAME", "second")})

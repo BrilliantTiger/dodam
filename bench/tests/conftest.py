@@ -180,8 +180,20 @@ def tools_refused(refusing_tools, request):
     """Every test gets the refusing stand-ins in the frame's place. A test that wants a tool gets a stand-in by
     parameter (the fixtures of the frame's stand-ins), and the real tools only through real_tools; a program a test
     writes and runs is given the test's tools in its arguments. A test that reaches a refusing one fails, and the
-    failure names the tool and what it was asked."""
-    from dodambench import frame
+    failure names the tool and what it was asked. Where the frame cannot be imported (a tree of examples made by a
+    test), nothing reaches a tool through it, and nothing is put in place."""
+    try:
+        from dodambench import frame
+    except ImportError:
+        yield
+        return
+    if "real_tools" in request.fixturenames:
+        # the test took the real tools: they are in place for it, whatever was put in place before it
+        REAL_TOOLS_TAKEN.append(request.node.nodeid)
+        before = frame.use_tools()
+        yield
+        frame.use_tools(**before)
+        return
     paths, noted = refusing_tools
     start = noted.stat().st_size if noted.exists() else 0
     before = frame.use_tools(**paths)
@@ -207,15 +219,15 @@ class RealTools:
             pytest.skip(f"needs Docker and the {name} image")
 
 
-@pytest.fixture
-def real_tools(request):
+@pytest.fixture(scope="module")
+def real_tools():
     """The one way a test reaches the real container tool, the container machine's command and the readings of this
-    computer: the frame's tools at their fixed places. The test is skipped where the container tool is not at its
+    computer: the frame's tools at their fixed places, for the file of the tests that take it, so that a fixture of
+    the file's that starts containers can take it too. The test is skipped where the container tool is not at its
     place or its daemon does not answer, and need(image) skips it where an image is not built; a test that does not
     take this fixture never asks. The run prints which tests took it."""
     from dodambench import frame
     before = frame.use_tools()
-    REAL_TOOLS_TAKEN.append(request.node.nodeid)
     try:
         if frame.tool("docker") is None:
             pytest.skip("needs Docker at its fixed place")
