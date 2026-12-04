@@ -1,0 +1,162 @@
+"""No test reaches the container tool, the container machine's command or a reading of this computer (sysctl, pgrep,
+top) but through the one fixture that gives the real tools; everywhere else they are refusing stand-ins, and a test
+that reaches one fails. A program that a test writes and runs gives the frame the tools of the test that runs it.
+
+The first test runs the files where tests reached the real tool without meaning to (the pilot's tests at the end of
+their batch, the runtimes' and two of the judge's tests where they asked whether an image is there) in a pytest of
+their own, with a plug-in that puts refusing stand-ins in place before each test and names every test that reached
+one. The ps of this computer is read at its fixed place and is not one of them: it reads and changes nothing."""
+from __future__ import annotations
+
+import ast
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BENCH = REPO / "bench"
+TESTS = BENCH / "tests"
+REFUSED = ("docker", "colima", "sysctl", "pgrep", "top")
+# what the suite's guard says of a test that reached one of them, on the first line of its failure
+GUARD_SAYS = "reached a refused tool"
+
+REACH_PLUGIN = r'''
+import os
+from pathlib import Path
+
+import pytest
+
+from dodambench import frame
+
+HERE = Path(os.environ["DODAM_REACH_DIR"])
+NAMES = ("docker", "colima", "sysctl", "pgrep", "top")
+
+
+def _refusing(name):
+    place = HERE / "bin" / name
+    place.parent.mkdir(parents=True, exist_ok=True)
+    place.write_text("#!/bin/sh\n"
+                     f"printf '%s\\t{name}\\t%s\\n' \"$(cat '{HERE}/current' 2>/dev/null)\" \"$*\" >> '{HERE}/reached'\n"
+                     "exit 97\n", encoding="utf-8")
+    place.chmod(0o755)
+    return str(place)
+
+
+REFUSING = {}
+
+
+def pytest_configure(config):
+    (HERE / "current").write_text("(collection)")
+    REFUSING.update({name: _refusing(name) for name in NAMES})
+    frame.use_tools(**REFUSING)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    (HERE / "current").write_text(item.nodeid)
+    frame.use_tools(**REFUSING)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_logfinish(nodeid, location):
+    (HERE / "current").write_text(f"(after {nodeid})")
+'''
+
+# where tests reached a tool without the fixture, as the reach of every job was measured on the runner
+REACHED_BEFORE = ["tests/test_pilot.py", "tests/test_cli_runtimes.py",
+                  "tests/test_cli_judge.py::test_nothing_that_judges_names_the_tests_helper_or_the_files_it_writes",
+                  "tests/test_cli_judge.py::test_the_outside_reader_settles_after_letting_go_however_long_writing_took"]
+# the files that asked whether an image is there while they were collected
+ASKED_WHEN_COLLECTED = ["tests/test_cli_isolation.py", "tests/test_web_isolation.py", "tests/test_vet.py"]
+
+
+def _reached(tmp_path: Path, *arguments: str, seconds: int) -> tuple[list[str], str]:
+    here = tmp_path / "reach"
+    here.mkdir()
+    (here / "reach_plugin.py").write_text(REACH_PLUGIN, encoding="utf-8")
+    env = {**os.environ, "DODAM_REACH_DIR": str(here),
+           "PYTHONPATH": os.pathsep.join([str(here), str(BENCH)] + ([os.environ["PYTHONPATH"]]
+                                                                    if os.environ.get("PYTHONPATH") else []))}
+    try:
+        said = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rfE", "-p", "no:cacheprovider", "-p",
+                               "reach_plugin", f"--basetemp={tmp_path / 'base'}", *arguments], cwd=BENCH, env=env,
+                              capture_output=True, text=True, timeout=seconds).stdout
+    except subprocess.TimeoutExpired as late:
+        out = late.stdout or ""
+        said = f"(did not end in {seconds} s) " + (out.decode(errors="replace") if isinstance(out, bytes) else out)
+    reached = (here / "reached").read_text(encoding="utf-8").splitlines() if (here / "reached").exists() else []
+    return reached, said
+
+
+def test_no_test_reaches_a_refused_tool_where_tests_reached_the_real_one_without_meaning_to(tmp_path):
+    reached, said = _reached(tmp_path, *REACHED_BEFORE, seconds=900)
+    assert " passed" in said or " failed" in said, said[-3000:]
+    tests = sorted({line.split("\t")[0] for line in reached})
+    assert reached == [], f"{len(reached)} calls by {len(tests)} tests:\n" + "\n".join(tests[:200]) + "\n" + said[-3000:]
+    # where the suite's own guard put its refusing stand-ins in place first, it is the one that names the test
+    guarded = [line for line in said.splitlines() if GUARD_SAYS in line]
+    assert guarded == [], "\n".join(guarded[:200])
+
+
+def test_no_file_asks_whether_an_image_is_there_while_it_is_collected(tmp_path):
+    reached, said = _reached(tmp_path, "--collect-only", *ASKED_WHEN_COLLECTED, seconds=300)
+    assert "collected" in said, said[-3000:]
+    assert reached == [], "\n".join(reached) + "\n" + said[-3000:]
+
+
+GUARDED = '''
+from dodambench import frame
+
+
+def test_asks_a_reading_of_this_computer():
+    frame._run("sysctl", ["-n", "hw.ncpu"])
+
+
+def test_asks_the_container_tool():
+    frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True)
+
+
+def test_asks_nothing():
+    pass
+'''
+
+
+def test_the_suite_fails_a_test_that_reaches_a_refused_tool_and_names_the_tool(tmp_path):
+    """The suite's own guard, as every test of the repository has it: a test that reaches one of the refused tools
+    fails, and the failure names the tool; a test that reaches none passes."""
+    (tmp_path / "test_guarded.py").write_text(GUARDED, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(TESTS), str(BENCH)])}
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", "-p", "conftest",
+                           f"--basetemp={tmp_path / 'base'}", "--rootdir", str(tmp_path),
+                           str(tmp_path / "test_guarded.py")], cwd=tmp_path, env=env, capture_output=True, text=True,
+                          timeout=300)
+    said = done.stdout
+    for test, tool in (("test_asks_a_reading_of_this_computer", "sysctl"), ("test_asks_the_container_tool", "docker")):
+        assert re.search(rf"^(ERROR|FAILED) test_guarded.py::{test}\b.*{GUARD_SAYS}.*{tool}", said, re.M), said[-4000:]
+    assert re.search(r"^PASSED test_guarded.py::test_asks_nothing", said, re.M), said[-4000:]
+
+
+def _texts(tree: ast.AST):
+    """Every string of a file, an f-string as the text of its constant parts, with its line."""
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            yield node.lineno, "".join(v.value for v in node.values if isinstance(v, ast.Constant))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and \
+                not isinstance(parents.get(node), ast.JoinedStr):
+            yield node.lineno, node.value
+
+
+def test_every_program_a_test_writes_that_imports_the_frame_gives_the_frame_the_tests_tools():
+    """A program that a test writes and runs outside pytest (a driver of the pilot, of a frame run) is a process of
+    its own: the stand-ins of the test reach it only when it gives them to the frame itself."""
+    listed = subprocess.run(["git", "ls-files", "bench/tests/*.py"], cwd=REPO, capture_output=True, text=True,
+                            check=True).stdout.split()
+    missing = []
+    for name in listed:
+        for line, text in _texts(ast.parse((REPO / name).read_text(encoding="utf-8"))):
+            if re.search(r"\b(from|import) dodambench\b", text) and "def test_" not in text and "use_tools(" not in text:
+                missing.append(f"{name}:{line}")
+    assert missing == [], missing
