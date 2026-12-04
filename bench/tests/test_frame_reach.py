@@ -282,3 +282,32 @@ def test_after_a_file_that_took_the_real_tools_the_next_file_and_the_other_tests
     fixture of the real tools is skipped, and the rest holds all the same."""
     _refused(*_suite_runs(tmp_path, {"test_a_took_them.py": TOOK_THE_REAL_ONES, "test_b_next.py": NEXT_FILE}),
              ["same file", "next file"])
+
+
+GIVES_ITS_OWN = f'''import os
+import pytest
+from dodambench import frame
+{ASK}
+
+@pytest.fixture
+def own(tmp_path):
+    place = tmp_path / "docker"
+    place.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+    place.chmod(0o755)
+    before = frame.use_tools(docker=str(place))
+    yield
+    frame.use_tools(**before)
+
+
+def test_takes_the_real_tools_and_gives_the_frame_its_own(own, real_tools):
+    ask("own")
+'''
+
+
+def test_a_test_that_took_the_real_tools_and_gives_the_frame_a_stand_in_of_its_own_fails(tmp_path):
+    """The real tools are put in place of what stood there when the test began; a stand-in that a fixture of a test
+    that took them gave the frame afterwards is not put aside unseen: the test fails, and the failure names the tool."""
+    said, code, _ = _suite_runs(tmp_path, {"test_own.py": GIVES_ITS_OWN})
+    assert code != 0, said[-4000:]
+    assert re.search(r"^(ERROR|FAILED) test_own.py::test_takes_the_real_tools_and_gives_the_frame_its_own\b.*"
+                     r"a stand-in of its own.*docker", said, re.M), said[-4000:]

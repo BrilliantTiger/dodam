@@ -313,6 +313,8 @@ PLACES: dict[tuple[str, str], str] = {
         "the test of where tests reach the tools: its plug-in and its guarded test put refusing stand-ins in the frame's place and ask them",
     ('bench/tests/test_frame_reach.py', '_refused'):
         "reads, in the output of the suite run over test files made for the test, that the guard named the container tool's call; starts nothing",
+    ('bench/tests/test_frame_reach.py', 'test_a_test_that_took_the_real_tools_and_gives_the_frame_a_stand_in_of_its_own_fails'):
+        "reads, in the output of the suite run over a test file made for the test, that the guard named the container tool the test's fixture gave the frame; starts nothing",
     ('bench/tests/test_frame_reach.py', 'test_the_suite_fails_a_test_that_reaches_a_refused_tool_and_names_the_tool'):
         "the test of where tests reach the tools: its plug-in and its guarded test put refusing stand-ins in the frame's place and ask them",
     ('bench/tests/test_frame_slots.py', '__init__'):
