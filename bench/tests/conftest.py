@@ -241,15 +241,16 @@ def say_what_runs(what: str) -> None:
 
 
 def swap_tools(real: bool) -> dict[str, tuple[str, str]]:
-    """Puts the real tools where the refusing stand-ins are (real), or the refusing stand-ins where a real tool is; a
-    stand-in a test gave the frame stays. Returns what it changed: the name, what was there and what it put."""
+    """Puts the refused tools at their real places (real: a test or a fixture that took the real tools gets them,
+    whatever stood there; none of those gives the frame stand-ins of its own), or the refusing stand-ins where a real
+    tool is, so that a stand-in a test gave the frame stays. Returns what it changed: the name, what was there and what
+    it put."""
     frame, refusing = GUARD["frame"], GUARD["refusing"]
     places = GUARD["fixed"]()
     changed = {}
     for name, refuse in refusing.items():
         there = frame.TOOLS.get(name, "")
-        put = places.get(name, "") if real and there == refuse else refuse if not real and there in GUARD["real"] \
-            else there
+        put = places.get(name, "") if real else refuse if there in GUARD["real"] else there
         if put != there:
             frame.TOOLS[name] = put
             changed[name] = (there, put)
@@ -299,14 +300,14 @@ def pytest_runtest_logfinish(nodeid, location) -> None:
 def pytest_runtest_setup(item):
     """A test that took the real tools is set up, runs and is taken down with them in place; every other test with the
     refusing stand-ins."""
+    if took_the_real_tools(item):
+        REAL_TOOLS_TAKEN.append(item.nodeid)
     with tools_in_place(took_the_real_tools(item)):
         yield
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
-    if took_the_real_tools(item):
-        REAL_TOOLS_TAKEN.append(item.nodeid)
     with tools_in_place(took_the_real_tools(item)):
         yield
 
