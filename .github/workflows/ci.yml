@@ -1,7 +1,7 @@
-# On a side branch only, never merged: the judge's readings of a container's memory, population A. Main's
-# tree with the instrument of the readings, and of the workflow only the job attacks, five times, second wave, as main runs it.
-# Runs the benchmark tool's tests on every push to any branch and on every pull request.
-# Pull requests from forks get a read-only token and no secrets, and this workflow needs neither.
+# On a side branch only, never merged: the judge's readings of a container's memory, population A: main's
+# tree with the instrument of the readings. Of the tests, only the reading test (its ten turns), again and
+# again, each run its own pytest process, as main runs its job attacks.
+# Seven copies of one job; each starts no run after 45 minutes of its loop.
 name: ci
 
 on:
@@ -15,12 +15,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# The check that breaks the pilot's files once per test runs in the job "variants", beside the other tests.
 env:
   DODAM_PILOT_VARIANTS: skip
+  READING_TEST: tests/test_cli_isolation.py::test_the_reading_from_outside_shows_what_a_program_holds_and_nothing_the_kernel_can_give_back
+  RUNS_AT_MOST: "1000"
+  START_NO_RUN_AFTER: "2700"
 
 jobs:
-  attacks-1:
+  reading-1:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -37,11 +39,45 @@ jobs:
       - name: Build the Python language image
         working-directory: bench/images
         run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: Run the tests that judge inside the image
+      # A failing run does not stop the loop; the whole output of every run stays in the log, between its START
+      # and END lines. No run starts after START_NO_RUN_AFTER seconds of the loop.
+      - name: The reading test alone, again and again
         working-directory: bench
-        run: python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
+        timeout-minutes: 55
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          : > "$records"
+          echo "REPEAT DISK before the first run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          began=$(date +%s)
+          i=0
+          while [ "$i" -lt "$RUNS_AT_MOST" ] && [ $(( $(date +%s) - began )) -lt "$START_NO_RUN_AFTER" ]; do
+            i=$((i + 1))
+            # each run gets its own temporary base
+            mkdir -p "$RUNNER_TEMP/reading-repeat/run-$i"
+            echo "started $i" >> "$records"
+            echo "REPEAT START run $i at $(( $(date +%s) - began )) s of the loop"
+            t0=$(date +%s)
+            code=0
+            TMPDIR="$RUNNER_TEMP/reading-repeat/run-$i" python -m pytest -q -p no:cacheprovider -rs "$READING_TEST" || code=$?
+            echo "REPEAT END run $i exit $code seconds $(( $(date +%s) - t0 ))"
+            echo "ended $i $code" >> "$records"
+          done
+      - name: How many runs started and ended, and how each ended
+        if: ${{ !cancelled() }}
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          echo "REPEAT DISK after the last run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          started=$(grep -c '^started ' "$records" || true)
+          ended=$(grep -c '^ended ' "$records" || true)
+          failed=$(awk '$1 == "ended" && $3 != "0"' "$records" | wc -l)
+          echo "REPEAT SUMMARY runs started $started ended $ended failed $failed"
+          awk '$1 == "ended" { print "REPEAT EXIT run " $2 " code " $3 }' "$records"
+          if [ "$started" -eq 0 ] || [ "$started" -ne "$ended" ] || [ "$failed" -ne 0 ]; then
+            echo "REPEAT a run failed, or did not end, or none started"
+            exit 1
+          fi
 
-  attacks-2:
+  reading-2:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -58,11 +94,45 @@ jobs:
       - name: Build the Python language image
         working-directory: bench/images
         run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: Run the tests that judge inside the image
+      # A failing run does not stop the loop; the whole output of every run stays in the log, between its START
+      # and END lines. No run starts after START_NO_RUN_AFTER seconds of the loop.
+      - name: The reading test alone, again and again
         working-directory: bench
-        run: python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
+        timeout-minutes: 55
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          : > "$records"
+          echo "REPEAT DISK before the first run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          began=$(date +%s)
+          i=0
+          while [ "$i" -lt "$RUNS_AT_MOST" ] && [ $(( $(date +%s) - began )) -lt "$START_NO_RUN_AFTER" ]; do
+            i=$((i + 1))
+          # each run gets its own temporary base
+          mkdir -p "$RUNNER_TEMP/reading-repeat/run-$i"
+            echo "started $i" >> "$records"
+            echo "REPEAT START run $i at $(( $(date +%s) - began )) s of the loop"
+            t0=$(date +%s)
+            code=0
+            TMPDIR="$RUNNER_TEMP/reading-repeat/run-$i" python -m pytest -q -p no:cacheprovider -rs "$READING_TEST" || code=$?
+            echo "REPEAT END run $i exit $code seconds $(( $(date +%s) - t0 ))"
+            echo "ended $i $code" >> "$records"
+          done
+      - name: How many runs started and ended, and how each ended
+        if: ${{ !cancelled() }}
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          echo "REPEAT DISK after the last run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          started=$(grep -c '^started ' "$records" || true)
+          ended=$(grep -c '^ended ' "$records" || true)
+          failed=$(awk '$1 == "ended" && $3 != "0"' "$records" | wc -l)
+          echo "REPEAT SUMMARY runs started $started ended $ended failed $failed"
+          awk '$1 == "ended" { print "REPEAT EXIT run " $2 " code " $3 }' "$records"
+          if [ "$started" -eq 0 ] || [ "$started" -ne "$ended" ] || [ "$failed" -ne 0 ]; then
+            echo "REPEAT a run failed, or did not end, or none started"
+            exit 1
+          fi
 
-  attacks-3:
+  reading-3:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -79,11 +149,45 @@ jobs:
       - name: Build the Python language image
         working-directory: bench/images
         run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: Run the tests that judge inside the image
+      # A failing run does not stop the loop; the whole output of every run stays in the log, between its START
+      # and END lines. No run starts after START_NO_RUN_AFTER seconds of the loop.
+      - name: The reading test alone, again and again
         working-directory: bench
-        run: python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
+        timeout-minutes: 55
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          : > "$records"
+          echo "REPEAT DISK before the first run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          began=$(date +%s)
+          i=0
+          while [ "$i" -lt "$RUNS_AT_MOST" ] && [ $(( $(date +%s) - began )) -lt "$START_NO_RUN_AFTER" ]; do
+            i=$((i + 1))
+          # each run gets its own temporary base
+          mkdir -p "$RUNNER_TEMP/reading-repeat/run-$i"
+            echo "started $i" >> "$records"
+            echo "REPEAT START run $i at $(( $(date +%s) - began )) s of the loop"
+            t0=$(date +%s)
+            code=0
+            TMPDIR="$RUNNER_TEMP/reading-repeat/run-$i" python -m pytest -q -p no:cacheprovider -rs "$READING_TEST" || code=$?
+            echo "REPEAT END run $i exit $code seconds $(( $(date +%s) - t0 ))"
+            echo "ended $i $code" >> "$records"
+          done
+      - name: How many runs started and ended, and how each ended
+        if: ${{ !cancelled() }}
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          echo "REPEAT DISK after the last run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          started=$(grep -c '^started ' "$records" || true)
+          ended=$(grep -c '^ended ' "$records" || true)
+          failed=$(awk '$1 == "ended" && $3 != "0"' "$records" | wc -l)
+          echo "REPEAT SUMMARY runs started $started ended $ended failed $failed"
+          awk '$1 == "ended" { print "REPEAT EXIT run " $2 " code " $3 }' "$records"
+          if [ "$started" -eq 0 ] || [ "$started" -ne "$ended" ] || [ "$failed" -ne 0 ]; then
+            echo "REPEAT a run failed, or did not end, or none started"
+            exit 1
+          fi
 
-  attacks-4:
+  reading-4:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -100,11 +204,45 @@ jobs:
       - name: Build the Python language image
         working-directory: bench/images
         run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: Run the tests that judge inside the image
+      # A failing run does not stop the loop; the whole output of every run stays in the log, between its START
+      # and END lines. No run starts after START_NO_RUN_AFTER seconds of the loop.
+      - name: The reading test alone, again and again
         working-directory: bench
-        run: python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
+        timeout-minutes: 55
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          : > "$records"
+          echo "REPEAT DISK before the first run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          began=$(date +%s)
+          i=0
+          while [ "$i" -lt "$RUNS_AT_MOST" ] && [ $(( $(date +%s) - began )) -lt "$START_NO_RUN_AFTER" ]; do
+            i=$((i + 1))
+          # each run gets its own temporary base
+          mkdir -p "$RUNNER_TEMP/reading-repeat/run-$i"
+            echo "started $i" >> "$records"
+            echo "REPEAT START run $i at $(( $(date +%s) - began )) s of the loop"
+            t0=$(date +%s)
+            code=0
+            TMPDIR="$RUNNER_TEMP/reading-repeat/run-$i" python -m pytest -q -p no:cacheprovider -rs "$READING_TEST" || code=$?
+            echo "REPEAT END run $i exit $code seconds $(( $(date +%s) - t0 ))"
+            echo "ended $i $code" >> "$records"
+          done
+      - name: How many runs started and ended, and how each ended
+        if: ${{ !cancelled() }}
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          echo "REPEAT DISK after the last run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          started=$(grep -c '^started ' "$records" || true)
+          ended=$(grep -c '^ended ' "$records" || true)
+          failed=$(awk '$1 == "ended" && $3 != "0"' "$records" | wc -l)
+          echo "REPEAT SUMMARY runs started $started ended $ended failed $failed"
+          awk '$1 == "ended" { print "REPEAT EXIT run " $2 " code " $3 }' "$records"
+          if [ "$started" -eq 0 ] || [ "$started" -ne "$ended" ] || [ "$failed" -ne 0 ]; then
+            echo "REPEAT a run failed, or did not end, or none started"
+            exit 1
+          fi
 
-  attacks-5:
+  reading-5:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -121,6 +259,150 @@ jobs:
       - name: Build the Python language image
         working-directory: bench/images
         run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: Run the tests that judge inside the image
+      # A failing run does not stop the loop; the whole output of every run stays in the log, between its START
+      # and END lines. No run starts after START_NO_RUN_AFTER seconds of the loop.
+      - name: The reading test alone, again and again
         working-directory: bench
-        run: python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
+        timeout-minutes: 55
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          : > "$records"
+          echo "REPEAT DISK before the first run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          began=$(date +%s)
+          i=0
+          while [ "$i" -lt "$RUNS_AT_MOST" ] && [ $(( $(date +%s) - began )) -lt "$START_NO_RUN_AFTER" ]; do
+            i=$((i + 1))
+          # each run gets its own temporary base
+          mkdir -p "$RUNNER_TEMP/reading-repeat/run-$i"
+            echo "started $i" >> "$records"
+            echo "REPEAT START run $i at $(( $(date +%s) - began )) s of the loop"
+            t0=$(date +%s)
+            code=0
+            TMPDIR="$RUNNER_TEMP/reading-repeat/run-$i" python -m pytest -q -p no:cacheprovider -rs "$READING_TEST" || code=$?
+            echo "REPEAT END run $i exit $code seconds $(( $(date +%s) - t0 ))"
+            echo "ended $i $code" >> "$records"
+          done
+      - name: How many runs started and ended, and how each ended
+        if: ${{ !cancelled() }}
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          echo "REPEAT DISK after the last run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          started=$(grep -c '^started ' "$records" || true)
+          ended=$(grep -c '^ended ' "$records" || true)
+          failed=$(awk '$1 == "ended" && $3 != "0"' "$records" | wc -l)
+          echo "REPEAT SUMMARY runs started $started ended $ended failed $failed"
+          awk '$1 == "ended" { print "REPEAT EXIT run " $2 " code " $3 }' "$records"
+          if [ "$started" -eq 0 ] || [ "$started" -ne "$ended" ] || [ "$failed" -ne 0 ]; then
+            echo "REPEAT a run failed, or did not end, or none started"
+            exit 1
+          fi
+
+  reading-6:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Build the Python language image
+        working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      # A failing run does not stop the loop; the whole output of every run stays in the log, between its START
+      # and END lines. No run starts after START_NO_RUN_AFTER seconds of the loop.
+      - name: The reading test alone, again and again
+        working-directory: bench
+        timeout-minutes: 55
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          : > "$records"
+          echo "REPEAT DISK before the first run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          began=$(date +%s)
+          i=0
+          while [ "$i" -lt "$RUNS_AT_MOST" ] && [ $(( $(date +%s) - began )) -lt "$START_NO_RUN_AFTER" ]; do
+            i=$((i + 1))
+          # each run gets its own temporary base
+          mkdir -p "$RUNNER_TEMP/reading-repeat/run-$i"
+            echo "started $i" >> "$records"
+            echo "REPEAT START run $i at $(( $(date +%s) - began )) s of the loop"
+            t0=$(date +%s)
+            code=0
+            TMPDIR="$RUNNER_TEMP/reading-repeat/run-$i" python -m pytest -q -p no:cacheprovider -rs "$READING_TEST" || code=$?
+            echo "REPEAT END run $i exit $code seconds $(( $(date +%s) - t0 ))"
+            echo "ended $i $code" >> "$records"
+          done
+      - name: How many runs started and ended, and how each ended
+        if: ${{ !cancelled() }}
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          echo "REPEAT DISK after the last run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          started=$(grep -c '^started ' "$records" || true)
+          ended=$(grep -c '^ended ' "$records" || true)
+          failed=$(awk '$1 == "ended" && $3 != "0"' "$records" | wc -l)
+          echo "REPEAT SUMMARY runs started $started ended $ended failed $failed"
+          awk '$1 == "ended" { print "REPEAT EXIT run " $2 " code " $3 }' "$records"
+          if [ "$started" -eq 0 ] || [ "$started" -ne "$ended" ] || [ "$failed" -ne 0 ]; then
+            echo "REPEAT a run failed, or did not end, or none started"
+            exit 1
+          fi
+
+  reading-7:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Build the Python language image
+        working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      # A failing run does not stop the loop; the whole output of every run stays in the log, between its START
+      # and END lines. No run starts after START_NO_RUN_AFTER seconds of the loop.
+      - name: The reading test alone, again and again
+        working-directory: bench
+        timeout-minutes: 55
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          : > "$records"
+          echo "REPEAT DISK before the first run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          began=$(date +%s)
+          i=0
+          while [ "$i" -lt "$RUNS_AT_MOST" ] && [ $(( $(date +%s) - began )) -lt "$START_NO_RUN_AFTER" ]; do
+            i=$((i + 1))
+          # each run gets its own temporary base
+          mkdir -p "$RUNNER_TEMP/reading-repeat/run-$i"
+            echo "started $i" >> "$records"
+            echo "REPEAT START run $i at $(( $(date +%s) - began )) s of the loop"
+            t0=$(date +%s)
+            code=0
+            TMPDIR="$RUNNER_TEMP/reading-repeat/run-$i" python -m pytest -q -p no:cacheprovider -rs "$READING_TEST" || code=$?
+            echo "REPEAT END run $i exit $code seconds $(( $(date +%s) - t0 ))"
+            echo "ended $i $code" >> "$records"
+          done
+      - name: How many runs started and ended, and how each ended
+        if: ${{ !cancelled() }}
+        run: |
+          records="$RUNNER_TEMP/reading-repeat-runs.txt"
+          echo "REPEAT DISK after the last run: $(df -BM --output=avail / | tail -1 | tr -d ' ') free on /"
+          started=$(grep -c '^started ' "$records" || true)
+          ended=$(grep -c '^ended ' "$records" || true)
+          failed=$(awk '$1 == "ended" && $3 != "0"' "$records" | wc -l)
+          echo "REPEAT SUMMARY runs started $started ended $ended failed $failed"
+          awk '$1 == "ended" { print "REPEAT EXIT run " $2 " code " $3 }' "$records"
+          if [ "$started" -eq 0 ] || [ "$started" -ne "$ended" ] || [ "$failed" -ne 0 ]; then
+            echo "REPEAT a run failed, or did not end, or none started"
+            exit 1
+          fi
