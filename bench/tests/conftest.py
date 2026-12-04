@@ -213,12 +213,17 @@ def put_the_guard_in_place() -> None:
         place.chmod(0o755)
         refusing[name] = str(place)
     fixed = frame._fixed_tools
+    # the real places: every place the frame would look for a refused tool on any computer; a test that gives the
+    # frame places of its own (its stand-ins, or places it lists in place of these) keeps them
+    real = {place for places in frame.CANDIDATES.values() for name, found in places.items() if name in refusing
+            for place in found}
 
     def fixed_or_refused() -> dict[str, str]:
-        return {name: refusing.get(name, place) for name, place in fixed().items()}
+        return {name: refusing[name] if name in refusing and place in real else place
+                for name, place in fixed().items()}
     frame._fixed_tools = fixed_or_refused
     frame.use_tools()
-    GUARD.update(frame=frame, folder=folder, noted=noted, now=now, fixed=fixed)
+    GUARD.update(frame=frame, folder=folder, noted=noted, now=now, fixed=fixed, refusing=refusing, real=real)
 
 
 def reached() -> list[tuple[str, str]]:
@@ -235,19 +240,42 @@ def say_what_runs(what: str) -> None:
         GUARD["now"].write_text(what, encoding="utf-8")
 
 
+def swap_tools(real: bool) -> dict[str, tuple[str, str]]:
+    """Puts the real tools where the refusing stand-ins are (real), or the refusing stand-ins where a real tool is; a
+    stand-in a test gave the frame stays. Returns what it changed: the name, what was there and what it put."""
+    frame, refusing = GUARD["frame"], GUARD["refusing"]
+    places = GUARD["fixed"]()
+    changed = {}
+    for name, refuse in refusing.items():
+        there = frame.TOOLS.get(name, "")
+        put = places.get(name, "") if real and there == refuse else refuse if not real and there in GUARD["real"] \
+            else there
+        if put != there:
+            frame.TOOLS[name] = put
+            changed[name] = (there, put)
+    return changed
+
+
+def swap_back(changed: dict[str, tuple[str, str]]) -> None:
+    """What swap_tools changed goes back, where nothing has changed it since."""
+    frame = GUARD["frame"]
+    for name, (there, put) in changed.items():
+        if frame.TOOLS.get(name) == put:
+            frame.TOOLS[name] = there
+
+
 @contextlib.contextmanager
 def tools_in_place(real: bool):
-    """The frame's tools at their fixed places (real) or the refusing stand-ins, for as long as the block runs; then
-    what was there before."""
+    """The real tools in place of the refusing stand-ins (real), or the refusing stand-ins in place of the real tools,
+    for as long as the block runs; then what was there before. A stand-in a test gave the frame stays as it is."""
     if not GUARD:
         yield None
         return
-    frame = GUARD["frame"]
-    before = frame.use_tools(**GUARD["fixed"]()) if real else frame.use_tools()
+    changed = swap_tools(real)
     try:
-        yield frame
+        yield GUARD["frame"]
     finally:
-        frame.use_tools(**before)
+        swap_back(changed)
 
 
 def the_real_tools():
@@ -301,11 +329,10 @@ def pytest_fixture_setup(fixturedef, request):
     if takes or fixturedef.scope != "function":
         # the fixture's own end runs between the two: the last one added runs first
         given = []
-        fixturedef.addfinalizer(lambda: GUARD and given and GUARD["frame"].use_tools(**given.pop()))
+        fixturedef.addfinalizer(lambda: GUARD and given and swap_back(given.pop()))
         with tools_in_place(takes):
             yield
-        fixturedef.addfinalizer(lambda: GUARD and given.append(GUARD["frame"].use_tools(**GUARD["fixed"]())
-                                                               if takes else GUARD["frame"].use_tools()))
+        fixturedef.addfinalizer(lambda: GUARD and given.append(swap_tools(takes)))
     else:
         yield
 
