@@ -220,6 +220,10 @@ MEMORY_RESERVE_MB = 128            # the judge ends a program that leaves the co
 TOGETHER_BYTES = 2**20
 TOGETHER_SECONDS = 0.001
 TOGETHER_TRIES = 8
+# The instrument of the readings: the clock that marks where each part of a try ends. It is the clock the
+# tries are timed by, taken once here, so that a test that stands in for that clock sees no more reads of
+# it than a try made before the marks were there.
+_PART_CLOCK = time.monotonic
 # A reading whose every try took longer than TOGETHER_SECONDS was not read in one piece, and one that
 # still moved more than TOGETHER_BYTES can say only that the figure lies within what moved. When it
 # cannot say on which side of a line the figure lies, it ends nothing, and its case cannot pass: a case
@@ -577,18 +581,27 @@ def container_memory(group: Path = GROUP, outside=None) -> dict[str, int]:
     that did, and of those the one whose halves moved least is taken. What came and went while a reading
     was cut by time no half shows, so such a reading is "late": it says nothing of either side."""
     best = None
+    # the instrument: for every try, its clock when it began, after each of its parts and when it ended, and how
+    # far its halves moved; at most TOGETHER_TRIES entries, handed out with the reading
+    tries = []
     for _ in range(TOGETHER_TRIES):
         began = time.monotonic()
         file_before, records_before = _given_back(group)
+        stat_read = _PART_CLOCK()
         files_before = outside() if outside is not None else 0
+        files_read = _PART_CLOCK()
         swapped_before = _group_number(group, "memory.swap.current") or 0
         current = int((group / "memory.current").read_text())
         swapped_after = _group_number(group, "memory.swap.current") or 0
+        small_read = _PART_CLOCK()
         file_after, records_after = _given_back(group)
+        stat_again = _PART_CLOCK()
         files_after = outside() if outside is not None else 0
-        took = time.monotonic() - began
+        ended = time.monotonic()
+        took = ended - began
         moved = (abs(file_after - file_before) + abs(records_after - records_before) + abs(files_after - files_before)
                  + abs(swapped_after - swapped_before))
+        tries.append((began, stat_read, files_read, small_read, stat_again, ended, moved))
         # one value of the records for the figure and for their own count, so that nothing is counted twice
         reading = (took > TOGETHER_SECONDS, moved, took, current, max(swapped_before, swapped_after),
                    min(file_before, file_after), min(records_before, records_after), min(files_before, files_after))
@@ -600,7 +613,7 @@ def container_memory(group: Path = GROUP, outside=None) -> dict[str, int]:
     memory_max = _group_number(group, "memory.max") or 0
     return {"taken": current - can_be_given_back + swapped - records,
             "all": current, "cap": memory_max + swap_allowed(group) if memory_max else 0, "records": records,
-            "files": files, "moved": moved, "late": int(late)}
+            "tries": tries, "files": files, "moved": moved, "late": int(late)}
 
 
 # the kernel's own part of a container, as memory.stat names it
@@ -1238,6 +1251,12 @@ class CliRun:
                          "PYTHONPATH": str(Path(__file__).resolve().parent),
                          "PYTHONDONTWRITEBYTECODE": "1", "DODAM_CLI_CONFIG": str(self.settings_file)}
 
+    def readings_to(self, path: Path) -> None:
+        """The instrument of the readings: the case runner writes one line for each reading it takes into `path`."""
+        settings = json.loads(self.settings_file.read_text(encoding="utf-8"))
+        settings["readings_file"] = str(path)
+        self.settings_file.write_text(json.dumps(settings), encoding="utf-8")
+
     def run_file(self, path: Path, ended: list[dict], not_run: str = "failed") -> list[dict]:
         tests = tests_in(path.read_bytes())
         timeout = file_seconds(tests, self.limits["timeout_sec"])
@@ -1837,6 +1856,9 @@ def judge_step(tests_dir: Path, app_dir: Path, step: str, out_dir: Path, run_as:
             cli = CliRun(app_dir, lang_env, run_as, extra_env or {}, build_began)
         except TooMuchLeft as exc:
             report["build_ok"], report["build_ended"] = False, str(exc)
+    if cli is not None:
+        # the instrument of the readings: one line for each reading of the case runner, beside the results
+        cli.readings_to(out_dir / "readings.txt")
     report["runner_ended"] = []
     app = App(app_dir, lang_env.get("START_CMD", ""), port, run_as, extra_env or {})
     shared_up = False

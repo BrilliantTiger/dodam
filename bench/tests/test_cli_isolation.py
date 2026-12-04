@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import CANARY, note_figures
+from conftest import CANARY, note_figures, note_reading_lines
 from dodambench.convert import TEST_SH
 from dodambench.judge import RECORDS_LEFT_OUT_MB, UNMEASURED
 from dodambench.task import load_task
@@ -121,6 +121,8 @@ def reading(answer):
     # again would otherwise bring back, during the reading, the pages the kernel has just given
     # back, and they would read as held although nothing keeps them. The answer is written before
     # the container goes on, so that the test waiting for it can go on with it at once.
+    # the instrument of the readings: when the helper asked the container to stand still
+    freeze_asked_at = time.monotonic()
     with open(f"{held}/cgroup.freeze", "w") as f:
         f.write("1")
     try:
@@ -132,7 +134,7 @@ def reading(answer):
         # when the container stood still, on the clock every container of this machine shares
         froze_at = time.monotonic()
         with open(f"{asked}/answer.tmp", "w") as f:
-            json.dump({**standing_still(), "froze_at": froze_at}, f)
+            json.dump({**standing_still(), "froze_at": froze_at, "freeze_asked_at": freeze_asked_at}, f)
         os.rename(f"{asked}/answer.tmp", answer)
     finally:
         with open(f"{held}/cgroup.freeze", "w") as f:
@@ -193,15 +195,24 @@ import threading
 
 
 def reading(label):
+    asked_at = time.monotonic()
     with open("/logs/reading/ask.tmp", "w") as f:
         f.write(label)
     os.rename("/logs/reading/ask.tmp", "/logs/reading/ask-" + label)
     for _ in range(30000):
         try:
             with open("/logs/reading/answer-" + label) as f:
-                return json.load(f)
+                answer = json.load(f)
         except (OSError, ValueError):
             time.sleep(0.001)
+            continue
+        # the instrument of the readings: one line for each hold of the helper, on the clock the judge's readings use;
+        # the test reads the answer only once the container runs again
+        answered_at = time.monotonic()
+        with open("/logs/verifier/holds.txt", "a") as f:
+            f.write(f"{label} | {asked_at:.6f} | {answer.get('freeze_asked_at', 0):.6f} | {answer['froze_at']:.6f} | "
+                    f"{answer['seconds']:.6f} | {answered_at:.6f}\n")
+        return answer
     raise AssertionError("no reading came from outside the container")
 
 
@@ -379,6 +390,12 @@ def in_the_image(tests_dir: Path, solution: Path, out: Path, disk_mb: str = "32"
             running.kill()
             hung = True
         subprocess.run(["docker", "cp", f"{name}:/logs/verifier/.", str(out)], capture_output=True)
+        # the instrument of the readings: the judge's line for each reading and the helper's for each hold, printed
+        # when the run ends; taken away here, so that a later judging into the same folder does not print them again
+        for kind, written in (("READING", out / "readings.txt"), ("HOLD", out / "holds.txt")):
+            if written.is_file():
+                note_reading_lines(kind, written.read_text(encoding="utf-8", errors="replace").splitlines())
+                written.unlink()
     finally:
         subprocess.run(["docker", "rm", "--force", name], capture_output=True)
         if reading:
