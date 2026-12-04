@@ -48,11 +48,13 @@ FRAME = "bench/dodambench/frame.py"
 PILOT = "bench/dodambench/pilot.py"
 JOB = "tools/gemini/job.py"
 # The files that stand for each file; those whose tests reach only stand-ins come first, so that a break they catch
-# ends the run of its tests (-x) before the files that start programs of their own run.
+# ends the run of its tests (-x) before the files that start programs of their own run: the reach file, which runs
+# test files in a pytest of its own, and the daemon's file, which takes the real tools, come last.
 TESTS = {
-    FRAME: ["tests/test_frame_table.py", "tests/test_frame_kinds.py", "tests/test_frame_lines.py", "tests/test_frame.py"],
-    PILOT: ["tests/test_frame_table.py", "tests/test_frame_kinds.py", "tests/test_pilot.py"],
-    JOB: ["tests/test_frame_kinds.py", "tests/test_gemini.py"],
+    FRAME: ["tests/test_frame_table.py", "tests/test_frame_kinds.py", "tests/test_frame_lines.py", "tests/test_frame.py",
+            "tests/test_frame_slots.py", "tests/test_frame_reach.py", "tests/test_frame_daemon.py"],
+    PILOT: ["tests/test_frame_table.py", "tests/test_frame_kinds.py", "tests/test_pilot.py", "tests/test_frame_reach.py"],
+    JOB: ["tests/test_frame_kinds.py", "tests/test_gemini.py", "tests/test_frame_slots.py"],
 }
 SECONDS = 900
 FILLING = ("append", "add", "extend", "insert", "update")
