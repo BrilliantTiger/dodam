@@ -15,6 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[2]
 BENCH = REPO / "bench"
 TESTS = BENCH / "tests"
@@ -160,3 +162,123 @@ def test_every_program_a_test_writes_that_imports_the_frame_gives_the_frame_the_
             if re.search(r"\b(from|import) dodambench\b", text) and "def test_" not in text and "use_tools(" not in text:
                 missing.append(f"{name}:{line}")
     assert missing == [], missing
+
+
+# --- the guard holds for the whole run: fixtures of every scope and the reading of a file ----------------------------
+
+# the helper the files below share: it asks the frame for the container tool and throws the answer away, and notes
+# where the frame found the tool
+ASK = '''
+def ask(case):
+    with open(os.path.join(os.environ["DODAM_GUARD_NOTES"], case), "w") as noted:
+        noted.write(frame.tool("docker") or "")
+    frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True)
+'''
+
+FILE_SCOPE = f'''import os
+import pytest
+from dodambench import frame
+{ASK}
+
+@pytest.fixture(scope="module")
+def asked():
+    ask("file")
+
+
+def test_with_a_fixture_of_the_file(asked):
+    pass
+'''
+
+SESSION_SCOPE = f'''import os
+import pytest
+from dodambench import frame
+{ASK}
+
+@pytest.fixture(scope="session")
+def asked():
+    ask("session")
+
+
+def test_with_a_fixture_of_the_session(asked):
+    pass
+'''
+
+WHEN_READ = f'''import os
+from dodambench import frame
+{ASK}
+
+ask("read")
+
+
+def test_nothing():
+    pass
+'''
+
+TOOK_THE_REAL_ONES = f'''import os
+from dodambench import frame
+{ASK}
+
+def test_took_the_real_tools(real_tools):
+    pass
+
+
+def test_did_not_take_them():
+    ask("same file")
+'''
+
+NEXT_FILE = f'''import os
+import pytest
+from dodambench import frame
+{ASK}
+
+@pytest.fixture(scope="module")
+def asked():
+    ask("next file")
+
+
+def test_after_a_file_that_took_the_real_tools(asked):
+    pass
+'''
+
+def _suite_runs(tmp_path: Path, files: dict[str, str]) -> tuple[str, int, dict[str, str]]:
+    """The suite's own settings over test files made for the test, in a tree of the test's own."""
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(TESTS), str(BENCH)]), "DODAM_GUARD_NOTES": str(notes)}
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", "-p", "conftest",
+                           f"--basetemp={tmp_path / 'base'}", "--rootdir", str(tmp_path),
+                           *[str(tmp_path / name) for name in files]], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, timeout=300)
+    return done.stdout + done.stderr, done.returncode, {p.name: p.read_text() for p in notes.iterdir()}
+
+
+def _refused(said: str, code: int, got: dict[str, str], cases: list[str]) -> None:
+    from dodambench import frame
+    fixed = {place for places in frame.CANDIDATES.get(sys.platform, frame.CANDIDATES["linux"]).values()
+             for place in places}
+    for case in cases:
+        assert got.get(case) and got[case] not in fixed, (case, got, said[-3000:])
+    assert code != 0, said[-4000:]
+    assert re.search(rf"{GUARD_SAYS}.*docker info", said), said[-4000:]
+
+
+@pytest.mark.parametrize("case, files", [
+    ("file", {"test_file_scope.py": FILE_SCOPE}),
+    ("session", {"test_session_scope.py": SESSION_SCOPE}),
+    ("read", {"test_when_read.py": WHEN_READ}),
+], ids=["a fixture of the file", "a fixture of the session", "a statement run when the file is read"])
+def test_what_runs_outside_a_test_gets_the_refusing_stand_ins_and_a_reach_fails_the_run(tmp_path, case, files):
+    """Before a test's own fixtures: a fixture of a wider scope that does not take the real tools, and what runs while
+    a test file is read, get the refusing stand-ins; a reach of one fails the run, even where the caller throws the
+    answer away."""
+    _refused(*_suite_runs(tmp_path, files), [case])
+
+
+def test_after_a_file_that_took_the_real_tools_the_next_file_and_the_other_tests_are_refused(tmp_path):
+    """The real tools are in place only while they are taken: in the file that took them a test that did not take
+    them gets the refusing stand-ins, and so does a fixture of the next file. Where the daemon does not answer, the
+    fixture of the real tools is skipped, and the rest holds all the same."""
+    _refused(*_suite_runs(tmp_path, {"test_a_took_them.py": TOOK_THE_REAL_ONES, "test_b_next.py": NEXT_FILE}),
+             ["same file", "next file"])
