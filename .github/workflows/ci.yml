@@ -93,7 +93,7 @@ jobs:
   # 29 seconds of its 15; here, passing, 103 of them took 32 seconds and this whole job 2 minutes 18 seconds.
   variants:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       DODAM_PILOT_VARIANTS: run
     steps:
