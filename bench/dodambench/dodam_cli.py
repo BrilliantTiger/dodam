@@ -685,7 +685,9 @@ class Case:
         the judge names, and nothing of it stays here. The line: the case | where in the case and which run | how
         many tries | whether it was late | the clock when it began, in seconds | for each try, how long it took,
         how far its halves moved in bytes, and how long each of its parts took (the first memory.stat, the cases'
-        files, the three small reads, memory.stat again, the cases' files again), in microseconds."""
+        files, the three small reads, memory.stat again, the cases' files again), in microseconds. In the second wave two
+        fields follow: for each try how far each component moved (file pages/records/cases' files/swap, bytes), and
+        what stood around the reading before its first try and after its last (see the judge's _reading_context)."""
         path, tries = self._cfg.get("readings_file"), now.get("tries")
         if not path or not tries:
             return
@@ -693,7 +695,11 @@ class Case:
                 + " ".join(f"{(ended - began) * 1e6:.1f}/{moved}/{(stat_read - began) * 1e6:.1f}/"
                            f"{(files_read - stat_read) * 1e6:.1f}/{(small_read - files_read) * 1e6:.1f}/"
                            f"{(stat_again - small_read) * 1e6:.1f}/{(ended - stat_again) * 1e6:.1f}"
-                           for began, stat_read, files_read, small_read, stat_again, ended, moved in tries))
+                           for began, stat_read, files_read, small_read, stat_again, ended, moved, _ in tries))
+        context = now.get("context")
+        if context:
+            line += (" | moved " + " ".join("/".join(str(part) for part in components) for *_, components in tries)
+                     + " | around " + ",".join(str(n) for n in context[0]) + " " + ",".join(str(n) for n in context[1]))
         try:
             if self._readings is None:
                 self._readings = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
