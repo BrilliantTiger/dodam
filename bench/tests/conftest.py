@@ -37,6 +37,24 @@ def note_room(figure: str, measured: float, line: str, no_figure_because: str | 
                 + (f"{NO_FIGURE_OF_ROOM}{no_figure_because}" if no_figure_because else ""))
 
 
+READINGS: list[str] = []
+# the forms of the instrument's lines, printed above them
+READING_FORM = ("READING test | case | where in the case, run | tries | late | clock when it began, s | for each try: "
+                "took us/moved bytes/memory.stat us/cases' files us/three small reads us/memory.stat again us/"
+                "cases' files again us")
+HOLD_FORM = ("HOLD test | label | asked at s | the helper asked the container to stand still at s | stood still at s | "
+             "the helper's work while it stood, s | the test had the answer at s")
+
+
+def note_reading_lines(kind: str, lines: list[str]) -> None:
+    """The instrument of the readings: keep the lines a judging wrote, one for each reading of the judge (READING)
+    and one for each hold of the helper outside the container (HOLD), with the test that made them. They are
+    printed when the run ends, one a line, and after them how many there were, so that a count of the log can
+    tell whether every line came through."""
+    test = os.environ.get("PYTEST_CURRENT_TEST", "?").rsplit(" (", 1)[0]
+    READINGS.extend(f"{kind} {test} | {line}" for line in lines if line.strip())
+
+
 SHARE = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 
 
@@ -144,6 +162,14 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.section("the room of the tests that lean on time: test | figure | measured | line")
         for line in ROOM:
             terminalreporter.write_line("ROOM " + line)
+    if READINGS:
+        terminalreporter.section("the judge's readings of a container's memory, and the helper's holds")
+        terminalreporter.write_line("FORM " + READING_FORM)
+        terminalreporter.write_line("FORM " + HOLD_FORM)
+        for line in READINGS:
+            terminalreporter.write_line(line)
+        terminalreporter.write_line(f"END readings {sum(line.startswith('READING ') for line in READINGS)} "
+                                    f"holds {sum(line.startswith('HOLD ') for line in READINGS)}")
 
 
 @pytest.fixture(autouse=True)

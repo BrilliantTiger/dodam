@@ -335,6 +335,8 @@ class Case:
         # what the container held besides the cases' files and the runner's own memory: the lowest
         # figure since the case's first run began, from which the case's memory is counted
         self._lowest: int | None = None
+        # the instrument of the readings: where in the case a reading is taken, in which run, and the file its line goes to
+        self._stage, self._run_number, self._readings = "before", 0, None
         self._side = _judge.Side(self._uid, self._gid) if self._uid is not None else None
         try:
             # cases run one after another, so whatever is in the cases' folder now is not this case's
@@ -518,6 +520,8 @@ class Case:
 
     def run(self, args: list[str], stdin: bytes | str = b"") -> Result:
         """Run the program once in the working folder with these arguments and this standard input."""
+        self._stage = "before"
+        self._run_number += 1
         if isinstance(stdin, str):
             stdin = stdin.encode("utf-8")
         argv = list(self._cfg["command"]) + [str(a) for a in args]
@@ -598,6 +602,7 @@ class Case:
                 result.limit = "left processes"
         finally:
             self._end(proc)
+        self._stage = "after"
         if separated:
             # what stands when the run has ended is held to the most the case can have held as well:
             # a run that ended before it was measured once is judged by its first and its last reading
@@ -671,7 +676,30 @@ class Case:
     def _container(self) -> dict:
         """One reading of the container, the cases' files read with it so that the parts belong
         together."""
-        return _judge.container_memory(outside=lambda: _files_held(self._cfg["work_root"]))
+        now = _judge.container_memory(outside=lambda: _files_held(self._cfg["work_root"]))
+        self._note_reading(now)
+        return now
+
+    def _note_reading(self, now: dict) -> None:
+        """The instrument of the readings: once a reading is over, one line of what it gathered goes to the file
+        the judge names, and nothing of it stays here. The line: the case | where in the case and which run | how
+        many tries | whether it was late | the clock when it began, in seconds | for each try, how long it took,
+        how far its halves moved in bytes, and how long each of its parts took (the first memory.stat, the cases'
+        files, the three small reads, memory.stat again, the cases' files again), in microseconds."""
+        path, tries = self._cfg.get("readings_file"), now.get("tries")
+        if not path or not tries:
+            return
+        line = (f"{self._key} | {self._stage} {self._run_number} | {len(tries)} | {now.get('late', 0)} | {tries[0][0]:.6f} | "
+                + " ".join(f"{(ended - began) * 1e6:.1f}/{moved}/{(stat_read - began) * 1e6:.1f}/"
+                           f"{(files_read - stat_read) * 1e6:.1f}/{(small_read - files_read) * 1e6:.1f}/"
+                           f"{(stat_again - small_read) * 1e6:.1f}/{(ended - stat_again) * 1e6:.1f}"
+                           for began, stat_read, files_read, small_read, stat_again, ended, moved in tries))
+        try:
+            if self._readings is None:
+                self._readings = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            os.write(self._readings, (line + "\n").encode("utf-8", errors="replace"))
+        except OSError:
+            pass
 
     def _kernel_settled(self) -> bool:
         """Wait until the kernel's own part of the container stops falling: what it kept of the
@@ -716,6 +744,7 @@ class Case:
         return now["taken"] - files - _own_memory()
 
     def _watch(self, proc: subprocess.Popen, stdin: bytes, started: float, timeout: float) -> Result:
+        self._stage = "during"
         limits = self._limits
         max_out = limits["output_kb"] * 1024
         max_memory = limits["memory_mb"] * 1024 * 1024
@@ -919,6 +948,12 @@ class Case:
         if self._side is not None and not self._side.end():
             raise fault("processes of the program could not be ended when its case closed")
         self._note_records()
+        if self._readings is not None:
+            try:
+                os.close(self._readings)
+            except OSError:
+                pass
+            self._readings = None
         try:
             _remove(self.root)
         except (OSError, _judge.TooMuchLeft) as exc:
