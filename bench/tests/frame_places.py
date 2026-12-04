@@ -3,6 +3,12 @@ function, class or top of a tracked Python, shell or workflow file in which such
 is there. A new place fails the lock until it is entered here with its reason."""
 
 PLACES: dict[tuple[str, str], str] = {
+    ('bench/tests/conftest.py', '<top>'):
+        "names the tools that every test is refused, for the stand-ins that refuse them; starts nothing",
+    ('bench/tests/conftest.py', 'need'):
+        "asks through the frame's run whether an image is there, for a test that took the real tools",
+    ('bench/tests/conftest.py', 'real_tools'):
+        "the one fixture that gives a test the real tools: it asks through the frame's run whether the daemon answers",
     ('bench/tests/frame_places.py', '<top>'):
         'this list itself, whose reasons name the container tool',
     ('.github/workflows/ci.yml', '<file>'):
@@ -69,8 +75,6 @@ PLACES: dict[tuple[str, str], str] = {
         "compares the converter's and the vetting tool's commands word for word; starts nothing",
     ('bench/tests/test_cli_convert.py', 'test_hidden_tests_and_the_case_runner_go_to_the_verifier_only'):
         "compares the converter's and the vetting tool's commands word for word; starts nothing",
-    ('bench/tests/test_cli_isolation.py', '_image_ready'):
-        "asks through the frame's run whether the image is there",
     ('bench/tests/test_cli_isolation.py', 'in_the_image'):
         "every container command of the judge's container tests goes through the frame's run or popen",
     ('bench/tests/test_cli_isolation.py', 'reader_command'):
@@ -81,8 +85,6 @@ PLACES: dict[tuple[str, str], str] = {
         "its volume and container go through the frame's run",
     ('bench/tests/test_cli_judge.py', 'test_the_tests_helper_is_given_the_judged_containers_folder_and_nothing_else_of_the_machine'):
         "compares the helper's command word for word; starts nothing",
-    ('bench/tests/test_cli_runtimes.py', '_image_ready'):
-        "asks through the frame's run whether the image is there",
     ('bench/tests/test_cli_runtimes.py', 'test_no_helper_may_be_named_like_a_module_of_the_judges_python'):
         "its container goes through the frame's run",
     ('bench/tests/test_frame.py', '<top>'):
@@ -213,8 +215,6 @@ PLACES: dict[tuple[str, str], str] = {
         "holds the whole text of the parts job, whose step builds the image and runs the check under the frame's refusing command; starts nothing",
     ('bench/tests/test_protection_parts.py', 'test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part'):
         "reads the parts job's step that builds the image; starts nothing",
-    ('bench/tests/test_vet.py', '_image_ready'):
-        'a stand-in container tool given to the frame, and commands compared word for word; starts nothing real',
     ('bench/tests/test_vet.py', 'fake_docker'):
         'a stand-in container tool given to the frame, and commands compared word for word; starts nothing real',
     ('bench/tests/test_vet.py', 'run'):

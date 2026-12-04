@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from conftest import ROOM, note_room
-from dodambench import pilot
+from dodambench import frame, pilot
 from dodambench.convert import to_harbor
 from dodambench.task import load_task
 
@@ -28,9 +28,15 @@ NOW = 1_790_000_000.0
 
 
 @pytest.fixture(autouse=True)
-def _frame_apart(frame_apart):
-    """Harbor here is a stand-in: the pilot's batch of the frame keeps its lock in the test's own folder."""
-    return frame_apart
+def _frame_apart(frame_apart, tmp_path_factory):
+    """Harbor here is a stand-in: the pilot's batch of the frame keeps its lock in the test's own folder, and the
+    frame's tools are stand-ins, so that what the batch asks at its end reaches a stand-in, never the real tool."""
+    from dodambench import frame
+    from frame_standins import Standins
+    made = Standins(tmp_path_factory.mktemp("pilot-stand-ins"))
+    before = frame.use_tools(**made.tools())
+    yield frame_apart
+    frame.use_tools(**before)
 
 
 def event(window="five_hour", utilization=0.1, status="allowed", resets=NOW + 3600, **extra) -> dict:
@@ -1632,7 +1638,7 @@ time.sleep(120)
 """
 
 PILOT_DRIVER = """
-import functools, os, signal, sys
+import functools, json, os, signal, sys
 from pathlib import Path
 bench, tmp = sys.argv[1], Path(sys.argv[2])
 stage = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -1640,8 +1646,9 @@ sig = int(sys.argv[4]) if len(sys.argv) > 4 else int(signal.SIGTERM)
 sys.path.insert(0, bench)
 from dodambench import frame, pilot
 
-# the pilot's batch of the frame keeps its lock and its state in the test's own folder
+# the pilot's batch of the frame keeps its lock and its state in the test's own folder, and has the test's tools
 frame.ROOT = tmp / "frame-root"
+frame.use_tools(**json.loads(sys.argv[5]))
 
 
 def poke():
@@ -1712,7 +1719,7 @@ def launch_pilot(tmp_path, stage="", sig=signal.SIGTERM, mode="polite"):
     (tmp_path / "driver.py").write_text(PILOT_DRIVER)
     with open(tmp_path / "pilot-stderr.txt", "wb") as said:
         return subprocess.Popen([sys.executable, str(tmp_path / "driver.py"), str(BENCH), str(tmp_path), stage,
-                                 str(int(sig))], env={**os.environ, "STAND_IN_MODE": mode},
+                                 str(int(sig)), json.dumps(dict(frame.TOOLS))], env={**os.environ, "STAND_IN_MODE": mode},
                                 stdout=subprocess.DEVNULL, stderr=said)
 
 

@@ -1101,6 +1101,8 @@ def remove_run_containers(run_label: str, answer: Path, seconds: int, settings: 
     record: dict[str, object] = {"label": run_label, "found": [], "removed": [], "fault": None}
     try:
         frame = container_frame()
+        if settings.frame_root:
+            frame.ROOT = Path(settings.frame_root)
         if settings.frame_tools:
             frame.use_tools(**settings.frame_tools)
         program = frame.tool("docker")

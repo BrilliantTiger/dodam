@@ -89,7 +89,7 @@ def _record(root: Path, run: str, state: dict) -> Path:
     # caps of the shapes the tasks give: none is zero, none beyond what a machine has
     (["docker", "run", "--memory", "0m", IMAGE], "value"),
     (["docker", "run", "--memory", "100000m", IMAGE], "value"),
-    (["docker", "run", "--memory-swap", "9g", IMAGE], "value"),
+    (["docker", "run", "--memory-swap", "65g", IMAGE], "value"),
     (["docker", "run", "--cpus", "0", IMAGE], "value"),
     (["docker", "run", "--cpus", "100", IMAGE], "value"),
     (["docker", "run", "--pids-limit", "0", IMAGE], "value"),
@@ -180,7 +180,7 @@ def test_the_tool_is_started_with_an_environment_built_from_fixed_parts(tools, t
         env.pop("LC_CTYPE", None)
         env.pop("__CF_USER_TEXT_ENCODING", None)
         assert env == {"HOME": ACCOUNT_HOME, "PATH": FIXED_PATH["darwin" if sys.platform == "darwin" else "linux"],
-                       "LC_ALL": "C", "TZ": "UTC0"}, env
+                       "LC_ALL": "C", "TZ": "UTC0", "DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}, env
 
 
 def test_the_pilots_own_calls_reach_the_tool_by_its_fixed_path_with_the_built_environment(tools, tmp_path, monkeypatch):
@@ -196,7 +196,8 @@ def test_the_pilots_own_calls_reach_the_tool_by_its_fixed_path_with_the_built_en
     assert not (tmp_path / "the-lie-ran").exists(), "the pilot reached a container tool by the path"
     asked = tools.calls()
     assert asked[:1] == [["image", "inspect", IMAGE]], asked
-    assert all(env == {} for env in tools.envs()), tools.envs()
+    own = {"DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}
+    assert all(env == own for env in tools.envs()), tools.envs()
 
 
 def test_a_record_without_a_start_time_is_not_alive_while_its_number_is_in_use(tools):
@@ -347,7 +348,7 @@ def _breaks():
     # one part of a condition of several: the state folder is a link, or not a folder, or another's, or open
     ("bench/dodambench/frame.py", "_safe_root", "operand taken out", "stat.S_ISLNK(info.st_mode)"),
     # a refusal raised
-    ("bench/dodambench/frame.py", "_value", "refusal taken out", "_refuse("),
+    ("bench/dodambench/frame.py", "_memory", "refusal taken out", "_refuse("),
     # a refusal returned by the command on the path
     ("bench/dodambench/frame.py", "shim", "refusal taken out", "_shim_refuse("),
     # what the command on the path is told it is, passed as a keyword
@@ -576,13 +577,14 @@ def test_the_jobs_removal_by_its_runs_label_reaches_the_tool_with_the_frames_env
     tools.add_container(FIRST, {"dodam-gemini-run": "0123456789abcdef"})
     tools.add_container(SECOND, {"dodam-gemini-run": "fedcba9876543210"})
     monkeypatch.setenv("DOCKER_HOST", "tcp://elsewhere:2375")
-    job.remove_run_containers(GEMINI_LABEL, answer, 30, types.SimpleNamespace(frame_tools=tools.tools()))
+    job.remove_run_containers(GEMINI_LABEL, answer, 30, types.SimpleNamespace(frame_tools=tools.tools(),
+                                                                             frame_root=str(frame.ROOT)))
     assert json.loads((answer / "containers.json").read_text()) == {
         "label": GEMINI_LABEL, "found": [FIRST], "removed": [FIRST], "fault": None}
     assert [c["id"] for c in tools.containers()] == [SECOND]
     assert tools.calls() == [["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={GEMINI_LABEL}"],
                              ["rm", "--force", FIRST]]
-    assert tools.envs() == [{}, {}]
+    assert tools.envs() == [{"DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}] * 2
 
 
 @pytest.mark.parametrize("setup, fault", [
@@ -604,7 +606,8 @@ def test_the_jobs_removal_records_its_fault_by_a_fixed_word_and_removes_nothing(
         def failing():
             raise ValueError("x")
         monkeypatch.setattr(job, "container_frame", failing)
-    job.remove_run_containers(GEMINI_LABEL, answer, 30, types.SimpleNamespace(frame_tools=given))
+    job.remove_run_containers(GEMINI_LABEL, answer, 30, types.SimpleNamespace(frame_tools=given,
+                                                                             frame_root=str(frame.ROOT)))
     assert json.loads((answer / "containers.json").read_text()) == {
         "label": GEMINI_LABEL, "found": [], "removed": [], "fault": fault}
     listing = ["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={GEMINI_LABEL}"]

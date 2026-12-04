@@ -11,10 +11,14 @@ import shutil
 import pytest
 
 from conftest import CANARY
-from test_cli_isolation import (BENCH, CANNOT_CONFINE, IMAGE, _image_ready, found_by, in_the_image, lost, message,
-                                outcomes)
+from test_cli_isolation import (BENCH, CANNOT_CONFINE, IMAGE, found_by, in_the_image, lost, message, outcomes)
 
-pytestmark = pytest.mark.skipif(not _image_ready(), reason="needs Docker and the Python image")
+
+@pytest.fixture(autouse=True)
+def the_python_image(real_tools):
+    """Every test here takes the real tools, through the one fixture that gives them, and is skipped without the
+    image; nothing is asked while the file is collected."""
+    real_tools.need(IMAGE, "Python")
 
 SERVED = r'''
 import ctypes, http.server, json, os

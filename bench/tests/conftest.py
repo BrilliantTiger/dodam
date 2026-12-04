@@ -1,6 +1,8 @@
 import hashlib
 import os
 import re
+import shlex
+import subprocess
 import textwrap
 from pathlib import Path
 
@@ -136,6 +138,10 @@ def pytest_collection_modifyitems(config, items) -> None:
 
 
 def pytest_terminal_summary(terminalreporter) -> None:
+    if REAL_TOOLS_TAKEN:
+        terminalreporter.section(f"the tests that took the real tools: {len(REAL_TOOLS_TAKEN)}")
+        for node in REAL_TOOLS_TAKEN:
+            terminalreporter.write_line("REAL TOOLS " + node)
     if FIGURES:
         terminalreporter.section("what the tests measured, in MB")
         for line in FIGURES:
@@ -144,6 +150,85 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.section("the room of the tests that lean on time: test | figure | measured | line")
         for line in ROOM:
             terminalreporter.write_line("ROOM " + line)
+
+
+# The tools that no test reaches but through the one fixture that gives the real ones (real_tools): the container
+# tool, the container machine's command and the readings of this computer. ps is read at its fixed place: it reads and
+# changes nothing, and the frame's tests ask it about processes they started themselves.
+REFUSED_TOOLS = ("docker", "colima", "sysctl", "pgrep", "top")
+# what the guard says of a test that reached one, on the first line of its failure
+GUARD_SAYS = "reached a refused tool"
+REAL_TOOLS_TAKEN: list[str] = []
+
+
+@pytest.fixture(scope="session")
+def refusing_tools(tmp_path_factory) -> tuple[dict[str, str], Path]:
+    """Stand-ins that refuse every call and note it, made once for the session."""
+    here = tmp_path_factory.mktemp("refusing-tools")
+    noted = here / "reached"
+    for name in REFUSED_TOOLS:
+        place = here / name
+        place.write_text("#!/bin/sh\n"
+                         f"printf '%s %s\\n' {name} \"$*\" >> {shlex.quote(str(noted))}\n"
+                         "exit 97\n", encoding="utf-8")
+        place.chmod(0o755)
+    return {name: str(here / name) for name in REFUSED_TOOLS}, noted
+
+
+@pytest.fixture(autouse=True)
+def tools_refused(refusing_tools, request):
+    """Every test gets the refusing stand-ins in the frame's place. A test that wants a tool gets a stand-in by
+    parameter (the fixtures of the frame's stand-ins), and the real tools only through real_tools; a program a test
+    writes and runs is given the test's tools in its arguments. A test that reaches a refusing one fails, and the
+    failure names the tool and what it was asked."""
+    from dodambench import frame
+    paths, noted = refusing_tools
+    start = noted.stat().st_size if noted.exists() else 0
+    before = frame.use_tools(**paths)
+    yield
+    frame.use_tools(**before)
+    reached = noted.read_bytes()[start:].decode("utf-8", errors="replace").splitlines() if noted.exists() else []
+    if reached:
+        pytest.fail(f"{request.node.nodeid} {GUARD_SAYS}: " + "; ".join(reached[:20]), pytrace=False)
+
+
+class RealTools:
+    """What a test that took the real tools may ask: that an image is there, or else to be skipped."""
+
+    def __init__(self, frame):
+        self.frame = frame
+
+    def need(self, image: str, name: str) -> None:
+        try:
+            done = self.frame.run(["docker", "image", "inspect", image], capture_output=True)
+        except (OSError, self.frame.FrameRefused):
+            done = None
+        if done is None or done.returncode != 0:
+            pytest.skip(f"needs Docker and the {name} image")
+
+
+@pytest.fixture
+def real_tools(request):
+    """The one way a test reaches the real container tool, the container machine's command and the readings of this
+    computer: the frame's tools at their fixed places. The test is skipped where the container tool is not at its
+    place or its daemon does not answer, and need(image) skips it where an image is not built; a test that does not
+    take this fixture never asks. The run prints which tests took it."""
+    from dodambench import frame
+    before = frame.use_tools()
+    REAL_TOOLS_TAKEN.append(request.node.nodeid)
+    try:
+        if frame.tool("docker") is None:
+            pytest.skip("needs Docker at its fixed place")
+        try:
+            answered = frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, text=True,
+                                 timeout=60)
+        except (OSError, subprocess.SubprocessError, frame.FrameRefused):
+            answered = None
+        if answered is None or answered.returncode != 0 or not answered.stdout.strip().isdigit():
+            pytest.skip("needs Docker and its daemon")
+        yield RealTools(frame)
+    finally:
+        frame.use_tools(**before)
 
 
 @pytest.fixture(autouse=True)

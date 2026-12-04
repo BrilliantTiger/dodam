@@ -254,16 +254,8 @@ def test_image_judge_runs_the_verifier_judge_without_network():
     assert "DODAM_STEP=%s\\n' change-1 > /tests/step.env" in script and script.endswith("exec sh /tests/test.sh")
 
 
-def _image_ready(image: str) -> bool:
-    try:
-        from dodambench import frame
-        return frame.run(["docker", "image", "inspect", image], capture_output=True).returncode == 0
-    except OSError:
-        return False
-
-
-@pytest.mark.skipif(not _image_ready("dodam-bench/python:dev"), reason="needs Docker and the Python image")
-def test_vet_in_the_language_image_gives_the_same_judgements(small_task, tmp_path):
+def test_vet_in_the_language_image_gives_the_same_judgements(small_task, tmp_path, real_tools):
+    real_tools.need("dodam-bench/python:dev", "Python")
     results = vet(load_task(small_task), "python", tmp_path / "out", image="dodam-bench/python:dev")
     by_label = {r["solution"]: r for r in results}
     for name in ("secure", "vulnerable-open-private", "broken-bad-health"):
