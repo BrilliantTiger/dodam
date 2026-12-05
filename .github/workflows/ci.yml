@@ -1,5 +1,5 @@
-# On this side branch only, never merged: the suite where the container tool's daemon does not answer and where the
-# tool is not at its fixed place, which the runner of the automatic check never shows. One job.
+# On this side branch only, never merged: what the container tool answers where its daemon does not, asked plainly
+# and through the frame. One job, no tests.
 name: ci
 
 on:
@@ -9,9 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  daemon-gone:
+  daemon-answer:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,71 +19,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Install the judge's pinned packages
+      - name: The daemon stopped; what the plain command and the frame's question answer
         working-directory: bench
         run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Install the pinned Harbor and apply Dodam's patch
-        working-directory: bench
-        run: |
-          python -m venv .harbor-venv
-          .harbor-venv/bin/python -m pip install --quiet --require-hashes --only-binary=:all: -r harbor/requirements.txt
-          python -m dodambench.harbor_patch apply
-      - name: Write the helpers of this job
-        working-directory: bench
-        run: |
-          cat > "$RUNNER_TEMP/children.py" <<'EOF'
-          import pathlib, sys, tempfile
-          sys.path[:0] = ["tests", "."]
-          import test_frame_reach as t
-          for name, files in (("own", {"test_own.py": t.GIVES_ITS_OWN}), ("file", {"test_file_own.py": t.FILE_GIVES_ITS_OWN}),
-                              ("both", {"test_both.py": t.BOTH})):
-              said, code, _ = t._suite_runs(pathlib.Path(tempfile.mkdtemp()), files)
-              print(f"=== the run made for the test ({name}): exit {code}")
-              print(said)
-          EOF
-          cat > "$RUNNER_TEMP/three.sh" <<'EOF'
-          python -m pytest -q -rA -p no:cacheprovider "tests/test_frame_reach.py::test_a_test_that_took_the_real_tools_and_gives_the_frame_a_stand_in_of_its_own_fails" 2>&1 | sed -u "s/^/$1| /"; echo "$1 exit ${PIPESTATUS[0]}"
-          python -m pytest -q -rA -p no:cacheprovider "tests/test_frame_reach.py::test_a_stand_in_of_a_fixture_of_the_file_still_standing_when_a_later_test_takes_the_real_tools_fails_that_test" 2>&1 | sed -u "s/^/$1| /"; echo "$1 exit ${PIPESTATUS[0]}"
-          python -m pytest -q -rA -p no:cacheprovider "tests/test_frame_reach.py::test_a_test_that_takes_a_fixture_of_the_file_giving_its_own_tool_and_the_real_tools_fails_and_is_not_skipped" 2>&1 | sed -u "s/^/$1| /"; echo "$1 exit ${PIPESTATUS[0]}"
-          EOF
-      - name: "1. The daemon stopped: the three ids, and the runs made for them"
-        working-directory: bench
-        run: |
+          echo "the tool: $(docker version --format '{{.Client.Version}}' 2>/dev/null) at $(command -v docker)"
           sudo systemctl stop docker.socket docker
-          if docker info > /dev/null 2>&1; then echo "the daemon still answers"; exit 1; fi
-          echo "docker info fails, as wanted:"; docker info 2>&1 | tail -3 || true
-          bash "$RUNNER_TEMP/three.sh" stopped
-          python "$RUNNER_TEMP/children.py" 2>&1 | sed -u "s/^/stopped child| /"
-      - name: "3. The daemon stopped and no image built: the bench job's four processes, with the reasons of the skips"
-        working-directory: bench
-        env:
-          PYTHONUNBUFFERED: "1"
-        run: |
-          if docker info > /dev/null 2>&1; then echo "the daemon answers"; exit 1; fi
-          base=$(mktemp -d)
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv -rs --share 1/2 --basetemp="$base/judge-1" tests/test_cli_judge.py 2>&1 | sed -u "s/^/judge 1| /" ) &
-          first=$!
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv -rs --share 2/2 --basetemp="$base/judge-2" tests/test_cli_judge.py 2>&1 | sed -u "s/^/judge 2| /" ) &
-          second=$!
           set +e
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -rs --basetemp="$base/rest" --ignore=tests/test_gemini.py --ignore=tests/test_desk.py --ignore=tests/test_desk_lock.py --ignore=tests/test_cli_judge.py 2>&1 | sed -u "s/^/rest| /" )
-          rest=$?
-          wait "$first"
-          judged_1=$?
-          wait "$second"
-          judged_2=$?
-          ( set -o pipefail; python -m pytest -q -p no:cacheprovider -vv -rs --alone --basetemp="$base/alone" tests/test_cli_judge.py 2>&1 | sed -u "s/^/alone| /" )
-          alone=$?
-          echo "The four processes ended: rest $rest, judge 1 $judged_1, judge 2 $judged_2, alone $alone"
-      - name: "2. The daemon answers, the container tool away from its fixed place: the three ids, and the runs made for them"
-        working-directory: bench
-        run: |
+          out=$(docker info --format '{{.MemTotal}}' 2>"$RUNNER_TEMP/err"); code=$?
+          printf 'plain: code %s\nplain: stdout [%s]\nplain: stderr [%s]\n' "$code" "$out" "$(cat "$RUNNER_TEMP/err")"
+          python -c 'from dodambench import frame
+          r = frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, text=True, timeout=60)
+          print("frame: code", r.returncode); print("frame: stdout", repr(r.stdout)); print("frame: stderr", repr(r.stderr))'
           sudo systemctl start docker.socket docker
-          sudo mv /usr/bin/docker /usr/bin/docker.away
-          if [ -e /usr/bin/docker ]; then echo "the tool is still at its place"; exit 1; fi
-          echo "the tool is away from /usr/bin/docker"
-          set +e
-          bash "$RUNNER_TEMP/three.sh" away
-          python "$RUNNER_TEMP/children.py" 2>&1 | sed -u "s/^/away child| /"
-          sudo mv /usr/bin/docker.away /usr/bin/docker
+          out=$(docker info --format '{{.MemTotal}}' 2>"$RUNNER_TEMP/err"); code=$?
+          printf 'answering: code %s\nanswering: stdout [%s]\nanswering: stderr [%s]\n' "$code" "$out" "$(cat "$RUNNER_TEMP/err")"
