@@ -1540,6 +1540,14 @@ def shim(folder: str, mode: str, args: list[str]) -> int:
 # --- the command --------------------------------------------------------------------------------------------------
 
 def run_command(command: list[str], worktrees: list[str], refuse_all: bool = False) -> int:
+    # The program is waited for without being reaped, outside the lock under which every signal to its group is sent.
+    # An interpreter that cannot wait so would hold that lock for the program's whole run, and a stop or the KILL after
+    # the grace would reach the program only once it had ended by itself: its command is refused before anything starts.
+    for name in ("waitid", "WNOWAIT"):
+        if not hasattr(os, name):
+            print(json.dumps({"refused": True, "reason": "interpreter", "message": f"this Python has no os.{name}, so "
+                              "it cannot wait for the program without reaping it"}), file=sys.stderr)
+            return 2
     child: subprocess.Popen | None = None
     stop = {"signal": None}
     # Until the program has been reaped, its number, and so its group's, is its own: no other process can be given
@@ -1569,16 +1577,15 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
         still held, so that the signal can reach no other group; then reap it, and end what is still left by the
         group's presence (while a group is there, its number is given to no new process). The start of the program
         is not needed for this: a leader that ended at once, whose start was never read, leaves nothing behind."""
-        if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
-            while True:
-                try:
-                    os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
-                    break
-                except InterruptedError:
-                    continue
-                except ChildProcessError:
-                    break
-            signal_group(signal.SIGTERM)
+        while True:
+            try:
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                break
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                break
+        signal_group(signal.SIGTERM)
         with reaping:
             code = child.wait()
             reaped["done"] = True
