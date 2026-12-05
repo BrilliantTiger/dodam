@@ -321,6 +321,8 @@ PLACES: dict[tuple[str, str], str] = {
         "reads, in the output of the suite run over a test file made for the test, that the guard named the container tool a fixture of the file gave the frame; starts nothing",
     ('bench/tests/test_frame_reach.py', 'test_the_suite_fails_a_test_that_reaches_a_refused_tool_and_names_the_tool'):
         "the test of where tests reach the tools: its plug-in and its guarded test put refusing stand-ins in the frame's place and ask them",
+    ('bench/tests/test_frame_slots.py', '<top>'):
+        "the rows of the frame's table written out, which name the commands of the container tool",
     ('bench/tests/test_frame_slots.py', '__init__'):
         "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_slots.py', 'container'):
@@ -331,9 +333,15 @@ PLACES: dict[tuple[str, str], str] = {
         "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_slots.py', 'test_a_caller_gives_the_start_of_the_tool_only_the_keywords_that_the_repositorys_callers_give'):
         "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_a_volume_from_what_a_folder_holds_is_written_as_the_folder_itself'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_a_volumes_source_and_a_copys_side_are_refused_by_the_reader_in_its_own_words'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_slots.py', 'test_every_case_made_from_the_row_is_written_as_judged_and_reads_back_the_same'):
         "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_slots.py', 'test_the_source_of_a_volume_is_one_of_three_kinds_by_one_rule'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_the_table_is_these_rows_written_out_and_an_option_taken_once_is_refused_twice'):
         "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_slots.py', 'test_the_tool_reads_its_settings_from_a_folder_of_the_frames_own_and_talks_to_a_fixed_daemon'):
         "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
