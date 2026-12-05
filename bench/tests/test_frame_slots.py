@@ -652,6 +652,7 @@ def test_the_folder_of_the_tools_settings_is_refused_as_a_link_a_file_another_ac
     assert refused_now() == {"refused": True, "reason": "root_unsafe", "message": said}
     clear()
     folder.write_text("{}", encoding="utf-8")
+    folder.chmod(0o600)  # closed to others, so that only "not a folder" refuses it
     assert refused_now() == {"refused": True, "reason": "root_unsafe", "message": said}
     clear()
     folder.mkdir(mode=0o700)

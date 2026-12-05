@@ -1,5 +1,5 @@
-# On this side branch only, never merged: the breaking rule's own functions on the rows that survived its fifth run
-# and the two whose check failed, alone, at the tree with the tests and the change that answer them. Three jobs.
+# On this side branch only, never merged: the breaking rule's own functions on the rows of the settings folder's check
+# (lines 180 and 182), alone, at the tree whose test of that folder was mended. One job.
 name: ci
 
 on:
@@ -15,11 +15,11 @@ concurrency:
 jobs:
   breaks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        part: ["1/3", "2/3", "3/3"]
+        part: ["1/1"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,7 +30,7 @@ jobs:
       # head this branch was made from.
       - name: Put the pull request's workflow in place
         run: |
-          git show fc5aa27:.github/workflows/ci.yml > .github/workflows/ci.yml
+          git show aa47862:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
