@@ -179,7 +179,7 @@ def test_the_tool_is_started_with_an_environment_built_from_fixed_parts(tools, t
         # text encoding; nothing else is there but what the frame gave
         env.pop("LC_CTYPE", None)
         env.pop("__CF_USER_TEXT_ENCODING", None)
-        assert env == {"HOME": ACCOUNT_HOME, "PATH": FIXED_PATH["darwin" if sys.platform == "darwin" else "linux"],
+        assert env == {"HOME": ACCOUNT_HOME, "PATH": FIXED_PATH[frame.PLATFORM],
                        "LC_ALL": "C", "TZ": "UTC0", "DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}, env
 
 
@@ -584,7 +584,11 @@ def test_the_jobs_removal_by_its_runs_label_reaches_the_tool_with_the_frames_env
     assert [c["id"] for c in tools.containers()] == [SECOND]
     assert tools.calls() == [["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={GEMINI_LABEL}"],
                              ["rm", "--force", FIRST]]
-    assert tools.envs() == [{"DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}] * 2
+    # the job's frame is a module of its own, loaded from its file, so its platform is the interpreter's
+    with monkeypatch.context() as asked:
+        asked.setattr(frame, "PLATFORM", sys.platform)
+        own = {"DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}
+    assert tools.envs() == [own] * 2
 
 
 @pytest.mark.parametrize("setup, fault", [
