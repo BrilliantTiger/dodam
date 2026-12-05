@@ -31,10 +31,26 @@ jobs:
       # head this branch was made from.
       - name: Put the pull request's workflow in place
         run: |
-          git show 53c80b4:.github/workflows/ci.yml > .github/workflows/ci.yml
+          git show d719018:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+      # The premise of one row's reading: what this interpreter gives for a glob of a place that is not a folder.
+      - name: What a glob gives where there is no folder
+        run: |
+          python - <<'EOF'
+          import pathlib, sys, tempfile
+          where = pathlib.Path(tempfile.mkdtemp())
+          (where / "a file").write_text("x")
+          (where / "a link to nothing").symlink_to(where / "nowhere")
+          print(sys.version)
+          for name in ("missing", "a file", "a link to nothing"):
+              place = where / name
+              try:
+                  print(name, "is_dir:", place.is_dir(), "glob:", [p.name for p in sorted(place.glob("*"))])
+              except Exception as err:
+                  print(name, "is_dir:", place.is_dir(), "glob raised:", type(err).__name__, err)
+          EOF
       - name: Install the judge's pinned packages
         working-directory: bench
         run: |

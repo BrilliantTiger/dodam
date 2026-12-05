@@ -228,8 +228,20 @@ def tool(name: str) -> str | None:
     return program if program and os.access(program, os.X_OK) else None
 
 
+class _Closing(BaseException):
+    """Raised in a batch's reading thread at a call of a tool once the batch has begun to close. A BaseException, so
+    that no handler of errors along the way takes it for a failure of the call."""
+
+
+_THREAD = threading.local()
+
+
 def _run(tool_name: str, args: list[str], seconds: float | None = None) -> subprocess.CompletedProcess | None:
-    """One of the frame's own calls of a tool at its fixed path, or None when it is not there or did not end."""
+    """One of the frame's own calls of a tool at its fixed path, or None when it is not there or did not end. In a
+    batch's reading thread no call starts once that batch has begun to close."""
+    closing = getattr(_THREAD, "closing", None)
+    if closing is not None and closing.is_set():
+        raise _Closing()
     program = tool(tool_name)
     if program is None:
         return None
@@ -1196,12 +1208,16 @@ class Batch(_Checks):
     # while it runs
 
     def _measure(self) -> None:
-        while not self._ended.wait(float(SETTINGS["every_seconds"])):
-            read = readings()
-            reason = crossed(read, self.start_free)
-            if reason and not self._ended.is_set():
-                self.stop(reason, read)
-                return
+        _THREAD.closing = self._ended  # from the moment the batch begins to close, this thread starts no call of a tool
+        try:
+            while not self._ended.wait(float(SETTINGS["every_seconds"])):
+                read = readings()
+                reason = crossed(read, self.start_free)
+                if reason and not self._ended.is_set():
+                    self.stop(reason, read)
+                    return
+        except _Closing:
+            return
 
     def stop(self, reason: str, read: dict | None = None) -> None:
         """Past a line: start no more, tell whoever runs the batch, which stops its programs, and remove the
@@ -1217,8 +1233,10 @@ class Batch(_Checks):
                 self.on_stop(reason)
             except Exception as exc:  # noqa: BLE001 - the stop goes on; what failed is said
                 _say({"on_stop": f"{type(exc).__name__}: {exc}"})
-        collect(self.folder, self.run_id)
-        self.stopped = reason
+        try:
+            collect(self.folder, self.run_id)  # cut short when the batch begins to close: its close collects the rest
+        finally:
+            self.stopped = reason
 
     def env(self) -> dict[str, str]:
         """What the programs of the batch are given: the batch's run, its temporary folder and, with the
@@ -1258,6 +1276,14 @@ class Batch(_Checks):
         self._closed = True
         self._ended.set()
         try:
+            # Once the batch has begun to close its reading starts no call of a tool (_run), so at most one call of it
+            # is under way, which ends within its own bound; a reading that failed waits retry_seconds before its next
+            # call, which is refused. Close waits that long for the reading, unless the close came from the reading.
+            watch = self._watch
+            if watch is not None and watch is not threading.current_thread():
+                watch.join(float(SETTINGS["command_seconds"]) + float(SETTINGS["retry_seconds"]))
+                if watch.is_alive():
+                    _say({"frame": "the batch's reading did not end within the bound of one call", "run": self.run_id})
             state = _read_state(self.folder) or {}
             made = bool(state.get("made"))
             end_group(state.get("pgid"), state.get("child_started"))

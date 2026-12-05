@@ -279,6 +279,31 @@ def _copy(where: Path) -> Path:
     return copy
 
 
+NO_TEST_FAILED = "ended with 1, no test failed"
+
+
+def verdict_of(code: int | None, out: str) -> str:
+    """A break is caught when a test failed or a test's error was said (pytest's exit 1 with a FAILED or an ERROR line),
+    or when the tests did not end in their time. A process that ended with 1 and named neither was not failed by a test
+    (the suite's guard fails the run at its end, for one): its verdict says so, and it is not caught."""
+    if code == 0:
+        return "SURVIVES"
+    if code is None:
+        return "caught: the tests did not end in their time"
+    if code == 1:
+        named = any(line.startswith(("FAILED", "ERROR")) for line in out.splitlines())
+        return "caught" if named else NO_TEST_FAILED
+    return "the check itself failed"
+
+
+def kept_output(verdict: str, out: str) -> str:
+    """Of a caught break the lines of what failed and the last line; of every other verdict the whole output."""
+    lines = out.strip().splitlines()
+    if verdict != "caught" or "warning" in (lines[-1] if lines else ""):
+        return out
+    return "\n".join([line for line in lines if line.startswith(("FAILED", "ERROR"))] + lines[-1:])
+
+
 def run_one(brk: dict | None, file: str) -> dict:
     """The tests that stand for the file, in a copy with the break put in (none: the copy as it is)."""
     started = time.monotonic()
@@ -304,11 +329,8 @@ def run_one(brk: dict | None, file: str) -> dict:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-    verdict = ("caught" if code == 1 else "SURVIVES" if code == 0 else
-               "caught: the tests did not end in their time" if code is None else "the check itself failed")
-    lines = out.strip().splitlines()
-    kept = out if verdict != "caught" or "warning" in (lines[-1] if lines else "") else "\n".join(
-        [line for line in lines if line.startswith(("FAILED", "ERROR"))] + lines[-1:])
+    verdict = verdict_of(code, out)
+    kept = kept_output(verdict, out)
     head = {k: brk[k] for k in ("file", "line", "function", "kind", "find")} if brk else {
         "file": file, "line": 0, "function": "", "kind": "nothing taken out", "find": ""}
     return {**head, "verdict": verdict, "seconds": round(time.monotonic() - started, 1), "output": kept}
