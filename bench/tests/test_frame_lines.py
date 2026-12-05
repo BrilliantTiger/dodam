@@ -387,6 +387,39 @@ def test_a_line_crossed_while_the_batch_is_closing_stops_nothing(tools, monkeypa
     assert stops == [] and held.stopped is None and not held._watch.is_alive()
 
 
+def test_once_a_batch_begins_to_close_its_reading_calls_no_tool_and_has_ended_when_close_returns(tools, tmp_path,
+                                                                                               monkeypatch):
+    """A reading under way while the batch closes: close() returns only once the batch's reading has ended, and from
+    the moment the batch begins to close that reading starts no call of a tool. Otherwise the reading of a batch that a
+    test closed goes on after the test, and its calls meet whatever stands at the tools' places then."""
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    asked = tmp_path / "asked"
+    asked.write_text("", encoding="utf-8")
+    _use(tools, sysctl=_program(tmp_path / "sysctl", f"import sys\nopen({str(asked)!r}, 'a').write('asked\\n')\n"
+                                                      "sys.stdout.write('1\\n')\n"))
+    real = frame.readings
+    under_way = threading.Event()
+    held = frame.Batch(on_stop=lambda reason: None).open()
+
+    def held_until_the_close() -> dict:
+        under_way.set()
+        held._ended.wait(30)  # the batch begins to close while this reading is under way
+        return real()
+    monkeypatch.setattr(frame, "readings", held_until_the_close)
+    try:
+        assert under_way.wait(30), "no reading began"
+    finally:
+        before = asked.read_text(encoding="utf-8").count("asked")
+        held.close()
+        alive = held._watch.is_alive()
+    held._watch.join(30)
+    after = asked.read_text(encoding="utf-8").count("asked")
+    assert not alive, "close() returned while the batch's reading was still under way"
+    assert after == before, "the batch's reading called a tool after the batch began to close"
+
+
 def test_a_stop_without_whoever_runs_the_batch_says_the_stop_and_nothing_else(tools, capsys):
     with frame.Batch() as held:
         capsys.readouterr()

@@ -377,6 +377,38 @@ def test_every_break_names_one_place_and_changes_it():
     assert all(b["find"] != b["put"] for b in found)
 
 
+def _rule():
+    spec = importlib.util.spec_from_file_location("frame_breaks_rule", REPO / "bench/experiments/frame_breaks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+NOTHING_FAILED = "a refusing stand-in was reached where no test named it (the end of the run)\n413 passed in 119.16s"
+
+
+@pytest.mark.parametrize("code, out, verdict", [
+    (0, "413 passed in 119.16s", "SURVIVES"),
+    (1, "FAILED tests/test_frame.py::test_a - AssertionError\n1 failed, 12 passed in 1.00s", "caught"),
+    (1, "ERROR tests/test_frame.py::test_a - OSError\n1 error in 1.00s", "caught"),
+    (1, NOTHING_FAILED, "ended with 1, no test failed"),
+    (None, "........", "caught: the tests did not end in their time"),
+    (3, "INTERNALERROR> KeyError: 'linux'", "the check itself failed"),
+], ids=["all passed", "a failed test", "an error", "ended with 1 and nothing failed", "not ended", "internal error"])
+def test_only_a_failed_test_or_an_error_catches_a_break(code, out, verdict):
+    """A tests' process that ended with 1 and named no failed test and no error was not failed by a test (the suite's
+    guard fails the run at its end, for one): it gets a verdict of its own, counted as not caught, and its whole
+    output is kept, so that the lines that say why are in the log."""
+    rule = _rule()
+    assert rule.verdict_of(code, out) == verdict
+    kept = rule.kept_output(verdict, out)
+    if verdict == "caught":
+        assert kept == "\n".join(line for line in out.splitlines() if line.startswith(("FAILED", "ERROR"))) + \
+            "\n" + out.splitlines()[-1]
+    else:
+        assert kept == out
+
+
 # --- every start without network; the command on the path caps every start ---------------------------------------------
 
 def test_every_start_the_frame_writes_has_no_network(tools):
