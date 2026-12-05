@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from conftest import ROOM, note_room
-from dodambench import pilot
+from dodambench import frame, pilot
 from dodambench.convert import to_harbor
 from dodambench.task import load_task
 
@@ -25,6 +25,18 @@ TASKS = Path(__file__).resolve().parents[1] / "tasks"
 FAKE_TOKEN = "sk-ant-oat01-FAKE0123456789abcdefghijklmnopqrstuvwxyzFAKE"
 FAKE_HARBOR = Path("/opt/dodam-test/bin/harbor")  # never run: the tests' runners are fakes
 NOW = 1_790_000_000.0
+
+
+@pytest.fixture(autouse=True)
+def _frame_apart(frame_apart, tmp_path_factory):
+    """Harbor here is a stand-in: the pilot's batch of the frame keeps its lock in the test's own folder, and the
+    frame's tools are stand-ins, so that what the batch asks at its end reaches a stand-in, never the real tool."""
+    from dodambench import frame
+    from frame_standins import Standins
+    made = Standins(tmp_path_factory.mktemp("pilot-stand-ins"))
+    before = frame.use_tools(**made.tools())
+    yield frame_apart
+    frame.use_tools(**before)
 
 
 def event(window="five_hour", utilization=0.1, status="allowed", resets=NOW + 3600, **extra) -> dict:
@@ -1180,11 +1192,15 @@ class ReadyTables:
 
 
 def break_ps(monkeypatch, how):
-    """Make every `ps` this process starts fail: it cannot be started, or it exits with status 1."""
+    """Make every `ps` this process starts fail: it cannot be started, or it exits with status 1. One reading is
+    left as it is: the frame's reading of the start of its batch's own process (this process), which it makes when
+    the batch opens, before Harbor starts; a batch that cannot make it does not open, which the frame's own tests
+    show."""
     real = subprocess.run
 
     def run(args, *a, **kw):
-        if args and str(args[0]).rsplit("/", 1)[-1] == "ps":
+        if args and str(args[0]).rsplit("/", 1)[-1] == "ps" and \
+                list(args[1:]) != ["-o", "lstart=", "-p", str(os.getpid())]:
             if how == "cannot-start":
                 raise BlockingIOError(11, "Resource temporarily unavailable")
             return subprocess.CompletedProcess(args, 1, "" if kw.get("text") else b"", "" if kw.get("text") else b"")
@@ -1622,13 +1638,17 @@ time.sleep(120)
 """
 
 PILOT_DRIVER = """
-import functools, os, signal, sys
+import functools, json, os, signal, sys
 from pathlib import Path
 bench, tmp = sys.argv[1], Path(sys.argv[2])
 stage = sys.argv[3] if len(sys.argv) > 3 else ""
 sig = int(sys.argv[4]) if len(sys.argv) > 4 else int(signal.SIGTERM)
 sys.path.insert(0, bench)
-from dodambench import pilot
+from dodambench import frame, pilot
+
+# the pilot's batch of the frame keeps its lock and its state in the test's own folder, and has the test's tools
+frame.ROOT = tmp / "frame-root"
+frame.use_tools(**json.loads(sys.argv[5]))
 
 
 def poke():
@@ -1699,7 +1719,7 @@ def launch_pilot(tmp_path, stage="", sig=signal.SIGTERM, mode="polite"):
     (tmp_path / "driver.py").write_text(PILOT_DRIVER)
     with open(tmp_path / "pilot-stderr.txt", "wb") as said:
         return subprocess.Popen([sys.executable, str(tmp_path / "driver.py"), str(BENCH), str(tmp_path), stage,
-                                 str(int(sig))], env={**os.environ, "STAND_IN_MODE": mode},
+                                 str(int(sig)), json.dumps(dict(frame.TOOLS))], env={**os.environ, "STAND_IN_MODE": mode},
                                 stdout=subprocess.DEVNULL, stderr=said)
 
 
@@ -1971,6 +1991,35 @@ def test_a_signal_while_the_start_is_decided_stops_the_batch_before_any_wait(tmp
         pilot.run_pilot(runner=runner, **pilot_args(tmp_path, wait_for_reset=True, sleep=sleep,
                                                     now=lambda: clock["t"]))
     assert slept == [] and runner.calls == []
+
+
+def test_a_signal_while_the_frames_batch_opens_is_held_and_the_batch_ends_with_the_run(tmp_path, monkeypatch):
+    """A stop signal that comes while the run opens the frame's batch, after the batch is open and before the run
+    holds its end, is held: Harbor is not started, and the batch is closed with the run's other steps, never left
+    open with its lock."""
+    real = frame.batch
+    opened = []
+
+    class OpenThenSignal:
+        def __init__(self, **options):
+            self.inner = real(**options)
+
+        def __enter__(self):
+            made = self.inner.__enter__()
+            opened.append(made)
+            os.kill(os.getpid(), signal.SIGTERM)  # the batch is open; the run does not hold its end yet
+            return made
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+    monkeypatch.setattr(frame, "batch", OpenThenSignal)
+    runner = FakeRunner()
+    with pytest.raises(KeyboardInterrupt):
+        pilot.run_pilot(runner=runner, **pilot_args(tmp_path))
+    assert runner.calls == []
+    assert len(opened) == 1 and opened[0]._closed, "the frame's batch was left open"
+    assert frame._current is None
 
 
 
@@ -2529,3 +2578,115 @@ def test_the_watch_killing_harbor_itself_as_a_sighted_process_is_recorded_as_the
     assert watch["stopped_by"] == "the watch"
     assert "already ended" not in str(err.value) and FAKE_TOKEN not in str(err.value)
     assert gone(int((tmp_path / "child.pid").read_text()))  # the runner ended what Harbor left
+
+
+
+# --- the pilot's own calls of the container tool, and the tasks it gives Harbor ------------------------------------------
+
+@pytest.fixture
+def pilot_tools(tmp_path):
+    """Stand-ins of the container tool, given to the frame through its parameter: the pilot's own calls reach them
+    at the frame's place."""
+    from dodambench import frame
+    from frame_standins import Standins
+    made = Standins(tmp_path / "standins")
+    before = frame.use_tools(**made.tools())
+    yield made
+    frame.use_tools(**before)
+
+
+LISTING = ["--filter", "label=com.docker.compose.project", "--format", '{{.ID}} {{.Label "com.docker.compose.project"}}']
+
+
+def test_the_pilot_lists_harbors_containers_and_networks_by_compose_project_with_whole_ids_only(pilot_tools):
+    pilot_tools.list_as("container", f"{'a1' * 6} web-signup__python__abc__env\nnot-an-id web-signup__go__x__env\n"
+                                     f"{'b2' * 32}\n{'c3' * 6} other__y\n")
+    containers = pilot.DockerContainers()
+    assert containers._by_project("container") == {"web-signup__python__abc__env": ["a1" * 6], "other__y": ["c3" * 6]}
+    assert pilot_tools.calls()[-1] == ["container", "ls", "-a", *LISTING]
+    assert containers.leftovers("web-signup__") == ["web-signup__python__abc__env"]
+    pilot_tools.list_as("network", f"{'d4' * 6} web-signup__python__abc__env\n")
+    assert containers._by_project("network") == {"web-signup__python__abc__env": ["d4" * 6]}
+    assert pilot_tools.calls()[-1] == ["network", "ls", *LISTING]
+
+
+def test_a_listing_the_container_tool_does_not_give_stops_the_pilot_with_what_the_tool_said(pilot_tools):
+    (pilot_tools.data / "down").write_text("")
+    with pytest.raises(pilot.PilotError) as err:
+        pilot.DockerContainers().leftovers("web-signup__")
+    assert str(err.value) == "cannot list Docker containers: Cannot connect to the Docker daemon"
+
+
+class UncheckableDocker(FakeDocker):
+    """Containers that cannot be listed once Harbor has run."""
+
+    def remove(self, prefix):
+        raise pilot.PilotError("cannot list Docker containers: down")
+
+
+def test_containers_that_could_not_be_checked_after_the_run_are_recorded_as_not_checked(tmp_path):
+    docker = UncheckableDocker()
+    try:
+        pilot.run_pilot(runner=FakeRunner(docker=docker), **pilot_args(tmp_path, docker=docker))
+    except pilot.PilotError:
+        pass  # the failed step is reported with the run's other failures
+    assert read_record(tmp_path)["containers_left"] == [
+        "could not check: PilotError: cannot list Docker containers: down"]
+
+
+def test_harbors_group_stopped_on_the_way_out_is_confirmed_gone_before_the_error_goes_on(tmp_path, monkeypatch):
+    confirmed, started = [], []
+    real_confirm = pilot._confirm_gone
+    monkeypatch.setattr(pilot, "_confirm_gone", lambda pgid: (confirmed.append(pgid), real_confirm(pgid))[1])
+
+    def failing_watch(proc):
+        started.append(proc.pid)
+        raise RuntimeError("the watch could not start")
+    env = {**os.environ, "STAND_IN_DIR": str(tmp_path), "STAND_IN_MODE": "exit"}
+    cmd = [str(make_harbor(tmp_path)), "run", "-o", str(tmp_path / "jobs"), "--job-name", "j"]
+    with pytest.raises(RuntimeError):
+        pilot.run_subprocess(cmd, env, tmp_path / "h.log", 30.0, grace=1.0, term_grace=1.0, on_start=failing_watch)
+    assert confirmed == started and len(started) == 1
+    assert started[0] not in pilot._live_groups
+
+
+def test_each_place_a_judge_could_be_given_an_environment_or_a_credential_is_named(tmp_path):
+    task = tmp_path / "t"
+    (task / "tests").mkdir(parents=True)
+    (task / "steps" / "s1" / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text(
+        '[verifier]\nenvironment_mode = "separate"\nnetwork_mode = "no-network"\nenv = { A = "1" }\n\n'
+        '[extra.inner.verifier]\nenv = { B = "1" }\n\n[[listed]]\nverifier = { env = ["C"] }\n')
+    (task / "tests" / "clean.sh").write_text("echo hi\n")
+    (task / "tests" / "extra.sh").write_text("echo $ANTHROPIC_AUTH_TOKEN\n")
+    (task / "steps" / "s1" / "tests" / "a.txt").write_text("CLAUDE_CODE_OAUTH_TOKEN")
+    trial = tmp_path / "job" / "trial"
+    (trial / "other").mkdir(parents=True)
+    (trial / "config.json").write_text(json.dumps({"agent": {"env": {"X": "1"}}, "verifier": {"env": {"D": "1"}}}))
+    (trial / "other" / "config.json").write_text("{")  # not readable as JSON: passed over
+    assert pilot.verifier_env_problems(task, tmp_path / "job") == [
+        "task.toml: the verifier has environment variables (A)",
+        "task.toml: the verifier has environment variables (B)",
+        "task.toml: the verifier has environment variables (?)",
+        "tests/extra.sh: names a credential variable",
+        "steps/s1/tests/a.txt: names a credential variable",
+        "trial/config.json: the verifier has environment variables (D)",
+    ]
+
+
+@pytest.mark.parametrize("name", ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+def test_every_credential_name_in_the_judges_files_is_named(tmp_path, name):
+    task = tmp_path / "t"
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text('[verifier]\nenvironment_mode = "separate"\nnetwork_mode = "no-network"\n')
+    (task / "tests" / "test.sh").write_text("echo " + name + "\n")
+    assert pilot.verifier_env_problems(task) == ["tests/test.sh: names a credential variable"]
+
+
+def test_the_pilot_gives_harbor_no_task_whose_judge_would_get_an_environment_or_a_credential(tmp_path, monkeypatch):
+    monkeypatch.setattr(pilot, "verifier_env_problems", lambda task_dir, job_dir=None: ["task.toml: x", "tests/y: z"])
+    runner = FakeRunner()
+    with pytest.raises(pilot.PilotError) as err:
+        pilot.run_pilot(runner=runner, **pilot_args(tmp_path))
+    assert str(err.value).startswith("refusing to run: task.toml: x; tests/y: z")
+    assert runner.calls == []

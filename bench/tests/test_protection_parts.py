@@ -396,7 +396,7 @@ def test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part():
     # the job carries no condition, so it cannot be skipped as a whole
     assert not re.search(r"(?m)^\s*if:", block)
     runs = re.findall(r"(?m)^\s+run: (.*check_protections.*)$", block)
-    assert runs == ["python experiments/check_protections.py --part ${{ matrix.part }}"]
+    assert runs == ["python -m dodambench.frame run --refuse-all -- python experiments/check_protections.py --part ${{ matrix.part }}"]
     limit = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", block).group(1))
     assert limit % 5 == 0
     # a hang in the run with nothing taken out (its bound is 1,680 s) ends in the tool's own words before the job's
@@ -442,7 +442,7 @@ def test_the_parts_job_is_exactly_this_text():
     that part's entries unchecked while every job is green; any change of this job is a change of this test."""
     assert job_block("protection-parts") == (
         '    runs-on: ubuntu-24.04\n'
-        '    timeout-minutes: 35\n'
+        '    timeout-minutes: 40\n'
         '    strategy:\n'
         '      fail-fast: false\n'
         '      matrix:\n'
@@ -467,7 +467,7 @@ def test_the_parts_job_is_exactly_this_text():
         '        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .\n'
         '      - name: Break each protection of this part and see a test fail\n'
         '        working-directory: bench\n'
-        '        run: python experiments/check_protections.py --part ${{ matrix.part }}\n'
+        '        run: python -m dodambench.frame run --refuse-all -- python experiments/check_protections.py --part ${{ matrix.part }}\n'
         '\n'
     ), job_block("protection-parts")
 

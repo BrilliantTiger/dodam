@@ -146,10 +146,12 @@ exit "$code"
 
 def container_settings(task: Task) -> str:
     """What Harbor's task settings cannot say, as a file Harbor merges into its own container
-    settings: a cap on processes, no swap beyond the memory cap, and for a command-line task the
-    capped memory-backed folder the cases live in. Every kind of task carries it."""
+    settings: a cap on processes, no swap beyond the memory cap, no image fetched by its name (the
+    service names the language's image, which must be the one built here), and for a command-line task
+    the capped memory-backed folder the cases live in. Every kind of task carries it."""
     lines = ["services:", "  main:", f"    pids_limit: {PROCESS_CAP}",
              f"    memswap_limit: {task.limits['memory_mb']}m"]
+    lines.append("    pull_policy: never")
     if task.meta.get("interface") == "cli":
         lines += ["    tmpfs:", f"      - {cases_mount(task)}"]
     return "\n".join(lines) + "\n"

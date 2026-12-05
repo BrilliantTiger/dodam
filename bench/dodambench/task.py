@@ -20,6 +20,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .frame import MOST_CASES_MB, MOST_CPUS, MOST_MEMORY_MB
 from .judge import BUILD_SECONDS, CASE_ENTRIES, CASES_DIR, JUDGE_ROOM_MB, build_seconds, step_terms, tests_in
 from .languages import LANGUAGES
 
@@ -42,8 +43,9 @@ PROCESS_CAP = 1024  # processes and threads in one container: the judge, the bui
 # above a case's limit.
 JUDGE_PROCESSES = 8
 # The limits of one case of a command-line task, with the largest value each may take.
+# The size of the cases' folder is a cap of the container: at most what the frame passes, the same number.
 CLI_LIMIT_KEYS = {"case_timeout_sec": 600, "case_memory_mb": 65536, "case_output_kb": 1048576,
-                  "case_processes": PROCESS_CAP - JUDGE_PROCESSES, "case_disk_mb": 65536}
+                  "case_processes": PROCESS_CAP - JUDGE_PROCESSES, "case_disk_mb": MOST_CASES_MB}
 # What the case runner keeps of a program's output: at most four times the limit on output and 1 MB,
 # as a test of the case runner shows.
 OUTPUT_KEPT_TIMES, OUTPUT_KEPT_MB = 4, 1
@@ -357,6 +359,11 @@ def task_problems(task: Task) -> list[dict]:
     for key in ("agent_timeout_sec", "verifier_timeout_sec", "cpus", "memory_mb"):
         if (not _of_kind(limits.get(key), int) or limits.get(key) <= 0) and not said("task.toml", "limits"):
             found.append(problem("task.toml", f"limits.{key}", f"[limits] {key} must be a positive number"))
+    # a container's caps: no more than the frame passes, from the same numbers
+    for key, most in (("memory_mb", MOST_MEMORY_MB), ("cpus", MOST_CPUS)):
+        if _of_kind(limits.get(key), int) and limits.get(key) > most and not said("task.toml", "limits"):
+            found.append(problem("task.toml", f"limits.{key}",
+                                 f"[limits] {key} must be at most {most}: the frame starts no container with more"))
 
     names = [s.name for s in task.steps]
     if not names and not said("task.toml", "steps"):
