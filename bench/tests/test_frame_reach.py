@@ -308,6 +308,87 @@ def test_a_test_that_took_the_real_tools_and_gives_the_frame_a_stand_in_of_its_o
     """The real tools are put in place of what stood there when the test began; a stand-in that a fixture of a test
     that took them gave the frame afterwards is not put aside unseen: the test fails, and the failure names the tool."""
     said, code, _ = _suite_runs(tmp_path, {"test_own.py": GIVES_ITS_OWN})
+    if not re.search(r"^(ERROR|FAILED) test_own.py::test_takes_the_real_tools_and_gives_the_frame_its_own\b", said, re.M):
+        # the fixture of the real tools, of the file's scope, is set up before the test's own and asks the daemon first
+        _no_daemon_here(said, "test_takes_the_real_tools_and_gives_the_frame_its_own")
     assert code != 0, said[-4000:]
     assert re.search(r"^(ERROR|FAILED) test_own.py::test_takes_the_real_tools_and_gives_the_frame_its_own\b.*"
                      r"a stand-in of its own.*docker", said, re.M), said[-4000:]
+
+
+FILE_GIVES_ITS_OWN = f'''import os
+import pytest
+from dodambench import frame
+{ASK}
+
+@pytest.fixture(scope="module")
+def own_of_the_file(tmp_path_factory):
+    place = tmp_path_factory.mktemp("own") / "docker"
+    place.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+    place.chmod(0o755)
+    before = frame.use_tools(docker=str(place))
+    yield
+    frame.use_tools(**before)
+
+
+def test_first_with_the_files_own(own_of_the_file):
+    pass
+
+
+def test_then_the_real_tools_while_it_stands(real_tools):
+    ask("then")
+'''
+
+BOTH = f'''import os
+import pytest
+from dodambench import frame
+{ASK}
+
+@pytest.fixture(scope="module")
+def own_of_the_file(tmp_path_factory):
+    place = tmp_path_factory.mktemp("own") / "docker"
+    place.write_text("#!/bin/sh\\nexit 0\\n", encoding="utf-8")
+    place.chmod(0o755)
+    before = frame.use_tools(docker=str(place))
+    yield
+    frame.use_tools(**before)
+
+
+def test_takes_both(own_of_the_file, real_tools):
+    ask("both")
+'''
+
+
+def _no_daemon_here(said: str, test: str) -> None:
+    """Where the daemon does not answer, the fixture of the real tools skips the test before it runs, and the test
+    file made for the test cannot show what it is for: the test is skipped here, with that reason."""
+    # a skip raised inside a fixture is said at the place it was raised (the suite's settings), not at the test; the file
+    # made for the test has one test that takes the real tools, so a skip for the daemon there is that test's
+    if re.search(r"^SKIPPED \[\d+\] \S+:\d+: needs Docker", said, re.M):
+        pytest.skip("the container tool's daemon does not answer here: " + test + " was skipped in the run made for "
+                    "the test")
+
+
+def test_a_stand_in_of_a_fixture_of_the_file_still_standing_when_a_later_test_takes_the_real_tools_fails_that_test(
+        tmp_path):
+    """A fixture of the file's scope gives the frame a container tool of its own for the file's first test, which does
+    not take the real tools and passes; the file's next test takes the real tools while that stand-in still stands,
+    and fails, naming the tool."""
+    said, code, _ = _suite_runs(tmp_path, {"test_file_own.py": FILE_GIVES_ITS_OWN})
+    if not re.search(r"^(ERROR|FAILED) test_file_own.py::test_then_the_real_tools_while_it_stands\b", said, re.M):
+        _no_daemon_here(said, "test_then_the_real_tools_while_it_stands")
+    assert code != 0, said[-4000:]
+    assert re.search(r"^PASSED test_file_own.py::test_first_with_the_files_own\b", said, re.M), said[-4000:]
+    assert re.search(r"^(ERROR|FAILED) test_file_own.py::test_then_the_real_tools_while_it_stands\b.*"
+                     r"a stand-in of its own.*docker", said, re.M), said[-4000:]
+
+
+def test_a_test_that_takes_a_fixture_of_the_file_giving_its_own_tool_and_the_real_tools_fails_and_is_not_skipped(
+        tmp_path):
+    """A test whose fixture of the file's scope gives the frame a container tool of its own before the fixture of the
+    real tools is set up fails, naming the tool; it is not skipped as if the daemon did not answer."""
+    said, code, _ = _suite_runs(tmp_path, {"test_both.py": BOTH})
+    assert code != 0, said[-4000:]
+    assert not re.search(r"^SKIPPED .*test_takes_both", said, re.M), said[-4000:]
+    assert re.search(r"^(ERROR|FAILED) test_both.py::test_takes_both\b.*a stand-in of its own.*docker", said,
+                     re.M), said[-4000:]
