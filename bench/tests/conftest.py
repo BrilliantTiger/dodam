@@ -92,6 +92,8 @@ def share_asked(config) -> tuple[int, int] | None:
 
 def pytest_configure(config) -> None:
     put_the_guard_in_place()
+    if GUARD and not config.pluginmanager.has_plugin("dodam-what-stood"):
+        config.pluginmanager.register(WhatStood(), "dodam-what-stood")
     share_asked(config)   # a malformed share is refused before anything is collected
     if config.getoption("--alone") and config.getoption("--share") is not None:
         raise pytest.UsageError("--alone and --share are two different parts: give one of them")
@@ -160,7 +162,8 @@ def pytest_unconfigure(config) -> None:
 
 def pytest_terminal_summary(terminalreporter) -> None:
     if REAL_TOOLS_TAKEN:
-        terminalreporter.section(f"the tests that took the real tools: {len(REAL_TOOLS_TAKEN)}")
+        terminalreporter.section(f"the tests that took the real tools, counted as they were set up (a test then "
+                                 f"skipped is counted too): {len(REAL_TOOLS_TAKEN)}")
         for node in REAL_TOOLS_TAKEN:
             terminalreporter.write_line("REAL TOOLS " + node)
     if FIGURES:
@@ -185,6 +188,19 @@ GUARD: dict = {}
 # the tests whose failure already named what they reached
 NAMED: set[str] = set()
 STARTS: dict[str, int] = {}
+# the test that runs now; what stood at the refused tools' places when its own fixtures began; and, for a test that
+# took the real tools, the refused tools its fixtures gave the frame stand-ins of its own for
+NOW = {"test": ""}
+AT_SETUP: dict[str, dict[str, str]] = {}
+OWN: dict[str, set[str]] = {}
+
+
+class WhatStood:
+    """Notes what stood at the refused tools' places once every plug-in has set up a test, before its fixtures."""
+
+    def pytest_runtest_setup(self, item):
+        if GUARD:
+            AT_SETUP[item.nodeid] = {name: GUARD["frame"].TOOLS.get(name, "") for name in GUARD["refusing"]}
 
 
 def put_the_guard_in_place() -> None:
@@ -247,9 +263,14 @@ def swap_tools(real: bool) -> dict[str, tuple[str, str]]:
     it put."""
     frame, refusing = GUARD["frame"], GUARD["refusing"]
     places = GUARD["fixed"]()
+    stood = AT_SETUP.get(NOW["test"])
     changed = {}
     for name, refuse in refusing.items():
         there = frame.TOOLS.get(name, "")
+        if real and stood is not None and there not in (stood.get(name), refuse) and there not in GUARD["real"]:
+            # a stand-in a fixture of the test gave the frame after it began: kept, and the test fails
+            OWN.setdefault(NOW["test"], set()).add(name)
+            continue
         put = places.get(name, "") if real else refuse if there in GUARD["real"] else there
         if put != there:
             frame.TOOLS[name] = put
@@ -288,11 +309,14 @@ def took_the_real_tools(item) -> bool:
 
 
 def pytest_runtest_logstart(nodeid, location) -> None:
+    NOW["test"] = nodeid
     say_what_runs(nodeid)
     STARTS[nodeid] = len(reached())
 
 
 def pytest_runtest_logfinish(nodeid, location) -> None:
+    NOW["test"] = ""
+    AT_SETUP.pop(nodeid, None)
     say_what_runs(f"(after {nodeid})")
 
 
@@ -344,6 +368,11 @@ def tools_refused(request):
     any scope set up for it, and the failure names the tool and what it was asked."""
     yield
     nodeid = request.node.nodeid
+    if OWN.get(nodeid):
+        NAMED.add(nodeid)
+        pytest.fail(f"{nodeid} took the real tools and gave the frame a stand-in of its own for "
+                    f"{', '.join(sorted(OWN[nodeid]))}: a test takes the real tools or stand-ins, not both",
+                    pytrace=False)
     calls = [call for _, call in reached()[STARTS.get(nodeid, 0):]]
     if calls:
         NAMED.add(nodeid)
@@ -372,10 +401,16 @@ def real_tools():
     computer: the frame's tools at their fixed places, put in place for it only while a test that took it is set up,
     runs and is taken down, and while a fixture that takes it is set up and taken down; at the end of the file the batch its tests opened ends with them. The
     test is skipped where the container tool is not at its place or its daemon does not answer, and need(image)
-    skips it where an image is not built; a test that does not take this fixture never asks. The run prints which
-    tests took it."""
+    skips it where an image is not built; a test that does not take this fixture never asks. The real tools are put
+    in place of what stood there when the test began; a test whose fixture gives the frame a stand-in of its own for a
+    refused tool as well fails. The run prints the tests that took it, counted as they are set up."""
     if not GUARD:
         pytest.skip("the frame is not here")
+    if OWN.get(NOW["test"]):
+        # a fixture set up before this one gave the frame a stand-in of its own: the daemon is not asked through it
+        pytest.fail(f"{NOW['test']} took the real tools and gave the frame a stand-in of its own for "
+                    f"{', '.join(sorted(OWN[NOW['test']]))}: a test takes the real tools or stand-ins, not both",
+                    pytrace=False)
     with the_real_tools() as frame:
         if frame.tool("docker") is None:
             pytest.skip("needs Docker at its fixed place")
