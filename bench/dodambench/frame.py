@@ -1228,12 +1228,12 @@ class Batch(_Checks):
             state["stopped"] = reason
             _write_state(self.folder, state)
         _say({"stopped": reason, "message": MESSAGES.get(reason, reason), "readings": read, "run": self.run_id})
-        if self.on_stop is not None:
-            try:
-                self.on_stop(reason)
-            except Exception as exc:  # noqa: BLE001 - the stop goes on; what failed is said
-                _say({"on_stop": f"{type(exc).__name__}: {exc}"})
         try:
+            if self.on_stop is not None:
+                try:
+                    self.on_stop(reason)
+                except Exception as exc:  # noqa: BLE001 - the stop goes on; what failed is said
+                    _say({"on_stop": f"{type(exc).__name__}: {exc}"})
             collect(self.folder, self.run_id)  # cut short when the batch begins to close: its close collects the rest
         finally:
             self.stopped = reason
@@ -1273,14 +1273,18 @@ class Batch(_Checks):
     def close(self) -> None:
         if self._closed or self._fd is None:
             return
+        if self._watch is threading.current_thread():
+            # In the batch's own reading thread every call of a tool is refused once the close has begun, so a close
+            # from there could not collect: refused before it changes anything; whoever opened the batch closes it.
+            raise RuntimeError("a batch is closed by whoever opened it, not from its own reading")
         self._closed = True
         self._ended.set()
         try:
             # Once the batch has begun to close its reading starts no call of a tool (_run), so at most one call of it
             # is under way, which ends within its own bound; a reading that failed waits retry_seconds before its next
-            # call, which is refused. Close waits that long for the reading, unless the close came from the reading.
+            # call, which is refused. Close waits that long for the reading.
             watch = self._watch
-            if watch is not None and watch is not threading.current_thread():
+            if watch is not None:
                 watch.join(float(SETTINGS["command_seconds"]) + float(SETTINGS["retry_seconds"]))
                 if watch.is_alive():
                     _say({"frame": "the batch's reading did not end within the bound of one call", "run": self.run_id})
