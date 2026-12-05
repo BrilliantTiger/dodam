@@ -22,9 +22,11 @@ import os
 import pwd
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -549,3 +551,211 @@ def test_the_tool_reads_its_settings_from_a_folder_of_the_frames_own_and_talks_t
             assert env["DOCKER_HOST"] in (f"unix://{ACCOUNT_HOME}/.colima/default/docker.sock",
                                           "unix:///var/run/docker.sock"), env
         assert "DOCKER_CONTEXT" not in env, env
+
+
+# --- the table's rows, written out here ------------------------------------------------------------------------------
+
+# Each row as this file expects it, written out, so that an element that leaves the frame's table fails here: a case
+# made from the table itself would leave with it.
+START_KINDS = {
+    "--name": "new container", "--network": "no network", "--user": "root", "--memory": "memory",
+    "--memory-swap": "memory", "--cpus": "cpus", "--pids-limit": "processes", "--tmpfs": "memory folder",
+    "-e": "variable", "--volume": "volume", "--entrypoint": "judge python", "--security-opt": "no call filter",
+    "--cap-add": "immutable", "--label": "gemini run", "--rm": None, "--detach": None,
+}
+START_ONCE = {"--name", "--network", "--user", "--memory", "--memory-swap", "--cpus", "--pids-limit", "--entrypoint",
+              "--rm", "--detach", "--label", "--security-opt", "--cap-add"}
+WRITTEN_ROWS = {
+    "run": (START_KINDS, ("image", "words"), START_ONCE, ()),
+    "create": (START_KINDS, ("image", "words"), START_ONCE, ()),
+    "start": ({"--attach": None}, ("container",), {"--attach"}, ()),
+    "rm": ({"--force": None}, ("containers",), {"--force"}, ()),
+    "inspect": ({"--format": "id format"}, ("container",), {"--format"}, ()),
+    "cp": ({}, ("copy side", "copy side"), set(), ()),
+    "info": ({"--format": "info format"}, (), {"--format"}, ("--format",)),
+    "image inspect": ({}, ("image",), set(), ()),
+    "volume create": ({}, ("new volume",), set(), ()),
+    "volume rm": ({"--force": None}, ("volumes",), {"--force"}, ()),
+}
+# an option of each row that the row takes once, given twice, after a first word that the row takes
+TWICE = {
+    "start": ["docker", "start", "--attach", "--attach", "mine"],
+    "rm": ["docker", "rm", "--force", "--force", "mine"],
+    "inspect": ["docker", "inspect", "--format", "{{.Id}}", "--format", "{{.Id}}", "mine"],
+    "info": ["docker", "info", "--format", "{{.MemTotal}}", "--format", "{{.MemTotal}}"],
+    "volume rm": ["docker", "volume", "rm", "--force", "--force", "asked"],
+}
+
+
+def test_the_table_is_these_rows_written_out_and_an_option_taken_once_is_refused_twice(tools):
+    assert {head: (dict(row.options), tuple(row.slots), set(row.once), tuple(row.required))
+            for head, row in frame.ROWS.items()} == WRITTEN_ROWS
+    for head, words in TWICE.items():
+        option = words[2] if head != "volume rm" else words[3]
+        with pytest.raises(frame.FrameRefused) as refusal:
+            frame.read_command(words)
+        assert refusal.value.said["reason"] == "option", (head, refusal.value.said)
+        assert refusal.value.said["message"] == f"the frame does not pass {option} twice", (head, refusal.value.said)
+    # the option the reader needs for info, left out
+    with pytest.raises(frame.FrameRefused) as refusal:
+        frame.read_command(["docker", "info"])
+    assert refusal.value.said["message"] == "info is passed with one of its two formats only", refusal.value.said
+
+
+def test_a_volumes_source_and_a_copys_side_are_refused_by_the_reader_in_its_own_words(tools):
+    """The source of a volume is a volume's name or an absolute path; a side of a copy is a container's path or an
+    absolute path. What is neither is refused where the command is read, in the words of that place."""
+    for words, message in (
+            (["docker", "run", "--volume", "a/b:/x", IMAGE],
+             "the source of a volume, 'a/b', is neither a volume's name nor an absolute path"),
+            (["docker", "run", "--volume", "a$b:/x", IMAGE], "the frame does not pass --volume with the value 'a$b:/x'"),
+            (["docker", "cp", "a", "b"], "a path of this computer, 'a', is not absolute")):
+        with pytest.raises(frame.FrameRefused) as refusal:
+            frame.read_command(words)
+        assert refusal.value.said == {"refused": True, "reason": "value", "message": message}, (words, refusal.value.said)
+
+
+def test_a_volume_from_what_a_folder_holds_is_written_as_the_folder_itself(tools):
+    """Only a copy keeps a trailing "/." apart (what the folder holds); a volume's source with it is the folder."""
+    p = Place(tools)
+    frame.run(["docker", "run", "--network", "none", "--volume", f"{p.folder}/.:/v", IMAGE], capture_output=True,
+              check=True)
+    call = [c for c in tools.calls() if c[:1] == ["run"]][-1]
+    assert any(call[i:i + 2] == ["--volume", f"{p.real}:/v:rw"] for i in range(len(call))), call
+
+
+# --- the tool's settings and its daemon -----------------------------------------------------------------------------------
+
+def test_the_folder_of_the_tools_settings_is_refused_as_a_link_a_file_another_accounts_or_open_to_others(tools,
+                                                                                                    tmp_path,
+                                                                                                    monkeypatch):
+    root = frame._safe_root()
+    folder = root / "tool-config"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+
+    def refused_now() -> dict:
+        with pytest.raises(frame.FrameRefused) as refusal:
+            frame.tool_config()
+        return refusal.value.said
+
+    def clear():
+        if folder.is_symlink() or folder.is_file():
+            folder.unlink()
+        elif folder.is_dir():
+            folder.chmod(0o700)
+            shutil.rmtree(folder)
+
+    said = f"the folder of the tool's settings {folder} is a link, not a folder, not this user's, or open to others"
+    clear()
+    folder.symlink_to(elsewhere)
+    assert refused_now() == {"refused": True, "reason": "root_unsafe", "message": said}
+    clear()
+    folder.write_text("{}", encoding="utf-8")
+    folder.chmod(0o600)  # closed to others, so that only "not a folder" refuses it
+    assert refused_now() == {"refused": True, "reason": "root_unsafe", "message": said}
+    clear()
+    folder.mkdir(mode=0o700)
+    folder.chmod(0o755)
+    assert refused_now() == {"refused": True, "reason": "root_unsafe", "message": said}
+    clear()
+    folder.mkdir(mode=0o700)
+    real_uid = os.getuid()
+    with monkeypatch.context() as other:
+        # the root's own check is passed as it was; only the folder's owner is asked as another account
+        other.setattr(frame, "_safe_root", lambda: root)
+        other.setattr(frame.os, "getuid", lambda: real_uid + 1)
+        assert refused_now() == {"refused": True, "reason": "root_unsafe", "message": said}
+    clear()
+    assert Path(frame.tool_config()) == folder
+
+
+def test_the_tools_settings_file_is_made_again_unless_it_is_a_file_that_names_nothing(tools, tmp_path):
+    """A settings file that is a link, or that names anything, is replaced by one that names nothing; one that names
+    nothing already is left as it is, even where it could not be written again."""
+    folder = Path(frame.tool_config())
+    settings = folder / "config.json"
+    # a link, even to a file that names nothing, is replaced by a file of the frame's own
+    target = tmp_path / "linked.json"
+    target.write_text("{}", encoding="utf-8")
+    settings.unlink()
+    settings.symlink_to(target)
+    frame.tool_config()
+    assert not settings.is_symlink() and settings.read_text(encoding="utf-8") == "{}"
+    assert target.read_text(encoding="utf-8") == "{}"
+    # a file that names another daemon names nothing afterwards
+    settings.write_text(json.dumps({"currentContext": "lie"}), encoding="utf-8")
+    frame.tool_config()
+    assert settings.read_text(encoding="utf-8") == "{}"
+    # a file that names nothing is the same file afterwards, also where nothing could be written in its folder
+    before = os.stat(settings).st_ino
+    folder.chmod(0o500)
+    try:
+        assert frame.tool_config() == str(folder)
+    finally:
+        folder.chmod(0o700)
+    assert os.stat(settings).st_ino == before and settings.read_text(encoding="utf-8") == "{}"
+    assert sorted(p.name for p in folder.iterdir()) == ["config.json"]
+
+
+DAEMONS_WRITTEN = {"darwin": ("{home}/.colima/default/docker.sock", "/var/run/docker.sock"),
+                   "linux": ("/var/run/docker.sock",)}
+
+
+def test_the_daemon_is_the_first_of_the_platforms_places_that_is_a_socket(tools, tmp_path, monkeypatch):
+    """The places are written out here. Asked with stand-in places, the first one that is a socket is the daemon,
+    a plain file before it is passed over, and with no socket the first place is said; the places are those of the
+    platform the frame is given, so that the places of macOS are reached on any computer."""
+    assert frame.DAEMONS == DAEMONS_WRITTEN
+    here = Path(tempfile.mkdtemp(prefix="d-", dir="/tmp"))
+    try:
+        plain = here / "plain"
+        plain.write_text("", encoding="utf-8")
+        held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held.bind(str(here / "sock"))
+        try:
+            for platform, other in (("linux", "darwin"), ("darwin", "linux")):
+                monkeypatch.setattr(frame, "PLATFORM", platform)
+                monkeypatch.setattr(frame, "DAEMONS", {platform: (str(plain), str(here / "sock")),
+                                                      other: (str(here / "nowhere"),)})
+                assert frame.daemon_address() == f"unix://{here / 'sock'}", platform
+                monkeypatch.setattr(frame, "DAEMONS", {platform: (str(plain), str(here / "nowhere")),
+                                                      other: (str(here / "sock"),)})
+                assert frame.daemon_address() == f"unix://{plain}", platform
+        finally:
+            held.close()
+    finally:
+        shutil.rmtree(here, ignore_errors=True)
+
+
+# --- where the frame runs: told by its own setting, never read again from the interpreter ---------------------------------
+
+PLATFORM_READ_BY = ("bench/dodambench/frame.py", "bench/dodambench/pilot.py", "tools/gemini/job.py")
+
+
+def test_the_platform_is_read_from_the_interpreter_in_one_line_only():
+    """The frame, the pilot and the job read the platform the interpreter was built for in one line only, the one
+    that sets the frame's own setting; every other place reads that setting, so that a stand-in can answer for it.
+    The name of this computer (os.uname().nodename) is not the platform and is not counted."""
+    found = []
+    for name in PLATFORM_READ_BY:
+        tree = ast.parse((REPO / name).read_text(encoding="utf-8"))
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+                if any(n.split(".")[0] == "platform" for n in names):
+                    found.append((name, node.lineno, "the platform module"))
+            elif isinstance(node, ast.Attribute) and node.attr == "platform" and \
+                    isinstance(node.value, ast.Name) and node.value.id == "sys":
+                above = parents.get(node)
+                setting = (name == "bench/dodambench/frame.py" and isinstance(above, ast.Assign)
+                           and [getattr(t, "id", None) for t in above.targets] == ["PLATFORM"]
+                           and above in tree.body)
+                if not setting:
+                    found.append((name, node.lineno, "sys.platform"))
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "uname":
+                above = parents.get(node)
+                if not (isinstance(above, ast.Attribute) and above.attr == "nodename"):
+                    found.append((name, node.lineno, "os.uname"))
+    assert found == [], found
