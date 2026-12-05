@@ -6,8 +6,10 @@
 name: site
 
 # It runs on every push and pull request, with no path filter, so that it can be a required check.
+# On the side branch of the run without the daemon only, never merged: not on that branch, so that its run keeps to its job.
 on:
   push:
+    branches-ignore: [daemon-gone]
   pull_request:
 
 permissions:
