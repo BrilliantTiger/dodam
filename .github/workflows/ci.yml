@@ -1,3 +1,5 @@
+# On a side branch only, never merged: the job times. The head's jobs measured in this push, each as many
+# times as asked, and the head's own workflow put back in place for the tests that read it.
 # Runs the benchmark tool's tests on every push to any branch and on every pull request.
 # Pull requests from forks get a read-only token and no secrets, and this workflow needs neither.
 name: ci
@@ -18,6 +20,62 @@ env:
   DODAM_PILOT_VARIANTS: skip
 
 jobs:
+  # Every protection of the judging is broken in turn, in a copy; a test must then fail. A
+  # protection that can be removed without a test noticing fails this job.
+  # The list runs in parts, each on a machine of its own, at the same time: an entry's part is given by its
+  # first named test, so it keeps its part when others come in. Each part first runs, with nothing taken out,
+  # the tests its own entries name. The line for job times is read for one job at one head: its six first attempts
+  # at that head, against that head's limit; runs at other heads, of other branches or under an earlier limit are
+  # not counted. The median of the six (the mean of the third and the fourth) takes at most 0.42 of the limit and
+  # the largest at most 0.58; 0.42 is one over 1.31 times 1.82, the factor of the slowest runner seen times the
+  # factor of a run in which tests fail. On main a job is read from its push runs since the last merge that brought
+  # it six such attempts, filled up to six from that pull request's latest runs; the reading is made by hand at
+  # each merge, and the check calls no service of GitHub's for it. Over the line, a work item is opened at once,
+  # and no change that makes the job longer is merged until it is closed. A pull request brings six first attempts
+  # at its own head for a job when it changes the job's steps or limit, when it changes the frame through which
+  # containers start or the judge, or when it changes the code or tests the job's steps run and the job's first
+  # attempt at its head took more than 0.30 of the limit: 0.42 less 0.12, the most a first attempt was seen below
+  # the median of its job (recorded, its slowest part: 2.8 against 4.5 of 15 minutes). Beyond that the limit holds
+  # room for one test that does not end: the tool gives it up after 15 minutes, or 28 for the tests run with
+  # nothing taken out, and fails in its own words. So the limit is the smallest multiple of 5 minutes at least the
+  # median over 0.42, the largest over 0.58, the largest and 20, and half a minute of set-up, 28 and 5 more. Over
+  # six first attempts of the slowest part, 3/4, at c1e0262 on 4 December 2026 (814 to 921 s): max(15.18 / 0.42 =
+  # 36.1, 15.35 / 0.58 = 26.5, 15.35 + 20 = 35.35, 0.5 + 28 + 5 = 33.5) = 36.1, so 40. The job protections below,
+  # the one main requires, passes only when every part passed; this job carries no condition, so that it cannot be
+  # skipped as a whole.
+  protection-parts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - 1/4
+          - 2/4
+          - 3/4
+          - 4/4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
+        run: |
+          git show d719018532caf674c4b76b9cea70e14900cd15f5:.github/workflows/ci.yml > .github/workflows/ci.yml
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Build the Python language image
+        working-directory: bench/images
+        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
+      - name: Break each protection of this part and see a test fail
+        working-directory: bench
+        run: python -m dodambench.frame run --refuse-all -- python experiments/check_protections.py --part ${{ matrix.part }}
+
   bench:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -25,6 +83,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
+        run: |
+          git show d719018532caf674c4b76b9cea70e14900cd15f5:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -100,6 +162,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
+        run: |
+          git show d719018532caf674c4b76b9cea70e14900cd15f5:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -120,53 +186,24 @@ jobs:
         working-directory: bench
         run: python -m pytest -q -p no:cacheprovider tests/test_gemini.py
 
-  # The estimates' recorded outputs, worked out again in full: every seed and every case, not only the first
-  # seed that the tests recompute. The scripts use the standard library only.
-  recorded:
+  # For every test about the pilot, one broken variant of the files; each test must fail on its variant.
+  # It needs only the test runner, and it runs beside the job above so that neither comes near its time limit.
+  # The checks on the Gemini job (tools/gemini) run here as well: they need only the test runner and git. Measured
+  # on 19 November 2026: in the job above, when they all failed before the job existed, that job took 7 minutes
+  # 29 seconds of its 15; here, passing, 103 of them took 32 seconds and this whole job 2 minutes 18 seconds.
+  variants-b:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        # Each check is spread over machines so that every job ends well inside half of its limit.
-        check:
-          - pilot_replan.py --check --part schedule
-          - pilot_replan.py --check --part forecast
-          - claude_only.py --check --part 1/3
-          - claude_only.py --check --part 2/3
-          - claude_only.py --check --part 3/3
+    timeout-minutes: 20
+    env:
+      DODAM_PILOT_VARIANTS: run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Check that the recorded output is what the script gives
-        working-directory: tools/plan
-        run: python ${{ matrix.check }}
-
-  # What a judged program, its build and a served web program can reach, tried from inside the
-  # verifier's container: the judge runs as root in a container of the Python image, without network
-  # and under caps, as the verifier does. The other six images are checked on the project's own
-  # machine, where they are already built.
-  # An ordinary run ends in less than half of the time limit. The rest is room for a run in which tests
-  # fail: a failing test in a container waits out its own time limit before it reports.
-  # The limit is set by the line for job times written at the job protection-parts below, over six first attempts
-  # of this job at aa47862 on 5 December 2026 (18.20 to 43.17 minutes): max(18.73 / 0.42 = 44.6, 43.17 / 0.58 =
-  # 74.4) = 74.4, so 75. The 43.17 is a run whose tests went about twice as slow from their first line as the other
-  # first attempt at that head (2,542 s against 1,058 s), and in it one test failed by its own bound of 300 seconds:
-  # a judging that did not end. It is counted as it is. The frame through which containers start makes this job
-  # longer, most on a slow runner. Read from runs on different days and runners, not measured on one: main's own
-  # push run, without the frame, took 17.9 minutes at 9c13dee; on the branches without the frame no first attempt
-  # took more than 25.2 minutes, and at the frame's tree 22 of 62 did.
-  attacks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+          fetch-depth: 0
+      - name: Put the pull request's workflow in place
+        run: |
+          git show d719018532caf674c4b76b9cea70e14900cd15f5:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -174,102 +211,16 @@ jobs:
         working-directory: bench
         run: |
           python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Build the Python language image
-        working-directory: bench/images
-        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      # Inside the frame through which every container is started, as on the project's own machine: here without
-      # that machine's readings, which the frame makes on macOS only. The frame's command first on the path refuses
-      # every call here: the tests reach the container tool only through the frame's code, so that a start in any
-      # other spelling is refused when it runs. Building the image, above, is the one step outside it.
-      - name: Run the tests that judge inside the image
-        working-directory: bench
-        run: python -m dodambench.frame run --refuse-all -- python -m pytest -q -p no:cacheprovider -rs tests/test_cli_isolation.py tests/test_web_isolation.py tests/test_vet.py tests/test_cli_runtimes.py
-
-  # Every protection of the judging is broken in turn, in a copy; a test must then fail. A
-  # protection that can be removed without a test noticing fails this job.
-  # The list runs in parts, each on a machine of its own, at the same time: an entry's part is given by its
-  # first named test, so it keeps its part when others come in. Each part first runs, with nothing taken out,
-  # the tests its own entries name. The line for job times is read for one job at one head: its six first attempts
-  # at that head, against that head's limit; runs at other heads, of other branches or under an earlier limit are
-  # not counted. The median of the six (the mean of the third and the fourth) takes at most 0.42 of the limit and
-  # the largest at most 0.58; 0.42 is one over 1.31 times 1.82, the factor of the slowest runner seen times the
-  # factor of a run in which tests fail. On main a job is read from its push runs since the last merge that brought
-  # it six such attempts, filled up to six from that pull request's latest runs; the reading is made by hand at
-  # each merge, and the check calls no service of GitHub's for it. Over the line, a work item is opened at once,
-  # and no change that makes the job longer is merged until it is closed. A pull request brings six first attempts
-  # at its own head for a job when it changes the job's steps or limit, when it changes the frame through which
-  # containers start or the judge, or when it changes the code or tests the job's steps run and the job's first
-  # attempt at its head took more than 0.30 of the limit: 0.42 less 0.12, the most a first attempt was seen below
-  # the median of its job (recorded, its slowest part: 2.8 against 4.5 of 15 minutes). Beyond that the limit holds
-  # room for one test that does not end: the tool gives it up after 15 minutes, or 28 for the tests run with
-  # nothing taken out, and fails in its own words. So the limit is the smallest multiple of 5 minutes at least the
-  # median over 0.42, the largest over 0.58, the largest and 20, and half a minute of set-up, 28 and 5 more. Over
-  # six first attempts of the slowest part, 3/4, at c1e0262 on 4 December 2026 (814 to 921 s): max(15.18 / 0.42 =
-  # 36.1, 15.35 / 0.58 = 26.5, 15.35 + 20 = 35.35, 0.5 + 28 + 5 = 33.5) = 36.1, so 40. The job protections below,
-  # the one main requires, passes only when every part passed; this job carries no condition, so that it cannot be
-  # skipped as a whole.
-  protection-parts:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        part:
-          - 1/4
-          - 2/4
-          - 3/4
-          - 4/4
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Install the judge's pinned packages
+      - name: Check that every pilot test fails on its broken variant
         working-directory: bench
         run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Build the Python language image
-        working-directory: bench/images
-        run: docker build --quiet -f python/Dockerfile -t dodam-bench/python:dev .
-      - name: Break each protection of this part and see a test fail
+          out=$(python -m pytest -q -p no:cacheprovider -rs tests/test_pilot_variants.py 2>&1) || { printf '%s\n' "$out"; exit 1; }
+          printf '%s\n' "$out"
+          if printf '%s' "$out" | grep -q "skipped"; then
+            echo "A part of the variants check was skipped in the job that is there to run it."
+            exit 1
+          fi
+      - name: Run the checks on the Gemini job
         working-directory: bench
-        run: python -m dodambench.frame run --refuse-all -- python experiments/check_protections.py --part ${{ matrix.part }}
+        run: python -m pytest -q -p no:cacheprovider tests/test_gemini.py
 
-  protections:
-    runs-on: ubuntu-24.04
-    needs: protection-parts
-    if: always()
-    timeout-minutes: 5
-    steps:
-      - name: Pass only when every part passed
-        env:
-          RESULT: ${{ needs.protection-parts.result }}
-        run: |
-          echo "The parts ended: $RESULT"
-          test "$RESULT" = success
-
-  second-lines:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    # Every test of the judge, of the vetting tool, of the formats of tasks and of the two converters that
-    # needs no image is run once with nothing taken out, and then against each second line of the protections
-    # in turn, in eight processes at once and the ones that need many readings within a fraction of a second
-    # on their own: a second line one of them catches is no second line. The job fails where a test fails
-    # with nothing taken out, where the tests cannot all be listed, or where a run ends otherwise than passed
-    # or failed. An ordinary run ends in less than half of the time limit.
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Install the judge's pinned packages
-        working-directory: bench
-        run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Take out each second line and run every test of the judge and of the vetting tool
-        working-directory: bench
-        run: python experiments/check_protections.py --second-lines
