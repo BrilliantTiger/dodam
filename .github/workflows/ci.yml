@@ -1,6 +1,5 @@
-# On this side branch only, never merged: the run by machine that breaks the frame one place at a time, by the rule
-# written in bench/experiments/frame_breaks.py, and runs the tests that stand for each file. Nine jobs, one part each, so that with the
-# commit check a push here starts ten jobs at most (on this branch the site check does not run).
+# On this side branch only, never merged: the breaking rule's own functions on the rows that survived its fifth run
+# and the two whose check failed, alone, at the tree with the tests and the change that answer them. Three jobs.
 name: ci
 
 on:
@@ -16,11 +15,11 @@ concurrency:
 jobs:
   breaks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
-        part: ["1/9", "2/9", "3/9", "4/9", "5/9", "6/9", "7/9", "8/9", "9/9"]
+        part: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +30,7 @@ jobs:
       # head this branch was made from.
       - name: Put the pull request's workflow in place
         run: |
-          git show db9f267:.github/workflows/ci.yml > .github/workflows/ci.yml
+          git show fc5aa27:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -48,8 +47,8 @@ jobs:
       - name: List the breaks
         working-directory: bench
         run: python experiments/frame_breaks.py --list > /dev/null
-      - name: Break one part, one place at a time
+      - name: Break the rows named in the side script, one at a time
         working-directory: bench
         env:
           PYTHONUNBUFFERED: "1"
-        run: python experiments/frame_breaks.py --part ${{ matrix.part }}
+        run: python experiments/rows_alone.py --part ${{ matrix.part }}

@@ -121,7 +121,7 @@ CANDIDATES = {
 
 
 def _fixed_tools() -> dict[str, str]:
-    places = CANDIDATES.get(sys.platform, CANDIDATES["linux"])
+    places = CANDIDATES.get(PLATFORM, CANDIDATES["linux"])
     return {name: next((p for p in paths if os.access(p, os.X_OK)), paths[0] if paths else "")
             for name, paths in places.items()}
 
@@ -156,7 +156,7 @@ DAEMONS = {"darwin": ("{home}/.colima/default/docker.sock", "/var/run/docker.soc
 
 def daemon_address() -> str:
     account = pwd.getpwuid(os.getuid()).pw_dir
-    places = [place.format(home=account) for place in DAEMONS.get(sys.platform, DAEMONS["linux"])]
+    places = [place.format(home=account) for place in DAEMONS.get(PLATFORM, DAEMONS["linux"])]
     for place in places:
         try:
             if stat.S_ISSOCK(os.stat(place).st_mode):
@@ -200,7 +200,7 @@ def tool_env() -> dict[str, str]:
     fixed address. Nothing of the caller's environment and nothing of the home folder's settings reaches a tool, so
     neither a variable nor a file can point it at another daemon, context, configuration, plug-in, helper or
     certificate."""
-    return {"HOME": str(home()), "PATH": FIXED_PATH.get(sys.platform, FIXED_PATH["linux"]), "LC_ALL": "C",
+    return {"HOME": str(home()), "PATH": FIXED_PATH.get(PLATFORM, FIXED_PATH["linux"]), "LC_ALL": "C",
             "TZ": "UTC0", "DOCKER_CONFIG": tool_config(), "DOCKER_HOST": daemon_address()}
 
 
@@ -533,7 +533,6 @@ CODE_ONLY = {"--security-opt": r".*", "--cap-add": r".*", "--tmpfs": STRICT_TIME
 # its memory (no more swap than none), and its processes are at most what a judged container gets.
 ON_THE_PATH_EVERY_START = ("--memory", "--memory-swap", "--pids-limit")
 ON_THE_PATH_MOST_PROCESSES = 1024
-INFO_FORMATS = ("{{.MemTotal}}", "{{.CgroupDriver}}")
 
 
 def read_command(words) -> dict:

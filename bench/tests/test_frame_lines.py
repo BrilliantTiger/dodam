@@ -184,7 +184,7 @@ def test_the_frames_own_calls_give_the_tool_the_built_environment_and_nothing_of
     # the stand-in's own Python adds LC_CTYPE when no locale is set, and macOS gives every process its text encoding
     env.pop("LC_CTYPE", None)
     env.pop("__CF_USER_TEXT_ENCODING", None)
-    assert env == {"HOME": ACCOUNT_HOME, "PATH": FIXED_PATH["darwin" if sys.platform == "darwin" else "linux"],
+    assert env == {"HOME": ACCOUNT_HOME, "PATH": FIXED_PATH[frame.PLATFORM],
                    "LC_ALL": "C", "TZ": "UTC0", "DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}
 
 
