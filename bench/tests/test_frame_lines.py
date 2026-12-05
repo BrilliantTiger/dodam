@@ -420,6 +420,115 @@ def test_once_a_batch_begins_to_close_its_reading_calls_no_tool_and_has_ended_wh
     assert after == before, "the batch's reading called a tool after the batch began to close"
 
 
+def _held_inside_a_call(monkeypatch, held) -> tuple[threading.Event, threading.Event]:
+    """The batch's next reading is held inside one call of a tool, past the check that refuses a call once the batch
+    has begun to close, until the test lets it go: (inside, let_go)."""
+    inside, let_go = threading.Event(), threading.Event()
+    real_tool = frame.tool
+
+    def tool_held(name: str):
+        if threading.current_thread() is held._watch and not inside.is_set():
+            inside.set()
+            let_go.wait(30)
+        return real_tool(name)
+    monkeypatch.setattr(frame, "tool", tool_held)
+    return inside, let_go
+
+
+def test_close_waits_for_a_call_of_its_reading_that_is_under_way_when_the_close_begins(tools, monkeypatch):
+    """A call of the reading has passed its check and is under way when the close begins. The close's own wait is what
+    lets the held call go; by the close's next step (reading the batch's state) the reading has ended. Without the wait
+    the next step comes while the call is still held. The verdict is the order of the two, read by no clock."""
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    held = frame.Batch(on_stop=lambda reason: None).open()
+    inside, let_go = _held_inside_a_call(monkeypatch, held)
+    real_join = held._watch.join
+
+    def join_lets_the_call_go(timeout=None):
+        let_go.set()
+        return real_join(timeout)
+    held._watch.join = join_lets_the_call_go
+    found = []
+    real_state = frame._read_state
+
+    def state_read(folder):
+        if held._ended.is_set() and threading.current_thread() is not held._watch and not found:
+            found.append(held._watch.is_alive())
+        return real_state(folder)
+    monkeypatch.setattr(frame, "_read_state", state_read)
+    try:
+        assert inside.wait(30), "no reading began a call"
+    finally:
+        held.close()
+        let_go.set()
+        real_join(30)
+    assert not held._watch.is_alive()
+    assert found == [False], "the close went on while a call of its reading was under way"
+
+
+def test_a_reading_held_past_the_bound_of_one_call_is_said_once_and_a_plain_close_says_nothing(tools, monkeypatch):
+    """The close waits for its reading as long as one call and one pause may take. A reading held longer is said
+    once, with the batch's run; a close whose reading is not under way says nothing of it."""
+    said = []
+    real_say = frame._say
+    monkeypatch.setattr(frame, "_say", lambda what: (said.append(what), real_say(what)))
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    plain = frame.Batch(on_stop=lambda reason: None).open()
+    plain.close()
+    assert not plain._watch.is_alive()
+    fault = "the batch's reading did not end within the bound of one call"
+    assert [w for w in said if w.get("frame") == fault] == []
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    held = frame.Batch(on_stop=lambda reason: None).open()
+    inside, let_go = _held_inside_a_call(monkeypatch, held)
+    try:
+        assert inside.wait(30), "no reading began a call"
+        monkeypatch.setitem(frame.SETTINGS, "command_seconds", 0.05)
+        monkeypatch.setitem(frame.SETTINGS, "retry_seconds", 0)
+        held.close()
+    finally:
+        let_go.set()
+        held._watch.join(30)
+    assert not held._watch.is_alive()
+    assert [w for w in said if w.get("frame") == fault] == [{"frame": fault, "run": held.run_id}]
+
+
+def test_a_batch_asked_to_close_from_its_own_reading_refuses_and_its_stop_still_collects(tools, monkeypatch):
+    """Whoever is told of a stop asks, from the batch's own reading thread, that the batch close. In that thread every
+    call of a tool is refused once the close has begun, so such a close could not collect: it is refused before it
+    changes anything, the refusal is said as the failure of what was told, and the stop goes on: it removes the batch's
+    container and records itself. The batch stays open, and whoever opened it closes it, whole."""
+    said = []
+    real_say = frame._say
+    monkeypatch.setattr(frame, "_say", lambda what: (said.append(what), real_say(what)))
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    held = frame.Batch(on_stop=lambda reason: held.close())
+    tools.add_container(FIRST, {frame.LABEL: held.run_id}, running=False)
+    recorded = threading.Event()  # the line is crossed once the batch holds its container
+    monkeypatch.setattr(frame, "readings", lambda: {"free_disk": 100 * GIB, "fseventsd": None, "pressure": 4 if (
+        threading.current_thread() is held._watch and recorded.is_set()) else 1})
+    held.open()
+    try:
+        (held.folder / "cids" / "one").write_text(FIRST, encoding="utf-8")
+        recorded.set()
+        held._watch.join(30)
+        ended = not held._watch.is_alive()
+        stopped, left, folder = held.stopped, tools.containers(), held.folder.is_dir()
+        refusals = [w["on_stop"] for w in said if "on_stop" in w]
+    finally:
+        held.close()
+    assert ended
+    assert stopped == "pressure"
+    assert left == [] and folder
+    assert refusals == ["RuntimeError: a batch is closed by whoever opened it, not from its own reading"]
+    assert not held.folder.exists()
+
+
 def test_a_stop_without_whoever_runs_the_batch_says_the_stop_and_nothing_else(tools, capsys):
     with frame.Batch() as held:
         capsys.readouterr()
