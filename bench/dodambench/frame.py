@@ -8,10 +8,12 @@ runs COMMAND as one batch. In code, every command for the container tool goes th
 
 The frame enforces in one place. It reads the words into a structure, checks the structure against a closed
 table of what the repository's own commands use, and no more, writes the command anew from the structure, and starts
-the container tool itself: from a fixed path for each platform, with an environment built from fixed parts only (the
-account's home folder, a fixed path, one language and one time zone), so that nothing of the caller's can point it
-at another daemon, context, configuration, plug-in, helper or certificate. Whatever the table does not have is refused, with a diagnostic in
-JSON, before anything reaches the tool.
+the container tool itself: from a fixed path for each platform, in the root folder, with an environment built from
+fixed parts only (the account's home folder, a fixed path, one language and one time zone, a folder of the frame's own
+for the tool's settings and the daemon's fixed address), so that nothing of the caller's and nothing in the home
+folder can point it at another daemon, context, configuration, plug-in, helper or certificate. Whatever the table
+does not have is refused, with a diagnostic in JSON, before anything reaches the tool. A caller gives the start only
+the keywords the repository's callers give (what to capture, whether to check, text, a time limit).
 
 What the frame does for a batch:
 - before it starts, it reads free disk, memory pressure and fseventsd's memory, and refuses under a line;
@@ -29,7 +31,9 @@ What the frame does for a batch:
   by their ids, and the volumes it made, and its temporary folder; a batch that was killed is cleaned up so by the
   next one, once its process is dead;
 - what may be mounted or copied from this computer is the batch's own temporary folder, and a folder named on the
-  call in code: one inside a git work tree, or one below the temporary area (never the temporary area itself);
+  call in code: one inside a git work tree, or one below the temporary area (never the temporary area itself); a
+  path of this computer is named absolute and written as its real path, as it was judged. A folder is judged at the
+  moment of the check, and what a program of this account changes afterwards is not stopped;
 - at the end it gives space back by trimming the disk of the container machine, only when the batch made a
   container and no container at all runs. It never prunes, never removes an image, and never starts or stops the
   container machine.
@@ -74,6 +78,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 PLATFORM = sys.platform
 LABEL = "dodam.frame.run"
@@ -143,13 +148,60 @@ FIXED_PATH = {"darwin": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbi
               "linux": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
 
 
+# The daemon of the container machine: one fixed list of addresses for each platform, the first that is a socket is
+# taken. Neither a file of the home folder nor a variable of the caller's points the tool at another.
+DAEMONS = {"darwin": ("{home}/.colima/default/docker.sock", "/var/run/docker.sock"),
+           "linux": ("/var/run/docker.sock",)}
+
+
+def daemon_address() -> str:
+    account = pwd.getpwuid(os.getuid()).pw_dir
+    places = [place.format(home=account) for place in DAEMONS.get(sys.platform, DAEMONS["linux"])]
+    for place in places:
+        try:
+            if stat.S_ISSOCK(os.stat(place).st_mode):
+                return "unix://" + place
+        except OSError:
+            continue
+    return "unix://" + places[0]
+
+
+def tool_config() -> str:
+    """The folder the container tool reads its settings from: the frame's own, in its state folder, open to this
+    account only, holding an empty configuration. So no context, plug-in, helper or certificate that the home folder
+    names is read. A folder is judged at the moment of the check, and what a program of this account changes
+    afterwards is not stopped."""
+    folder = _safe_root() / "tool-config"
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(folder)
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise _refuse("root_unsafe", f"the folder of the tool's settings {folder} is a link, not a folder, not this "
+                                     "user's, or open to others")
+    settings = folder / "config.json"
+    try:
+        written = settings.read_text(encoding="utf-8") if not settings.is_symlink() else None
+    except OSError:
+        written = None
+    if written != "{}":
+        part = folder / f"config.json.{os.getpid()}.{threading.get_ident()}.part"
+        part.write_text("{}", encoding="utf-8")
+        part.replace(settings)
+    return str(folder)
+
+
 def tool_env() -> dict[str, str]:
     """The environment every tool the frame starts gets, built from fixed parts only: the account's home folder from
-    the account's record, the fixed path of the platform, and one language and time zone, so that a process's start
-    reads the same whoever asks. Nothing of the caller's environment reaches a tool, so no variable can point it at
-    another daemon, context, configuration, plug-in, helper or certificate."""
+    the account's record, the fixed path of the platform, one language and time zone, so that a process's start reads
+    the same whoever asks, and for the container tool a folder of the frame's own for its settings and the daemon's
+    fixed address. Nothing of the caller's environment and nothing of the home folder's settings reaches a tool, so
+    neither a variable nor a file can point it at another daemon, context, configuration, plug-in, helper or
+    certificate."""
     return {"HOME": str(home()), "PATH": FIXED_PATH.get(sys.platform, FIXED_PATH["linux"]), "LC_ALL": "C",
-            "TZ": "UTC0"}
+            "TZ": "UTC0", "DOCKER_CONFIG": tool_config(), "DOCKER_HOST": daemon_address()}
 
 
 class FrameRefused(Exception):
@@ -183,8 +235,8 @@ def _run(tool_name: str, args: list[str], seconds: float | None = None) -> subpr
         return None
     try:
         return subprocess.run([program, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                              timeout=seconds or SETTINGS["command_seconds"], env=tool_env())
-    except (OSError, subprocess.SubprocessError):
+                              timeout=seconds or SETTINGS["command_seconds"], env=tool_env(), cwd="/")
+    except (OSError, subprocess.SubprocessError, FrameRefused):
         return None
 
 
@@ -358,36 +410,123 @@ NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 ABSOLUTE = r"/[^\x00-\x1f\x7f]*"
 # the images of the seven languages, as the repository builds them
 IMAGE = r"dodam-bench/(?:python|typescript|go|rust|java|csharp|cpp):dev"
-# memory as the tasks' limits give it: some megabytes, or a few gigabytes
-MEMORY = r"[1-9]\d{0,4}m|[1-8]g"
+# The caps a start may give, each the largest that a start of the repository gives and no larger (a test counts the
+# uses: every task's limits, the processes vetting gives, and the caps the code and the tests write). The task check
+# refuses a task that asks for more, from these same numbers.
+MOST_MEMORY_MB = 65536
+MOST_CPUS = 2
+MOST_PROCESSES = 100000
+MOST_CASES_MB = 64
 # the two memory-backed folders the repository's starts give: the cases' folder, and the folder whose every read
 # moves its access time, which only the judge's tests give (to see that the judge refuses it)
-CASES_FOLDER = r"/dodam-cases:rw,exec,nosuid,nodev,size=[1-9]\d{0,4}m(?:,nr_inodes=20000)?,mode=0711"
+CASES_FOLDER = r"/dodam-cases:rw,exec,nosuid,nodev,size=([1-9][0-9]*)m(?:,nr_inodes=20000)?,mode=0711"
 STRICT_TIMES = r"/strict:strictatime"
+# the source of a volume as it is given: a volume's name, or an absolute path; then where it goes, and its mode
+VOLUME_SAID = r"([^:\s\x00]+):(/[^:\s\x00]*)(?::(ro|rw))?"
 
-# The options of `run` and `create`: the name the frame writes, the names it reads for it, and the shape of the value
-# (None: an option without a value). What is not here is refused; so is a value of another shape.
-START_OPTIONS = {
-    "--name": (("--name",), NAME),
-    "--network": (("--network",), r"none"),
-    "--user": (("--user",), r"0"),
-    "--memory": (("--memory",), MEMORY),
-    "--memory-swap": (("--memory-swap",), MEMORY),
-    "--cpus": (("--cpus",), r"[1-9]\d?"),
-    "--pids-limit": (("--pids-limit",), r"[1-9]\d{0,5}"),
-    "--tmpfs": (("--tmpfs",), CASES_FOLDER + "|" + STRICT_TIMES),
-    "-e": (("-e",), r"[A-Z_][A-Z0-9_]*=[^\n\r\x00]*"),
-    "--volume": (("--volume",), r"[^:\s\x00]+:/[^:\s\x00]*(?::(?:ro|rw))?"),
-    "--entrypoint": (("--entrypoint",), r"/opt/judge/bin/python"),
-    "--security-opt": (("--security-opt",), r"seccomp=unconfined"),
-    "--cap-add": (("--cap-add",), r"LINUX_IMMUTABLE"),
-    "--label": (("--label",), r"dodam-gemini-run=[0-9a-f]{16}"),
-    "--rm": (("--rm",), None),
-    "--detach": (("--detach",), None),
+
+def _shaped(shape: str):
+    def read(option: str, value: str) -> str:
+        if not re.fullmatch(shape, value):
+            raise _refuse("value", f"the frame does not pass {option} with the value {value!r}")
+        return value
+    return read
+
+
+def _counted(most: int):
+    """A whole number from one to the cap, written in its one form."""
+    def read(option: str, value: str) -> str:
+        if not re.fullmatch(r"[1-9][0-9]*", value) or int(value) > most:
+            raise _refuse("value", f"the frame does not pass {option} with the value {value!r}")
+        return str(int(value))
+    return read
+
+
+def _memory(option: str, value: str) -> str:
+    """Memory in megabytes or gigabytes, written in megabytes: 1g and 1024m are one value, with one answer."""
+    found = re.fullmatch(r"([1-9][0-9]*)([mg])", value)
+    mib = int(found.group(1)) * (1024 if found.group(2) == "g" else 1) if found else 0
+    if not found or mib > MOST_MEMORY_MB:
+        raise _refuse("value", f"the frame does not pass {option} with the value {value!r}")
+    return f"{mib}m"
+
+
+def _memory_folder(option: str, value: str) -> str:
+    cases = re.fullmatch(CASES_FOLDER, value)
+    if not (cases and int(cases.group(1)) <= MOST_CASES_MB) and not re.fullmatch(STRICT_TIMES, value):
+        raise _refuse("value", f"the frame does not pass {option} with the value {value!r}")
+    return value
+
+
+def _volume(option: str, value: str) -> str:
+    """A volume as it is given, written with its mode: the source is a volume's name or an absolute path, never a
+    path read against a folder."""
+    found = re.fullmatch(VOLUME_SAID, value)
+    if not found:
+        raise _refuse("value", f"the frame does not pass {option} with the value {value!r}")
+    source, target, mode = found.group(1), found.group(2), found.group(3) or "rw"
+    if "/" in source and not source.startswith("/"):
+        raise _refuse("value", f"the source of a volume, {source!r}, is neither a volume's name nor an absolute path")
+    if "/" not in source and not re.fullmatch(NAME, source):
+        raise _refuse("value", f"the frame does not pass {option} with the value {value!r}")
+    return f"{source}:{target}:{mode}"
+
+
+# The kinds of an option's value: each reads the word and gives the one form it is written in, or refuses it.
+VALUES = {
+    "new container": _shaped(NAME),
+    "no network": _shaped(r"none"),
+    "root": _shaped(r"0"),
+    "memory": _memory,
+    "cpus": _counted(MOST_CPUS),
+    "processes": _counted(MOST_PROCESSES),
+    "memory folder": _memory_folder,
+    "variable": _shaped(r"[A-Z_][A-Z0-9_]*=[^\n\r\x00]*"),
+    "volume": _volume,
+    "judge python": _shaped(r"/opt/judge/bin/python"),
+    "no call filter": _shaped(r"seccomp=unconfined"),
+    "immutable": _shaped(r"LINUX_IMMUTABLE"),
+    "gemini run": _shaped(r"dodam-gemini-run=[0-9a-f]{16}"),
+    "id format": _shaped(r"\{\{\.Id\}\}"),
+    "info format": _shaped("|".join(re.escape(f) for f in ("{{.MemTotal}}", "{{.CgroupDriver}}"))),
 }
-READ_AS = {given: written for written, (names, _) in START_OPTIONS.items() for given in names}
-ONCE = {"--name", "--network", "--user", "--memory", "--memory-swap", "--cpus", "--pids-limit", "--entrypoint",
-        "--rm", "--detach", "--label", "--security-opt", "--cap-add"}
+
+
+class Row(NamedTuple):
+    """One command of the table: its options, each with the kind of its value (None: an option without one), the
+    options it needs and those it takes once, and its slots, each of a kind, in order."""
+    options: dict
+    slots: tuple
+    once: frozenset = frozenset()
+    required: tuple = ()
+
+
+# The options of run and create; what is not here is refused, and so is a value of another kind.
+START_OPTIONS = {
+    "--name": "new container", "--network": "no network", "--user": "root", "--memory": "memory",
+    "--memory-swap": "memory", "--cpus": "cpus", "--pids-limit": "processes", "--tmpfs": "memory folder",
+    "-e": "variable", "--volume": "volume", "--entrypoint": "judge python", "--security-opt": "no call filter",
+    "--cap-add": "immutable", "--label": "gemini run", "--rm": None, "--detach": None,
+}
+ONCE = frozenset({"--name", "--network", "--user", "--memory", "--memory-swap", "--cpus", "--pids-limit",
+                  "--entrypoint", "--rm", "--detach", "--label", "--security-opt", "--cap-add"})
+# The kinds of slot: "image", one of the images; "words", the rest, written as given (the command the container
+# runs: the one place a caller's words reach the tool as they are); "container" and "containers", one or more
+# containers of the batch; "new volume" and "volumes", a volume to make, or volumes of the batch; "copy side", a
+# path in a container of the batch or an absolute path of this computer.
+ROWS = {
+    "run": Row(START_OPTIONS, ("image", "words"), ONCE),
+    "create": Row(START_OPTIONS, ("image", "words"), ONCE),
+    "start": Row({"--attach": None}, ("container",), frozenset({"--attach"})),
+    "rm": Row({"--force": None}, ("containers",), frozenset({"--force"})),
+    "inspect": Row({"--format": "id format"}, ("container",), frozenset({"--format"})),
+    "cp": Row({}, ("copy side", "copy side")),
+    "info": Row({"--format": "info format"}, (), frozenset({"--format"}), ("--format",)),
+    "image inspect": Row({}, ("image",)),
+    "volume create": Row({}, ("new volume",)),
+    "volume rm": Row({"--force": None}, ("volumes",), frozenset({"--force"})),
+}
+COMMANDS = tuple(ROWS)
 # What only code may pass, an option with the shape of its value: the command on the path of a frame run refuses it.
 CODE_ONLY = {"--security-opt": r".*", "--cap-add": r".*", "--tmpfs": STRICT_TIMES}
 # What the command on the path names on every start: the caps of its memory, its swap and its processes; its swap is
@@ -395,16 +534,11 @@ CODE_ONLY = {"--security-opt": r".*", "--cap-add": r".*", "--tmpfs": STRICT_TIME
 ON_THE_PATH_EVERY_START = ("--memory", "--memory-swap", "--pids-limit")
 ON_THE_PATH_MOST_PROCESSES = 1024
 INFO_FORMATS = ("{{.MemTotal}}", "{{.CgroupDriver}}")
-COMMANDS = ("run", "create", "start", "rm", "inspect", "cp", "info", "image inspect", "volume create", "volume rm")
-
-
-def _value(option: str, value: str, shape: str) -> None:
-    if not re.fullmatch(shape, value):
-        raise _refuse("value", f"the frame does not pass {option} with the value {value!r}")
 
 
 def read_command(words) -> dict:
-    """The structure of a container command, from its words; refused when the table does not have it."""
+    """The structure of a container command, from its words, read by its row of the table and by nothing else;
+    refused when the table does not have it. Every word is taken by an option or a slot, or the command is refused."""
     words = list(words)
     if not words or words[0] != "docker":
         raise _refuse("command", "a container command begins with the word docker")
@@ -413,99 +547,86 @@ def read_command(words) -> dict:
         raise _refuse("daemon_option", f"the frame does not pass {rest[0]}: the container tool talks to the container "
                                        "machine of this computer only, with its own settings")
     head = " ".join(rest[:2]) if rest[:1] in (["image"], ["volume"]) else (rest[0] if rest else "")
-    if head not in COMMANDS:
+    if head not in ROWS:
         raise _refuse("command", f"the frame does not pass the command {' '.join(rest[:2]) or '(none)'}")
+    row = ROWS[head]
     args = rest[len(head.split()):]
-    if head in ("run", "create"):
-        return _read_start(head, args)
-    return _read_other(head, args)
-
-
-def _read_start(head: str, args: list[str]) -> dict:
     options, i = [], 0
-    while i < len(args) and args[i].startswith("-"):
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
         given = args[i]
-        if given not in READ_AS:
-            raise _refuse("option", f"the frame does not pass the option {given} in this form")
-        written = READ_AS[given]
-        shape = START_OPTIONS[written][1]
-        if shape is None:
-            options.append((written, None))
+        if given not in row.options:
+            raise _refuse("option", f"the frame does not pass the option {given} in this form" if head in ("run", "create")
+                          else f"the frame does not pass {given} with {head}")
+        kind = row.options[given]
+        if kind is None:
+            options.append((given, None))
             i += 1
             continue
         if i + 1 >= len(args):
             raise _refuse("option", f"{given} has no value")
-        _value(written, args[i + 1], shape)
-        options.append((written, args[i + 1]))
+        options.append((given, VALUES[kind](given, args[i + 1])))
         i += 2
     names = [name for name, _ in options]
-    twice = sorted({n for n in names if n in ONCE and names.count(n) > 1})
+    twice = sorted({n for n in names if n in row.once and names.count(n) > 1})
     if twice:
         raise _refuse("option", f"the frame does not pass {twice[0]} twice")
-    if i >= len(args):
-        raise _refuse("value", "no image is named")
-    _value("the image", args[i], IMAGE)
-    return {"command": head, "options": options, "image": args[i], "args": args[i + 1:]}
-
-
-def _flags_then(head: str, args: list[str], allowed: dict, at_least: int, at_most: int | None) -> tuple[list, list]:
-    options, i = [], 0
-    while i < len(args) and args[i].startswith("-") and args[i] != "--":
-        given = args[i]
-        if given not in allowed:
-            raise _refuse("option", f"the frame does not pass {given} with {head}")
-        shape = allowed[given]
-        if shape is None:
-            options.append((given, None))
-            i += 1
-        else:
-            if i + 1 >= len(args):
-                raise _refuse("option", f"{given} has no value")
-            _value(given, args[i + 1], shape)
-            options.append((given, args[i + 1]))
-            i += 2
+    if any(need not in names for need in row.required):
+        raise _refuse("option", f"{head} is passed with one of its two formats only")
     if i < len(args) and args[i] == "--":
         i += 1
-    rest = args[i:]
-    if len(rest) < at_least or (at_most is not None and len(rest) > at_most):
-        raise _refuse("value", f"{head} is not given that many names here")
-    return options, rest
-
-
-def _read_other(head: str, args: list[str]) -> dict:
-    if head == "start":
-        options, rest = _flags_then(head, args, {"--attach": None}, 1, 1)
-        _names(rest)
-        return {"command": head, "options": options, "names": rest}
-    if head == "rm":
-        options, rest = _flags_then(head, args, {"--force": None}, 1, None)
-        _names(rest)
-        return {"command": head, "options": [("--force", None)] if options else [], "names": rest}
-    if head == "inspect":
-        options, rest = _flags_then(head, args, {"--format": r"\{\{\.Id\}\}"}, 1, 1)
-        _names(rest)
-        return {"command": head, "options": [], "names": rest}
+    slots = _read_slots(head, row.slots, args[i:])
+    if head in ("run", "create"):
+        return {"command": head, "options": options, "image": slots[0], "args": slots[1]}
     if head == "cp":
-        _flags_then(head, args, {}, 2, 2)
-        return {"command": head, "options": [], "from": args[0], "to": args[1]}
+        return {"command": head, "options": [], "from": slots[0], "to": slots[1]}
     if head == "info":
-        options, _ = _flags_then(head, args, {"--format": "|".join(re.escape(f) for f in INFO_FORMATS)}, 0, 0)
-        if not options:
-            raise _refuse("option", "info is passed with one of its two formats only")
         return {"command": head, "options": options}
-    if head == "image inspect":
-        _, rest = _flags_then(head, args, {}, 1, 1)
-        _value("the image", rest[0], IMAGE)
-        return {"command": head, "options": [], "names": rest}
-    if head == "volume create":
-        _, rest = _flags_then(head, args, {}, 1, 1)
-        _names(rest)
-        return {"command": head, "options": [], "names": rest}
-    if head == "volume rm":
-        options, rest = _flags_then(head, args, {"--force": None}, 1, None)
-        _names(rest)
-        return {"command": head, "options": [("--force", None)] if options else [], "names": rest}
-    raise _refuse("command", f"the frame does not pass the command {head}")
+    if head in ("rm", "volume rm"):
+        return {"command": head, "options": [("--force", None)] if options else [], "names": slots[0]}
+    kept = options if head == "start" else []
+    return {"command": head, "options": kept, "names": [slots[0]]}
+
+
+def _read_slots(head: str, kinds: tuple, words: list[str]) -> list:
+    slots, j = [], 0
+    for kind in kinds:
+        if kind == "words":
+            slots.append(list(words[j:]))
+            j = len(words)
+            continue
+        if kind in ("containers", "volumes"):
+            taken = words[j:]
+            if not taken:
+                raise _refuse("value", f"{head} is not given that many names here")
+            _names(taken)
+            slots.append(list(taken))
+            j = len(words)
+            continue
+        if j >= len(words):
+            raise _refuse("value", "no image is named" if head in ("run", "create")
+                          else f"{head} is not given that many names here")
+        slots.append(_read_slot(kind, words[j]))
+        j += 1
+    if j != len(words):
+        raise _refuse("value", f"{head} is not given that many names here")
+    return slots
+
+
+def _read_slot(kind: str, word: str) -> str:
+    if kind == "image":
+        if not re.fullmatch(IMAGE, word):
+            raise _refuse("value", f"the frame does not pass the image with the value {word!r}")
+        return word
+    if kind in ("container", "new volume"):
+        _names([word])
+        return word
+    if kind == "copy side":
+        # a path in a container is a name of the batch's and a colon; a path of this computer is absolute, so that
+        # nothing is read against the folder the caller is in
+        if word.startswith("/") or re.fullmatch(NAME + r":.*", word, re.S):
+            return word
+        raise _refuse("value", f"a path of this computer, {word!r}, is not absolute")
+    raise _refuse("frame_fault", f"the table has a slot of an unknown kind: {kind}")
 
 
 def _names(names: list[str]) -> None:
@@ -514,18 +635,77 @@ def _names(names: list[str]) -> None:
             raise _refuse("value", f"{name!r} is not a name the frame passes")
 
 
+# --- what the writer writes for what the frame judged ------------------------------------------------------------------
+
+class HostPath(NamedTuple):
+    """A path of this computer as the frame judged it: its real path, links followed, and for a copy whether what
+    the folder holds is meant (a trailing "/."). Made only by _host_path, where it is judged; the writer writes no
+    other path of this computer."""
+    real: str
+    dot: bool = False
+
+    def word(self) -> str:
+        return f"{self.real}/." if self.dot else self.real
+
+
+class ContainerPath(NamedTuple):
+    """A path in a container of the batch."""
+    name: str
+    path: str
+
+    def word(self) -> str:
+        return f"{self.name}:{self.path}"
+
+
+class BatchVolume(NamedTuple):
+    """A volume the batch made."""
+    name: str
+
+    def word(self) -> str:
+        return self.name
+
+
+class MachineFolder(NamedTuple):
+    """A folder of the container machine, named on the call in code, for one container without network."""
+    path: str
+
+    def word(self) -> str:
+        return self.path
+
+
+class Volume(NamedTuple):
+    """What a start mounts: one of the three kinds of source, by one rule (a name without a slash is a volume of
+    the batch; a path named on the call as the machine's is the machine's; any other path is one of this computer),
+    where it goes, and its mode."""
+    source: "BatchVolume | MachineFolder | HostPath"
+    target: str
+    mode: str
+
+    def word(self) -> str:
+        return f"{self.source.word()}:{self.target}:{self.mode}"
+
+
+def _side(value) -> str:
+    if not isinstance(value, (ContainerPath, HostPath)):
+        raise TypeError(f"a side of a copy is written only as the frame judged it, not as {value!r}")
+    return value.word()
+
+
 def write_command(structure: dict) -> list[str]:
-    """The words of the command, written from its structure (without the program)."""
+    """The words of the command, written from its structure (without the program). A side of a copy and a volume
+    are written only from the values the frame's checks made of them; a plain word there is a fault of the frame."""
     head = structure["command"]
     if head == "inspect":
         return ["inspect", "--type", "container", "--format", "{{.Id}}", "--", *structure["names"]]
     words = head.split()
     for name, value in structure.get("options", []):
-        words += [name] if value is None else [name, value]
+        if name == "--volume" and not isinstance(value, Volume):
+            raise TypeError(f"a volume is written only as the frame judged it, not as {value!r}")
+        words += [name] if value is None else [name, value.word() if isinstance(value, Volume) else value]
     if head in ("run", "create"):
         return words + [structure["image"], *structure["args"]]
     if head == "cp":
-        return words + [structure["from"], structure["to"]]
+        return words + [_side(structure["from"]), _side(structure["to"])]
     if "names" in structure:
         return words + (["--"] if head in ("rm", "volume rm") else []) + structure["names"]
     return words
@@ -579,6 +759,18 @@ def named_folder(path) -> Path:
     if not (below_temporary or in_work_tree):
         raise _refuse("mount", f"{path} is neither inside a work tree nor below the temporary area")
     return real
+
+
+def _host_path(said: str, allowed: list[Path], copy: bool = False) -> HostPath:
+    """The one place a path of this computer becomes the value the writer writes: named absolute, never read against
+    a folder; its links followed; not a socket; in no sensitive folder and in an allowed one. For a copy a trailing
+    "/." (what the folder holds) is kept apart, and only the dot is cut, so that "/." is judged as the root. A folder
+    is judged at the moment of the check, and what a program of this account changes afterwards is not stopped."""
+    if not isinstance(said, str) or not said.startswith("/"):
+        raise _refuse("value", f"a path of this computer, {said!r}, is not absolute")
+    dot = copy and said.endswith("/.")
+    real = _host_path_allowed(said[:-1] if dot else said, allowed)
+    return HostPath(str(real), dot)
 
 
 def _host_path_allowed(path: str, allowed: list[Path]) -> Path:
@@ -866,46 +1058,52 @@ class _Checks:
         return write_command(structure)
 
     def _check_start(self, structure: dict, allowed, machine: tuple) -> None:
+        """Each volume becomes one of its three kinds of source, by one rule, as the writer writes it: a name without
+        a slash is a volume of the batch; a path named on the call as the container machine's is the machine's; any
+        other path is one of this computer, judged and made a value in one place."""
         options = structure["options"]
         network = [v for n, v in options if n == "--network"]
         binds, given = [], []
-        for name, value in options:
+        for at, (name, value) in enumerate(options):
             if name != "--volume":
                 continue
-            source = value.split(":", 1)[0]
+            source, target, mode = value.split(":")
             if "/" not in source:
                 if not (self.folder / "volumes" / source).exists() or _volume_label_of(source) != self.run_id:
                     raise _refuse("mount", f"the volume {source} was not made by this batch")
-                continue
-            if source in machine and posixpath.normpath(source) == source:
+                kind = BatchVolume(source)
+            elif source in machine and posixpath.normpath(source) == source:
                 group = MACHINE_GROUP.fullmatch(source)
-                if source == MACHINE_DROP or (group and self._own(group.group(1) or group.group(2))):
-                    given.append(source)
-                    continue
-                raise _refuse("mount", f"{source} is not a folder of the container machine that a container of this "
-                                       "batch may be given")
-            _host_path_allowed(source, allowed())
-            binds.append(source)
+                if not (source == MACHINE_DROP or (group and self._own(group.group(1) or group.group(2)))):
+                    raise _refuse("mount", f"{source} is not a folder of the container machine that a container of "
+                                           "this batch may be given")
+                kind = MachineFolder(source)
+                given.append(source)
+            else:
+                kind = _host_path(source, allowed())
+                binds.append(kind)
+            options[at] = (name, Volume(kind, target, mode))
         if given and (network != ["none"] or binds):
             raise _refuse("mount", "the folders of the container machine are given only to a container without "
                                    "network and without any folder of this computer")
 
     def _check_copy(self, structure: dict, allowed) -> None:
         sides = [structure["from"], structure["to"]]
-        inside = [s for s in sides if not s.startswith(("/", ".")) and re.fullmatch(NAME + r":.*", s)]
+        inside = [at for at, s in enumerate(sides) if isinstance(s, str) and not s.startswith("/")
+                  and re.fullmatch(NAME + r":.*", s, re.S)]
         if len(inside) != 1:
             raise _refuse("value", "a copy goes between this computer and one container of this batch")
-        name, _, path = inside[0].partition(":")
+        at = inside[0]
+        name, _, path = sides[at].partition(":")
         if not re.fullmatch(ABSOLUTE, path):
             raise _refuse("value", f"the path in the container, {path!r}, is not absolute")
         if not self._own(name):
             raise _refuse("not_own", f"{name} is not a container of this batch")
-        host = sides[1] if inside[0] == sides[0] else sides[0]
-        keep_dot = host.endswith("/.")
-        # only the dot is cut: the slash stays, so that "/." is judged as the root and never as the working folder
-        real = _host_path_allowed(host[:-1] if keep_dot else host, allowed())
-        written = f"{real}/." if keep_dot else str(real)
-        structure["from" if host == sides[0] else "to"] = written
+        held = _host_path(sides[1 - at], allowed(), copy=True)
+        keys = ("from", "to")
+        structure[keys[at]] = ContainerPath(name, path)
+        structure[keys[1 - at]] = held
+        real = Path(held.real)
         # what lies in the folder of this computer, links followed, stays in the allowed folders, whichever way the
         # copy goes: a link in it leads neither what is read nor what is written out of them
         if real.is_dir():
@@ -1122,14 +1320,34 @@ class Joined(_Checks):
         pass
 
 
+# What a caller may give the start of the tool, as the repository's callers give it (a test counts them): what to
+# capture, whether to check the exit, text, a time limit. The folder the tool starts in and its environment are the
+# frame's; everything else is refused.
+START_KEYWORDS = frozenset({"capture_output", "check", "stderr", "stdout", "text", "timeout"})
+
+
+def _keywords(kwargs: dict) -> None:
+    other = sorted(set(kwargs) - START_KEYWORDS)
+    if other:
+        raise _refuse("keyword", f"the frame does not take {other[0]}: it starts the tool itself, in the root folder "
+                                 "and with its own environment", keywords=other)
+
+
+def _started_with(kwargs: dict) -> dict:
+    """What the tool is started with: the caller's keywords of the closed list, the frame's environment and the root
+    folder."""
+    _keywords(kwargs)
+    return {**kwargs, "env": tool_env(), "cwd": "/"}
+
+
 def _start(held: _Checks, words, allow, machine, starter, kwargs):
+    _keywords(kwargs)
     structure = read_command(words)
     try:
         written = held.checked(structure, allow=allow, machine=machine)
     except OSError as err:
         raise _refuse("frame_fault", f"the frame could not keep its record of the command: {err}") from None
-    kwargs = dict(kwargs)
-    kwargs["env"] = tool_env()
+    kwargs = _started_with(kwargs)
     program = tool("docker")
     if program is None:
         raise _refuse("no_tool", "the container tool is not at its fixed place")
@@ -1205,11 +1423,11 @@ def run(words, *, allow=(), machine=(), **kwargs) -> subprocess.CompletedProcess
     """Run a container command in this process's batch (opened at the first command): read, checked, written anew
     and started by the frame. `allow` names folders that may be mounted or copied; `machine` names, exactly, folders
     of the container machine for a container without network. Both only by keyword, only in code."""
+    _keywords(kwargs)
     if _current is None and not allow and not machine:
         structure = read_command(words)
         if structure["command"] in QUESTIONS:
-            kwargs = dict(kwargs)
-            kwargs["env"] = tool_env()
+            kwargs = _started_with(kwargs)
             program = tool("docker")
             if program is None:
                 raise _refuse("no_tool", "the container tool is not at its fixed place")
@@ -1219,6 +1437,7 @@ def run(words, *, allow=(), machine=(), **kwargs) -> subprocess.CompletedProcess
 
 def popen(words, *, allow=(), machine=(), **kwargs) -> subprocess.Popen:
     """The same, for a command whose end the caller waits for itself."""
+    _keywords(kwargs)
     return _process_batch().popen(words, allow=allow, machine=machine, **kwargs)
 
 
@@ -1279,7 +1498,9 @@ def shim(folder: str, mode: str, args: list[str]) -> int:
             return _shim_refuse("no_batch", "the frame's batch or the container tool is not there")
         joined = Joined(folder_path, state)
         written = joined.checked(read_command(["docker", *args]), code=False)
-        os.execve(program, [program, *written], tool_env())
+        env = tool_env()
+        os.chdir("/")
+        os.execve(program, [program, *written], env)
     except FrameRefused as refused:
         return _shim_refuse(refused.said["reason"], refused.said["message"])
     except Exception as err:  # noqa: BLE001 - every refusal ends in a diagnostic, never a traceback

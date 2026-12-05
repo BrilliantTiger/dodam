@@ -1589,7 +1589,10 @@ def run_one(task, lang: str, batch: Path, env: dict[str, str], token: str, harbo
         # Harbor starts only when the token is on no command line, and is stopped as soon as it is on one.
         with watch:
             if watch.clean:
-                held.enter_context(frame.batch(on_stop=frame_stops)).made()
+                # a signal while the batch opens is held, so that the run holds the batch's end before any stop
+                with _gate().holding():
+                    held.enter_context(frame.batch(on_stop=frame_stops)).made()
+                _gate().raise_held()  # a signal held meanwhile stops the run before Harbor starts
                 record["harbor_returncode"] = runner(cmd, env, run_dir / "harbor.log", timeout, on_start=hand_over)
         finished = True
     finally:

@@ -81,7 +81,7 @@ ROWS = [
     (["docker", "run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", IMAGE, "-c", "print(1)"],
      ["run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", IMAGE, "-c", "print(1)"]),
     (["docker", "run", "--detach", "--name", "b", "--network", "none", "--memory", "1g", "dodam-bench/go:dev"],
-     ["run", "--detach", "--name", "b", "--network", "none", "--memory", "1g", "dodam-bench/go:dev"]),
+     ["run", "--detach", "--name", "b", "--network", "none", "--memory", "1024m", "dodam-bench/go:dev"]),
 ]
 
 
@@ -168,7 +168,7 @@ def test_no_word_reaches_the_tool_that_was_not_written_from_the_table(tools):
     [call] = [c for c in tools.calls() if c[:1] == ["run"]]
     # what follows the image runs inside the container and is passed as it was; nothing before it is the caller's
     rest = own_words_left_out(call)
-    assert rest[1:rest.index(IMAGE)] == ["--rm", "-e", "A=1", "--volume", "asked:/a", "--network", "none"], call
+    assert rest[1:rest.index(IMAGE)] == ["--rm", "-e", "A=1", "--volume", "asked:/a:rw", "--network", "none"], call
     assert call[call.index(IMAGE) + 1:] == ["--weird", "-v", "/:/x"], call
 
 
@@ -293,7 +293,7 @@ def test_the_tool_is_started_without_what_would_point_it_at_another_daemon(tools
                         "DOCKER_CERT_PATH": "/tmp/certs", "DOCKER_TLS_VERIFY": "1", "BUILDX_CONFIG": "/tmp/b"}.items():
         monkeypatch.setenv(name, value)
     frame.run(["docker", "info", "--format", "{{.MemTotal}}"], capture_output=True, check=True)
-    assert tools.envs() == [{}], tools.envs()
+    assert tools.envs() == [{"DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}], tools.envs()
 
 
 def test_no_file_in_the_run_folder_lets_a_command_pass_its_check(tools):
@@ -506,7 +506,7 @@ def test_each_refusal_of_a_folder_of_the_container_machine_says_its_own_words(to
                     machine=(DROP,), allow=[given]) == alone
         written = held.checked(frame.read_command(["docker", "run", "--network", "none", "--volume", f"{DROP}:/drop",
                                                    IMAGE]), machine=(DROP,))
-        assert written[7:] == ["--network", "none", "--volume", f"{DROP}:/drop", IMAGE]
+        assert written[7:] == ["--network", "none", "--volume", f"{DROP}:/drop:rw", IMAGE]
         odd = "/proc/sys/vm/../vm/" + "drop" + "_caches"
         assert said(["docker", "run", "--network", "none", "--volume", f"{odd}:/drop", IMAGE], machine=(odd,)) == (
             "mount", f"the frame does not mount or copy {odd}: only its own temporary folder and the folders named on "

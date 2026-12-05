@@ -518,6 +518,7 @@ def test_only_the_judges_tests_name_folders_of_the_container_machine_and_only_fo
                     owner = parents[owner]
                 callers.append((f, getattr(owner, "name", "")))
     outside = sorted({c for c in callers if c[0] not in ("bench/tests/test_frame.py", "bench/tests/test_frame_table.py",
+                                                           "bench/tests/test_frame_slots.py",
                                                            "bench/dodambench/frame.py")})
     assert outside == [("bench/tests/test_cli_isolation.py", "in_the_image")], outside
     source = (BENCH / "dodambench/frame.py").read_text(encoding="utf-8")

@@ -185,7 +185,7 @@ def test_the_frames_own_calls_give_the_tool_the_built_environment_and_nothing_of
     env.pop("LC_CTYPE", None)
     env.pop("__CF_USER_TEXT_ENCODING", None)
     assert env == {"HOME": ACCOUNT_HOME, "PATH": FIXED_PATH["darwin" if sys.platform == "darwin" else "linux"],
-                   "LC_ALL": "C", "TZ": "UTC0"}
+                   "LC_ALL": "C", "TZ": "UTC0", "DOCKER_CONFIG": frame.tool_config(), "DOCKER_HOST": frame.daemon_address()}
 
 
 def test_a_call_of_the_frame_that_does_not_end_is_bounded_by_its_seconds_or_by_the_settings(tools, tmp_path,
@@ -483,7 +483,6 @@ def test_what_the_table_has_is_read_into_this_structure(words, structure):
     ({"command": "info", "options": [("--format", "{{.MemTotal}}")]}, ["info", "--format", "{{.MemTotal}}"]),
     ({"command": "image inspect", "options": [], "names": [IMAGE]}, ["image", "inspect", IMAGE]),
     ({"command": "volume create", "options": [], "names": ["v"]}, ["volume", "create", "v"]),
-    ({"command": "cp", "options": [], "from": "a:/x", "to": "/y"}, ["cp", "a:/x", "/y"]),
     ({"command": "create", "options": [("--name", "n")], "image": IMAGE, "args": ["x"]}, ["create", "--name", "n", IMAGE, "x"]),
 ])
 def test_each_command_is_written_from_its_structure_in_these_words(structure, words):
@@ -507,8 +506,8 @@ def test_the_options_given_once_are_these_and_each_is_refused_twice():
         "option", "the frame does not pass --name twice")
     # what may be given more than once
     assert frame.read_command(["docker", "create", "-e", "A=1", "-e", "B=2", "--volume", "/a:/a", "--volume", "/b:/b",
-                               IMAGE])["options"] == [("-e", "A=1"), ("-e", "B=2"), ("--volume", "/a:/a"),
-                                                      ("--volume", "/b:/b")]
+                               IMAGE])["options"] == [("-e", "A=1"), ("-e", "B=2"), ("--volume", "/a:/a:rw"),
+                                                      ("--volume", "/b:/b:rw")]
 
 
 # --- the checks of a batch ---------------------------------------------------------------------------------------------
@@ -693,9 +692,10 @@ def test_a_copy_names_one_container_of_the_batch_and_a_side_of_this_computer_in_
             "value", "the path in the container, 'x', is not absolute")
         assert _checked_said(held, ["docker", "cp", "other:/x", str(given)], allow=[given]) == (
             "not_own", "other is not a container of this batch")
-        # a path of this computer is read from the working folder only when it is relative
+        # a path of this computer is named absolute: a relative one is refused, never read against the working folder
         monkeypatch.chdir(given)
-        assert refused(["docker", "cp", "mine:/x", "in"], allow=[given]) is None
+        assert refused(["docker", "cp", "mine:/x", "in"], allow=[given]) == "value"
+        assert refused(["docker", "cp", "mine:/x", f"{given}/in"], allow=[given]) is None
         assert tools.calls()[-1][-2:] == ["mine:/x", os.path.realpath(given / "in")]
         # the root of this computer, with or without the dot that copies what a folder holds, is in no allowed folder
         assert refused(["docker", "cp", "mine:/x", "/."], allow=[given]) == "mount"

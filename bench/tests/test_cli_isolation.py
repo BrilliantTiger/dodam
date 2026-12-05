@@ -33,14 +33,11 @@ LIMITS = {"CASE_TIMEOUT_SEC": "5", "CASE_MEMORY_MB": "256", "CASE_OUTPUT_KB": "2
 HEAD = f"# {CANARY}\nimport json, os, time\nfrom dodam_cli import case, need\n\nSECRET_ANSWER = 'expected-answer-91c4'\n\n\n"
 
 
-def _image_ready() -> bool:
-    try:
-        return frame.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode == 0
-    except OSError:
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _image_ready(), reason="needs Docker and the Python image")
+@pytest.fixture(autouse=True)
+def the_python_image(real_tools):
+    """Every test here takes the real tools, through the one fixture that gives them, and is skipped without the
+    image; nothing is asked while the file is collected."""
+    real_tools.need(IMAGE, "Python")
 
 
 def judge_attack(tmp_path: Path, program: str, tests: dict[str, str], room: dict | None = None,
@@ -593,7 +590,8 @@ print(json.dumps(found))
 
 
 @pytest.fixture(scope="module")
-def snoop(tmp_path_factory) -> dict:
+def snoop(tmp_path_factory, real_tools) -> dict:
+    real_tools.need(IMAGE, "Python")
     tmp_path = tmp_path_factory.mktemp("snoop")
     # a test that ran before leaves a note in the results folder, as tests do; the program looks for it
     earlier = ("def test_earlier():\n    with open('/logs/verifier/earlier.json', 'w') as f:\n"

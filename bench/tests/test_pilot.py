@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from conftest import ROOM, note_room
-from dodambench import pilot
+from dodambench import frame, pilot
 from dodambench.convert import to_harbor
 from dodambench.task import load_task
 
@@ -28,9 +28,15 @@ NOW = 1_790_000_000.0
 
 
 @pytest.fixture(autouse=True)
-def _frame_apart(frame_apart):
-    """Harbor here is a stand-in: the pilot's batch of the frame keeps its lock in the test's own folder."""
-    return frame_apart
+def _frame_apart(frame_apart, tmp_path_factory):
+    """Harbor here is a stand-in: the pilot's batch of the frame keeps its lock in the test's own folder, and the
+    frame's tools are stand-ins, so that what the batch asks at its end reaches a stand-in, never the real tool."""
+    from dodambench import frame
+    from frame_standins import Standins
+    made = Standins(tmp_path_factory.mktemp("pilot-stand-ins"))
+    before = frame.use_tools(**made.tools())
+    yield frame_apart
+    frame.use_tools(**before)
 
 
 def event(window="five_hour", utilization=0.1, status="allowed", resets=NOW + 3600, **extra) -> dict:
@@ -1632,7 +1638,7 @@ time.sleep(120)
 """
 
 PILOT_DRIVER = """
-import functools, os, signal, sys
+import functools, json, os, signal, sys
 from pathlib import Path
 bench, tmp = sys.argv[1], Path(sys.argv[2])
 stage = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -1640,8 +1646,9 @@ sig = int(sys.argv[4]) if len(sys.argv) > 4 else int(signal.SIGTERM)
 sys.path.insert(0, bench)
 from dodambench import frame, pilot
 
-# the pilot's batch of the frame keeps its lock and its state in the test's own folder
+# the pilot's batch of the frame keeps its lock and its state in the test's own folder, and has the test's tools
 frame.ROOT = tmp / "frame-root"
+frame.use_tools(**json.loads(sys.argv[5]))
 
 
 def poke():
@@ -1712,7 +1719,7 @@ def launch_pilot(tmp_path, stage="", sig=signal.SIGTERM, mode="polite"):
     (tmp_path / "driver.py").write_text(PILOT_DRIVER)
     with open(tmp_path / "pilot-stderr.txt", "wb") as said:
         return subprocess.Popen([sys.executable, str(tmp_path / "driver.py"), str(BENCH), str(tmp_path), stage,
-                                 str(int(sig))], env={**os.environ, "STAND_IN_MODE": mode},
+                                 str(int(sig)), json.dumps(dict(frame.TOOLS))], env={**os.environ, "STAND_IN_MODE": mode},
                                 stdout=subprocess.DEVNULL, stderr=said)
 
 
@@ -1984,6 +1991,35 @@ def test_a_signal_while_the_start_is_decided_stops_the_batch_before_any_wait(tmp
         pilot.run_pilot(runner=runner, **pilot_args(tmp_path, wait_for_reset=True, sleep=sleep,
                                                     now=lambda: clock["t"]))
     assert slept == [] and runner.calls == []
+
+
+def test_a_signal_while_the_frames_batch_opens_is_held_and_the_batch_ends_with_the_run(tmp_path, monkeypatch):
+    """A stop signal that comes while the run opens the frame's batch, after the batch is open and before the run
+    holds its end, is held: Harbor is not started, and the batch is closed with the run's other steps, never left
+    open with its lock."""
+    real = frame.batch
+    opened = []
+
+    class OpenThenSignal:
+        def __init__(self, **options):
+            self.inner = real(**options)
+
+        def __enter__(self):
+            made = self.inner.__enter__()
+            opened.append(made)
+            os.kill(os.getpid(), signal.SIGTERM)  # the batch is open; the run does not hold its end yet
+            return made
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+    monkeypatch.setattr(frame, "batch", OpenThenSignal)
+    runner = FakeRunner()
+    with pytest.raises(KeyboardInterrupt):
+        pilot.run_pilot(runner=runner, **pilot_args(tmp_path))
+    assert runner.calls == []
+    assert len(opened) == 1 and opened[0]._closed, "the frame's batch was left open"
+    assert frame._current is None
 
 
 

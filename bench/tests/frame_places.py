@@ -3,6 +3,12 @@ function, class or top of a tracked Python, shell or workflow file in which such
 is there. A new place fails the lock until it is entered here with its reason."""
 
 PLACES: dict[tuple[str, str], str] = {
+    ('bench/tests/conftest.py', '<top>'):
+        "names the tools that every test is refused, for the stand-ins that refuse them; starts nothing",
+    ('bench/tests/conftest.py', 'need'):
+        "asks through the frame's run whether an image is there, for a test that took the real tools",
+    ('bench/tests/conftest.py', 'real_tools'):
+        "the one fixture that gives a test the real tools: it asks through the frame's run whether the daemon answers",
     ('bench/tests/frame_places.py', '<top>'):
         'this list itself, whose reasons name the container tool',
     ('.github/workflows/ci.yml', '<file>'):
@@ -69,8 +75,6 @@ PLACES: dict[tuple[str, str], str] = {
         "compares the converter's and the vetting tool's commands word for word; starts nothing",
     ('bench/tests/test_cli_convert.py', 'test_hidden_tests_and_the_case_runner_go_to_the_verifier_only'):
         "compares the converter's and the vetting tool's commands word for word; starts nothing",
-    ('bench/tests/test_cli_isolation.py', '_image_ready'):
-        "asks through the frame's run whether the image is there",
     ('bench/tests/test_cli_isolation.py', 'in_the_image'):
         "every container command of the judge's container tests goes through the frame's run or popen",
     ('bench/tests/test_cli_isolation.py', 'reader_command'):
@@ -81,8 +85,6 @@ PLACES: dict[tuple[str, str], str] = {
         "its volume and container go through the frame's run",
     ('bench/tests/test_cli_judge.py', 'test_the_tests_helper_is_given_the_judged_containers_folder_and_nothing_else_of_the_machine'):
         "compares the helper's command word for word; starts nothing",
-    ('bench/tests/test_cli_runtimes.py', '_image_ready'):
-        "asks through the frame's run whether the image is there",
     ('bench/tests/test_cli_runtimes.py', 'test_no_helper_may_be_named_like_a_module_of_the_judges_python'):
         "its container goes through the frame's run",
     ('bench/tests/test_frame.py', '<top>'):
@@ -213,8 +215,6 @@ PLACES: dict[tuple[str, str], str] = {
         "holds the whole text of the parts job, whose step builds the image and runs the check under the frame's refusing command; starts nothing",
     ('bench/tests/test_protection_parts.py', 'test_the_parts_job_runs_every_part_once_and_each_leg_passes_its_own_part'):
         "reads the parts job's step that builds the image; starts nothing",
-    ('bench/tests/test_vet.py', '_image_ready'):
-        'a stand-in container tool given to the frame, and commands compared word for word; starts nothing real',
     ('bench/tests/test_vet.py', 'fake_docker'):
         'a stand-in container tool given to the frame, and commands compared word for word; starts nothing real',
     ('bench/tests/test_vet.py', 'run'):
@@ -301,4 +301,44 @@ PLACES: dict[tuple[str, str], str] = {
         "the tests of the frame's table, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_table.py', 'test_each_refusal_of_a_folder_of_the_container_machine_says_its_own_words'):
         "the tests of the frame's table, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_daemon.py', 'as_the_home_would_have_it'):
+        "the tests that the tool reads none of the account's own settings: the real tool, through the one fixture that gives it, with a home folder of the test's own",
+    ('bench/tests/test_frame_daemon.py', 'asked_of_the_frame'):
+        "the tests that the tool reads none of the account's own settings: the real tool, through the one fixture that gives it, with a home folder of the test's own",
+    ('bench/tests/test_frame_daemon.py', 'test_a_context_in_the_home_folder_that_names_another_daemon_does_not_move_the_frames_calls'):
+        "the tests that the tool reads none of the account's own settings: the real tool, through the one fixture that gives it, with a home folder of the test's own",
+    ('bench/tests/test_frame_daemon.py', 'test_a_plug_in_put_in_the_home_folder_is_not_run_by_the_frames_calls'):
+        "the tests that the tool reads none of the account's own settings: the real tool, through the one fixture that gives it, with a home folder of the test's own",
+    ('bench/tests/test_frame_reach.py', '<top>'):
+        "the test of where tests reach the tools: its plug-in and its guarded test put refusing stand-ins in the frame's place and ask them",
+    ('bench/tests/test_frame_reach.py', '_refused'):
+        "reads, in the output of the suite run over test files made for the test, that the guard named the container tool's call; starts nothing",
+    ('bench/tests/test_frame_reach.py', 'test_a_test_that_took_the_real_tools_and_gives_the_frame_a_stand_in_of_its_own_fails'):
+        "reads, in the output of the suite run over a test file made for the test, that the guard named the container tool the test's fixture gave the frame; starts nothing",
+    ('bench/tests/test_frame_reach.py', 'test_a_stand_in_of_a_fixture_of_the_file_still_standing_when_a_later_test_takes_the_real_tools_fails_that_test'):
+        "reads, in the output of the suite run over a test file made for the test, that the guard named the container tool a fixture of the file gave the frame; starts nothing",
+    ('bench/tests/test_frame_reach.py', 'test_a_test_that_takes_a_fixture_of_the_file_giving_its_own_tool_and_the_real_tools_fails_and_is_not_skipped'):
+        "reads, in the output of the suite run over a test file made for the test, that the guard named the container tool a fixture of the file gave the frame; starts nothing",
+    ('bench/tests/test_frame_reach.py', 'test_the_suite_fails_a_test_that_reaches_a_refused_tool_and_names_the_tool'):
+        "the test of where tests reach the tools: its plug-in and its guarded test put refusing stand-ins in the frame's place and ask them",
+    ('bench/tests/test_frame_slots.py', '__init__'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'container'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'counted_keywords'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'passes'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_a_caller_gives_the_start_of_the_tool_only_the_keywords_that_the_repositorys_callers_give'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_every_case_made_from_the_row_is_written_as_judged_and_reads_back_the_same'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_the_source_of_a_volume_is_one_of_three_kinds_by_one_rule'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_the_tool_reads_its_settings_from_a_folder_of_the_frames_own_and_talks_to_a_fixed_daemon'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'test_the_tool_starts_in_the_root_folder_whatever_folder_the_caller_is_in'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_slots.py', 'volume'):
+        "the tests of the frame's table made from its rows, whose commands reach a stand-in through the frame",
 }
