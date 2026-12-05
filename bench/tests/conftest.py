@@ -379,6 +379,14 @@ def tools_refused(request):
         pytest.fail(f"{nodeid} {GUARD_SAYS}: " + "; ".join(calls[:20]), pytrace=False)
 
 
+def daemon_answers(answered) -> bool:
+    """The container tool's daemon answered the question of its memory. With its daemon stopped the tool still ends
+    with 0 and prints 0 (measured on the runner), so only a memory above nothing is an answer; what the tool says on
+    its error output decides nothing, so that a warning beside a daemon that answers skips no test."""
+    said = (answered.stdout or "").strip() if answered is not None else ""
+    return answered is not None and answered.returncode == 0 and said.isdigit() and int(said) > 0
+
+
 class RealTools:
     """What a test that took the real tools may ask: that an image is there, or else to be skipped."""
 
@@ -419,7 +427,7 @@ def real_tools():
                                  timeout=60)
         except (OSError, subprocess.SubprocessError, frame.FrameRefused):
             answered = None
-        if answered is None or answered.returncode != 0 or not answered.stdout.strip().isdigit():
+        if not daemon_answers(answered):
             pytest.skip("needs Docker and its daemon")
     yield RealTools(frame)
     with the_real_tools():

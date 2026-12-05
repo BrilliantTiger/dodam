@@ -392,3 +392,23 @@ def test_a_test_that_takes_a_fixture_of_the_file_giving_its_own_tool_and_the_rea
     assert not re.search(r"^SKIPPED .*test_takes_both", said, re.M), said[-4000:]
     assert re.search(r"^(ERROR|FAILED) test_both.py::test_takes_both\b.*a stand-in of its own.*docker", said,
                      re.M), said[-4000:]
+
+
+# What the container tool (28.0.4) answered on the runner to the fixture's question of its memory, in the side job of
+# run 47463064874: with its daemon stopped it ends with 0 and prints 0, and says on its error output that it cannot
+# connect; with its daemon answering it prints the memory.
+STOPPED = subprocess.CompletedProcess([], 0, "0\n", "Cannot connect to the Docker daemon at "
+                                      "unix:///var/run/docker.sock. Is the docker daemon running?\n")
+ANSWERING = subprocess.CompletedProcess([], 0, "16464269312\n", "")
+
+
+def test_the_fixture_of_the_real_tools_takes_the_daemon_as_answering_only_with_a_memory_above_nothing():
+    """Where the daemon does not answer, the tool still ends with 0 and prints 0: the fixture of the real tools must
+    skip there, not take that for an answer. A line on the error output beside a daemon that answers does not make
+    it silent."""
+    import conftest
+    assert conftest.daemon_answers(ANSWERING)
+    assert not conftest.daemon_answers(STOPPED)
+    assert not conftest.daemon_answers(None)
+    assert not conftest.daemon_answers(subprocess.CompletedProcess([], 1, "", "no daemon\n"))
+    assert conftest.daemon_answers(subprocess.CompletedProcess([], 0, "16464269312\n", "WARNING: a warning\n"))
