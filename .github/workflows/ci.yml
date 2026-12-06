@@ -1,5 +1,6 @@
-# On this side branch only, never merged: the breaking rule's own functions on every row of the functions the last
-# commit touched, in nine parts, and a job that breaks the frame's own locks one at a time, at the pull request's head.
+# On this side branch only, never merged: the run by machine that breaks the frame one place at a time, by the rule
+# written in bench/experiments/frame_breaks.py, and runs the tests that stand for each file. Nine jobs, one part each, so that with the
+# commit check a push here starts ten jobs at most (on this branch the site check does not run).
 name: ci
 
 on:
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   breaks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -30,10 +31,26 @@ jobs:
       # head this branch was made from.
       - name: Put the pull request's workflow in place
         run: |
-          git show '0669727f479ce851cd812779ed1588d06c946017':.github/workflows/ci.yml > .github/workflows/ci.yml
+          git show 0669727:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+      # The premise of one row's reading: what this interpreter gives for a glob of a place that is not a folder.
+      - name: What a glob gives where there is no folder
+        run: |
+          python - <<'EOF'
+          import pathlib, sys, tempfile
+          where = pathlib.Path(tempfile.mkdtemp())
+          (where / "a file").write_text("x")
+          (where / "a link to nothing").symlink_to(where / "nowhere")
+          print(sys.version)
+          for name in ("missing", "a file", "a link to nothing"):
+              place = where / name
+              try:
+                  print(name, "is_dir:", place.is_dir(), "glob:", [p.name for p in sorted(place.glob("*"))])
+              except Exception as err:
+                  print(name, "is_dir:", place.is_dir(), "glob raised:", type(err).__name__, err)
+          EOF
       - name: Install the judge's pinned packages
         working-directory: bench
         run: |
@@ -47,31 +64,8 @@ jobs:
       - name: List the breaks
         working-directory: bench
         run: python experiments/frame_breaks.py --list > /dev/null
-      - name: Break the rows named in the side script, one at a time
+      - name: Break one part, one place at a time
         working-directory: bench
         env:
           PYTHONUNBUFFERED: "1"
-        run: python experiments/rows_alone.py --part ${{ matrix.part }}
-  locks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Put the pull request's workflow in place
-        run: |
-          git show '0669727f479ce851cd812779ed1588d06c946017':.github/workflows/ci.yml > .github/workflows/ci.yml
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Install the judge's pinned packages
-        working-directory: bench
-        run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Break the frame's own locks, one at a time, and run the named test
-        working-directory: bench
-        env:
-          PYTHONUNBUFFERED: "1"
-        run: python experiments/lock_step.py
+        run: python experiments/frame_breaks.py --part ${{ matrix.part }}
