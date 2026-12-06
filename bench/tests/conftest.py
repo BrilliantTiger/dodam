@@ -441,6 +441,28 @@ def pilot_guard_folder(tmp_path: Path, monkeypatch) -> Path:
     return tmp_path
 
 
+# The files of the frame's own tests: the rule that breaks the frame runs these for every row of the frame.
+FRAME_TESTS = frozenset({"test_frame.py", "test_frame_daemon.py", "test_frame_kinds.py", "test_frame_lines.py",
+                         "test_frame_reach.py", "test_frame_slots.py", "test_frame_table.py"})
+
+
+@pytest.fixture(autouse=True)
+def frame_working_folder(request, tmp_path_factory):
+    """A test of the frame runs in an empty working folder of its own, made in the temporary area apart from the
+    test's tmp_path: a removal that reaches the working folder empties only that folder, never the checkout the tests
+    run from, and only a test that puts something there on purpose sees it. The earlier working folder comes back
+    after the test."""
+    if request.node.path.name not in FRAME_TESTS:
+        yield
+        return
+    earlier = os.getcwd()
+    os.chdir(tmp_path_factory.mktemp("working-folder"))
+    try:
+        yield
+    finally:
+        os.chdir(earlier)
+
+
 @pytest.fixture
 def frame_apart(tmp_path: Path, monkeypatch) -> Path:
     """For a test whose container command is a stand-in: the frame keeps its lock and its state in the test's

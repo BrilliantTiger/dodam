@@ -2530,6 +2530,16 @@ def test_while_another_holds_the_record_past_its_bound_a_start_is_refused_and_a_
     record was not written and goes on: its programs are asked to end and its containers collected."""
     monkeypatch.chdir(tmp_path)  # the command on the path starts the tool in the root folder
     monkeypatch.setitem(frame.SETTINGS, "record_lock_seconds", 0.2)
+    # The bound is read on a clock of the test's own that only the frame's pauses move: three changes meet the held
+    # lock, each pausing at most 21 times of 0.01 seconds before its bound, and a wait past that fails here.
+    clock, pauses = [0.0], []
+
+    def pause(seconds):
+        pauses.append(seconds)
+        assert len(pauses) <= 100, "a change of the record waited past the bound of its lock"
+        clock[0] += seconds
+    monkeypatch.setattr(frame, "_clock", lambda: clock[0])
+    monkeypatch.setattr(frame, "_pause", pause)
     execs = []
     monkeypatch.setattr(frame.os, "execve", lambda program, args, env: execs.append(args[1:]))
     stops = []
@@ -2732,3 +2742,36 @@ def test_an_opening_refused_before_its_folder_is_named_removes_nothing(tools, tm
     with pytest.raises(frame.FrameRefused):
         frame.Batch().open()
     assert sorted(p.name for p in here.iterdir()) == ["kept"]
+
+
+def test_a_group_noted_by_a_batch_whose_folder_is_gone_is_given_no_start(tools):
+    """A batch whose folder is gone has no record: the group it is asked to note is not noted, and no start of it is
+    given back, so that whoever started the program knows that no stop of the batch can reach it."""
+    leader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    held = frame.Batch().open()
+    try:
+        shutil.rmtree(held.folder)
+        assert frame.started_at(leader.pid) is not None
+        assert held.record_group(leader.pid) is None
+    finally:
+        held.close()
+        leader.kill()
+        leader.wait()
+
+
+def test_a_group_taken_out_of_the_record_leaves_every_other_key_as_it_was(tools):
+    """Taking the program's group out of the record takes its two keys and nothing else: what the batch noted, such as
+    a container made by another way, stays for its close."""
+    leader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        with frame.Batch() as held:
+            held.made()
+            assert held.record_group(leader.pid) is not None
+            before = frame._read_state(held.folder)
+            held.forget_group()
+            after = frame._read_state(held.folder)
+    finally:
+        leader.kill()
+        leader.wait()
+    assert {"made", "pgid", "child_started"} <= set(before) and before["made"] is True
+    assert after == {key: value for key, value in before.items() if key not in ("pgid", "child_started")}
