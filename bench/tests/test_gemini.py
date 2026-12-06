@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import importlib.util
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import types
 from pathlib import Path
 
 import pytest
@@ -2919,6 +2921,98 @@ def test_the_frames_record_of_an_attack_run_names_agys_group(world: World):
     seen = record.get("frame_group")
     assert isinstance(seen, dict) and seen["recorded"] is not None, f"the frame's record names no group: {seen}"
     assert seen["recorded"] == seen["own"], seen
+
+
+def _job_in_process(monkeypatch):
+    spec = importlib.util.spec_from_file_location("job_in_process", JOB)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # its data classes look their module up by name
+    spec.loader.exec_module(module)
+    real_frame = module.container_frame
+
+    def container_frame():  # the frame as the job loads it, its batch not refused for this computer's free disk
+        loaded = real_frame()
+        loaded.free_disk = lambda path: 100 * 2**30
+        return loaded
+    monkeypatch.setattr(module, "container_frame", container_frame)
+    return module
+
+
+def _sends(monkeypatch) -> list[tuple[int, int]]:
+    sent: list[tuple[int, int]] = []
+    real = os.killpg
+
+    def killpg(pgid, sig):
+        if sig:
+            sent.append((pgid, sig))
+        return real(pgid, sig)
+    monkeypatch.setattr(os, "killpg", killpg)
+    return sent
+
+
+@pytest.mark.parametrize("case", ["confirmed", "reaped", "another program's"])
+def test_a_line_crossed_in_an_attack_run_asks_agy_to_end_only_while_its_leader_is_confirmed(tmp_path, monkeypatch, case):
+    """Past a line of the frame, agy's group is asked to end through the frame's one sending function, by the
+    batch's record: only while agy holds its number and started when the record says. A tool already reaped, or a
+    number that is now another program's, gets nothing."""
+    job = _job_in_process(monkeypatch)
+    settings = types.SimpleNamespace(frame_root=str(tmp_path / "frame"), frame_tools={})
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    tool = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        with job.attack_batch("attack", {}, repo, settings):
+            [held] = job._BATCH
+            held.record_group(tool.pid)
+            if case == "reaped":
+                tool.kill()
+                tool.wait(30)
+            elif case == "another program's":
+                state = json.loads((held.folder / "state.json").read_text(encoding="utf-8"))
+                state["child_started"] = "Thu Jan  1 00:00:00 1970"
+                (held.folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
+            with monkeypatch.context() as spying:
+                sent = _sends(spying)
+                held.on_stop("pressure")
+    finally:
+        if tool.poll() is None:
+            tool.kill()
+        tool.wait(30)
+    assert sent == ([(tool.pid, signal.SIGTERM)] if case == "confirmed" else []), sent
+    if case == "confirmed":
+        assert tool.returncode == -signal.SIGTERM
+
+
+def test_a_stop_that_came_before_agys_group_was_recorded_ends_agy_once_it_is(tmp_path, monkeypatch):
+    """A line crossed between agy's start and the record of its group found no record to send by. Once the record
+    is written, a batch that has stopped asks agy to end, by the frame's one sending function."""
+    job = _job_in_process(monkeypatch)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    agy = bin_dir / "agy"
+    agy.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(20)\n", encoding="utf-8")  # past it, the test fails
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(job, "inside_agent_reasons", lambda: [])
+    settings = types.SimpleNamespace(frame_root=str(tmp_path / "frame"), frame_tools={}, job_seconds=600,
+                                     sandbox={"attack": False}, model="a-model", max_answer_bytes=1000)
+    repo, answer = tmp_path / "repo", tmp_path / "answer"
+    repo.mkdir()
+    answer.mkdir()
+    lock = os.open(tmp_path / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    recorded = []
+    try:
+        with job.attack_batch("attack", {}, repo, settings):
+            [held] = job._BATCH
+            real_record = held.record_group
+            held.record_group = lambda pid: (recorded.append(pid), real_record(pid))[1]
+            sent = _sends(monkeypatch)
+            run = job.run_agy(settings, "attack", "a prompt", repo, dict(os.environ), answer, lock,
+                              on_start=lambda: setattr(held, "stopped", "pressure"), on_minute=lambda minutes: None)
+    finally:
+        os.close(lock)
+    assert len(recorded) == 1 and sent[:1] == [(recorded[0], signal.SIGTERM)], (recorded, sent)
+    assert run.exit_code == -signal.SIGTERM and not run.timed_out
 
 
 def test_each_attack_run_has_a_label_of_its_own(world: World):
