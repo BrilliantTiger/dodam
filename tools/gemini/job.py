@@ -911,7 +911,9 @@ def close_terminal() -> None:
 
 
 def install_signal_handlers() -> None:
-    """When the terminal closes (or on Ctrl-C or a stop), agy and everything it started stop as well."""
+    """When the terminal closes (or on Ctrl-C or a stop), agy and everything it started stop as well. The system reaps
+    none of the job's programs by itself, so each gives back the code it ended with, agy's among them."""
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, _on_signal)
 
@@ -967,15 +969,21 @@ def run_agy(
             start_new_session=True, close_fds=True, pass_fds=(lock,),
         )
         _RUNNING[proc.pid] = proc
-        for held in _BATCH:
-            if hasattr(held, "record_group"):  # a batch of the job's own; a run the job is inside keeps its own record
-                held.record_group(proc.pid)
-                if held.stopped:  # a stop that came before the record found none: agy is asked to end now
-                    held.signal_recorded(signal.SIGTERM)
-        timed_out = False
-        began = time.monotonic()
-        told = 0
         try:
+            for held in _BATCH:
+                if not hasattr(held, "record_group"):  # a run the job is inside keeps its own record
+                    continue
+                if held.record_group(proc.pid) is None:
+                    # The record names no confirmed start of agy, so a stop could not reach it: it ends now, as at its
+                    # time's end, while this process still holds it.
+                    say("the frame's record names no start of agy, so a stop could not reach it: agy is ended")
+                    _stop_group(proc, wait_first=5)
+                    raise JobError("container_frame", ["container_frame", "record"])
+                if held.stopping:  # a stop that came before the record found none: agy is asked to end now
+                    held.signal_recorded(signal.SIGTERM)
+            timed_out = False
+            began = time.monotonic()
+            told = 0
             while True:
                 run_for = time.monotonic() - began
                 if run_for >= settings.job_seconds:
@@ -1041,8 +1049,9 @@ def attack_batch(kind: str, env: dict[str, str], repo: Path, settings: Settings)
     """For an attack run, a batch of the frame around agy, and agy's environment with the frame's container command
     first on its path: every container the run starts carries the batch's mark, the batch's lock and readings hold,
     and the batch removes its containers by their ids at its end. The checkout is named to the batch as a work tree,
-    so that the run may mount and copy what it checks; past a line of the frame, agy's whole group is ended. Other
-    kinds start no container and get none."""
+    so that the run may mount and copy what it checks; past a line of the frame, agy's group is asked to end, by the
+    frame's one sending function and only while its leader is confirmed. Other kinds start no container and get
+    none."""
     if kind != "attack":
         yield env
         return
