@@ -1,0 +1,69 @@
+# On this side branch only, never merged: the breaking rule's own functions on every row of the lines the pull request's
+# last code commit changed and of three named lines, in five parts, and a job that empties the frame's own locks one at
+# a time. The pull request's own workflow runs beside it, unchanged.
+name: side-rows
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: side-rows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  breaks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/5", "2/5", "3/5", "4/5", "5/5"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Install the pinned Harbor and apply Dodam's patch
+        working-directory: bench
+        run: |
+          python -m venv .harbor-venv
+          .harbor-venv/bin/python -m pip install --quiet --require-hashes --only-binary=:all: -r harbor/requirements.txt
+          python -m dodambench.harbor_patch apply
+      - name: List the breaks
+        working-directory: bench
+        run: python experiments/frame_breaks.py --list > /dev/null
+      - name: Break the rows named in the side script, one at a time
+        working-directory: bench
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python experiments/rows_alone.py --part ${{ matrix.part }}
+  locks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the judge's pinned packages
+        working-directory: bench
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
+      - name: Empty the frame's own locks, one at a time, and run the named tests
+        working-directory: bench
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python experiments/lock_step.py
