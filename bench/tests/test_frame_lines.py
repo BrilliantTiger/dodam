@@ -764,6 +764,25 @@ def test_the_allowed_folders_are_judged_once_for_a_command_and_on_every_command_
     assert refused(["docker", "info", "--format", "{{.MemTotal}}"], allow=["/"]) == "mount"
 
 
+def test_a_command_that_names_no_folder_does_not_read_the_allowed_folders(tools, monkeypatch):
+    """The folders a command may name are read once a command names a folder of this computer, and not for a command
+    that names none: the batch's own temporary folder, that of the frame run this process is inside, and the folders
+    the frame may be given are read only then."""
+    with frame.Batch() as held:
+        assert held.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True).returncode == 0
+        made_here = held.tmp / "case"
+        made_here.mkdir()
+        read = []
+        real = frame._outer_temporary
+        monkeypatch.setattr(frame, "_outer_temporary", lambda: (read.append("read"), real())[1])
+        for words in (["docker", "info", "--format", "{{.MemTotal}}"], ["docker", "image", "inspect", IMAGE],
+                      ["docker", "create", "--name", "other", IMAGE], ["docker", "start", "mine"]):
+            held.checked(frame.read_command(words))
+        assert read == [], "a command that names no folder read the allowed folders"
+        held.checked(frame.read_command(["docker", "cp", f"{made_here}/.", "mine:/t"]), allow=[made_here])
+        assert read == ["read"], "a command that names a folder did not read the allowed folders once"
+
+
 def test_a_folder_in_the_batchs_own_temporary_folder_is_its_own_whatever_its_path_names(tools, tmp_path, monkeypatch):
     monkeypatch.setattr(frame, "ROOT", tmp_path / "dodam-frame-x")
     with frame.Batch() as held:
