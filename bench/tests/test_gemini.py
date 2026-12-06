@@ -27,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import types
@@ -2983,9 +2984,104 @@ def test_a_line_crossed_in_an_attack_run_asks_agy_to_end_only_while_its_leader_i
         assert tool.returncode == -signal.SIGTERM
 
 
+def _stop_held_in_its_collect(monkeypatch, held, release, stoppers) -> None:
+    """A stop of the batch from another thread, as its reading would make it, held inside its collect until release:
+    it has been asked, and is not yet done."""
+    module = type(held).stop.__globals__  # the frame as the job loaded it
+    real_collect, in_collect = module["collect"], threading.Event()
+
+    def collect(folder, run_id):
+        if threading.current_thread().name == "a-stop":
+            in_collect.set()
+            release.wait(60)
+            return True
+        return real_collect(folder, run_id)
+    monkeypatch.setitem(module, "collect", collect)
+    stopper = threading.Thread(target=held.stop, args=("pressure",), name="a-stop", daemon=True)
+    stoppers.append(stopper)
+    stopper.start()
+    assert in_collect.wait(30), "the stop did not reach its collect"
+
+
+def _agy_and_settings(tmp_path, monkeypatch, job, mark):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    agy = bin_dir / "agy"
+    # the mark is written only by an agy that was not ended
+    agy.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(20)\nopen({str(mark)!r}, 'w').write('1')\n",
+                   encoding="utf-8")
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(job, "inside_agent_reasons", lambda: [])
+    settings = types.SimpleNamespace(frame_root=str(tmp_path / "frame"), frame_tools={}, job_seconds=600,
+                                     sandbox={"attack": False}, model="a-model", max_answer_bytes=1000)
+    repo, answer = tmp_path / "repo", tmp_path / "answer"
+    repo.mkdir()
+    answer.mkdir()
+    return settings, repo, answer
+
+
+@pytest.mark.parametrize("case", ["the write fails", "the start cannot be read", "the batch's folder is gone"])
+def test_agy_is_ended_at_once_where_the_frames_record_names_no_start_of_it(tmp_path, monkeypatch, case):
+    """In an attack run a stop reaches agy only through the batch's record. Where that record names no start of agy
+    (its write failed, agy's start could not be read, or the batch's folder is gone), no stop could reach it: the job
+    ends agy at once, while it still holds it, and the run ends as the frame refusing, with nothing of agy left among
+    the job's programs."""
+    job = _job_in_process(monkeypatch)
+    mark = tmp_path / "agy-ran-to-its-end"
+    settings, repo, answer = _agy_and_settings(tmp_path, monkeypatch, job, mark)
+    lock = os.open(tmp_path / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        with job.attack_batch("attack", {}, repo, settings):
+            [held] = job._BATCH
+            module = type(held).stop.__globals__  # the frame as the job loaded it
+            if case == "the write fails":
+                real_write = module["_write_state"]
+
+                def write(folder, state):
+                    if "pgid" in state:
+                        raise OSError(28, "No space left on device")
+                    real_write(folder, state)
+                monkeypatch.setitem(module, "_write_state", write)
+            elif case == "the start cannot be read":
+                real_started_at = module["started_at"]
+                monkeypatch.setitem(module, "started_at", lambda pid: real_started_at(pid) if pid == os.getpid() else None)
+            else:
+                shutil.rmtree(held.folder)
+            sent = _sends(monkeypatch)
+            with pytest.raises(job.JobError) as failed:
+                job.run_agy(settings, "attack", "a prompt", repo, dict(os.environ), answer, lock,
+                            on_start=lambda: None, on_minute=lambda minutes: None)
+        assert failed.value.reasons == ["container_frame", "record"]
+        assert sent[:1] and sent[0][1] == signal.SIGTERM, sent
+        assert not mark.exists()
+        assert job._RUNNING == {}
+    finally:
+        for proc in list(job._RUNNING.values()):
+            proc.kill()
+            proc.wait()
+        job._RUNNING.clear()
+        os.close(lock)
+
+
+def test_the_job_reads_the_code_each_program_ended_with_even_when_it_was_started_ignoring_their_ends(monkeypatch):
+    """A process that ignores SIGCHLD hands that down, and then the system reaps its programs by itself, so a program
+    that failed reads as one that ended well: agy's code among them. The job's signals set it to its default."""
+    job = _job_in_process(monkeypatch)
+    kept = {sig: signal.getsignal(sig) for sig in (signal.SIGCHLD, signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        job.install_signal_handlers()
+        assert subprocess.run([sys.executable, "-c", "raise SystemExit(3)"]).returncode == 3
+    finally:
+        for sig, handler in kept.items():
+            signal.signal(sig, handler)
+
+
 def test_a_stop_that_came_before_agys_group_was_recorded_ends_agy_once_it_is(tmp_path, monkeypatch):
     """A line crossed between agy's start and the record of its group found no record to send by. Once the record
-    is written, a batch that has stopped asks agy to end, by the frame's one sending function."""
+    is written, a batch whose stop was asked, though not yet done, asks agy to end, by the frame's one sending
+    function."""
     job = _job_in_process(monkeypatch)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -3001,6 +3097,7 @@ def test_a_stop_that_came_before_agys_group_was_recorded_ends_agy_once_it_is(tmp
     answer.mkdir()
     lock = os.open(tmp_path / "lock", os.O_RDWR | os.O_CREAT, 0o600)
     recorded = []
+    release, stoppers = threading.Event(), []
     try:
         with job.attack_batch("attack", {}, repo, settings):
             [held] = job._BATCH
@@ -3008,8 +3105,12 @@ def test_a_stop_that_came_before_agys_group_was_recorded_ends_agy_once_it_is(tmp
             held.record_group = lambda pid: (recorded.append(pid), real_record(pid))[1]
             sent = _sends(monkeypatch)
             run = job.run_agy(settings, "attack", "a prompt", repo, dict(os.environ), answer, lock,
-                              on_start=lambda: setattr(held, "stopped", "pressure"), on_minute=lambda minutes: None)
+                              on_start=lambda: _stop_held_in_its_collect(monkeypatch, held, release, stoppers),
+                              on_minute=lambda minutes: None)
     finally:
+        release.set()
+        for stopper in stoppers:
+            stopper.join(30)
         os.close(lock)
     assert len(recorded) == 1 and sent[:1] == [(recorded[0], signal.SIGTERM)], (recorded, sent)
     assert run.exit_code == -signal.SIGTERM and not run.timed_out

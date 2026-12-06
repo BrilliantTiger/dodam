@@ -1080,8 +1080,7 @@ class _Checks:
             raise FrameStopped({"refused": True, "reason": reason, "message": MESSAGES.get(reason, reason)})
 
     def _made(self) -> None:
-        state = _read_state(self.folder)
-        if state is not None and not state.get("made"):  # once "made" is written, a start takes no lock
+        if not (_read_state(self.folder) or {}).get("made"):  # once "made" is written, a start takes no lock
             _change_state(self.folder, lambda now: None if now is None else {**now, "made": True})
 
     def made(self) -> None:
@@ -1349,11 +1348,11 @@ class Batch(_Checks):
         """Note the group of the batch's program and when its leader started; returns that start."""
         started = started_at(pgid)
         try:
-            _change_state(self.folder, lambda now: {**(now or {}), "pgid": pgid, "child_started": started})
+            written = _change_state(self.folder, lambda now: {**(now or {}), "pgid": pgid, "child_started": started})
         except OSError as err:  # whoever started the program still holds it; the record names no start of it
             _say({"record": f"{type(err).__name__}: {err}", "run": self.run_id})
             return None
-        return started
+        return started if written is not None else None  # None: the batch's folder, and its record, are gone
 
     def forget_group(self) -> None:
         """The record no longer names the program's group: the command reaps it next, whether or not that was written."""
