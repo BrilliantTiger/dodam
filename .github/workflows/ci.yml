@@ -1,6 +1,6 @@
-# On this side branch only, never merged: what the runner's Python gives for rglob("*") where there is no folder, and
-# the test that a command naming no folder does not read the allowed folders, on the tree and with line 1094 of the
-# frame made to read them on every command. One job.
+# On this side branch only, never merged: what the runner's Python and system do with an ignored SIGCHLD, with flock
+# between two descriptors of one process, with the hold of changes of a small record under such a lock, and with
+# SA_NOCLDWAIT. One job; nothing of the repository is run.
 name: ci
 
 on:
@@ -16,51 +16,114 @@ concurrency:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: What rglob gives for a file, a path that is not there and a link to nothing
+      - name: Signals, flock and the record's hold on this runner
         run: |
           python - <<'EOF'
-          import os, sys, tempfile
+          import ctypes, json, os, signal, statistics, subprocess, sys, tempfile, threading, time, fcntl
           from pathlib import Path
           print(sys.version)
-          with tempfile.TemporaryDirectory() as where:
-              base = Path(where)
-              (base / "a file").write_text("x")
-              os.symlink(base / "nowhere", base / "a link to nothing")
-              for name in ("a file", "not there", "a link to nothing"):
-                  path = base / name
-                  try:
-                      print(f"{name}: is_dir {path.is_dir()}, rglob('*') {list(path.rglob('*'))!r}")
-                  except Exception as err:
-                      print(f"{name}: is_dir {path.is_dir()}, rglob('*') raised {type(err).__name__}: {err}")
+          print(os.uname())
+
+          CHILD = r'''
+          import signal, subprocess, sys
+          print("after exec:", signal.getsignal(signal.SIGCHLD))
+          p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+          print("inherited, as it is: code given back:", p.wait())
+          signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+          p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+          print("inherited, set to the default before the start: code given back:", p.wait())
+          '''
+
+          print("== 1 and 2: SIGCHLD ignored by the parent, then exec")
+          signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+          out = subprocess.run([sys.executable, "-c", CHILD], stdout=subprocess.PIPE, text=True).stdout
+          print(out, end="")
+          p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+          print("ignored here: code given back:", p.wait())
+          signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+          print("== 2: the default")
+          out = subprocess.run([sys.executable, "-c", CHILD], stdout=subprocess.PIPE, text=True).stdout
+          print(out, end="")
+          p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+          print("default here: code given back:", p.wait())
+
+          print("== 3: flock and two descriptors of one process")
+          where = Path(tempfile.mkdtemp())
+          first = os.open(where / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+          second = os.open(where / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+          fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
+          try:
+              fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+              print("second descriptor, same thread: TAKEN while the first holds")
+          except BlockingIOError as err:
+              print("second descriptor, same thread: refused:", err)
+          said = []
+          def other():
+              try:
+                  fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                  said.append("TAKEN while the first holds")
+              except BlockingIOError as err:
+                  said.append(f"refused: {err}")
+          t = threading.Thread(target=other); t.start(); t.join()
+          print("second descriptor, other thread:", said[0])
+          fcntl.flock(first, fcntl.LOCK_UN)
+          fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+          print("second descriptor after the first let go: taken")
+          fcntl.flock(second, fcntl.LOCK_UN)
+          os.close(first); os.close(second)
+
+          print("== 4: the hold of 1,000 changes of a record of the batch's size")
+          record = {"run": "0123456789abcdef0123456789abcdef", "pid": 123456, "started": "Sun Dec  7 03:00:00 2026",
+                    "worktrees": ["/home/runner/work/dodam/dodam/bench/.dodam-worktrees/a0123456789",
+                                  "/home/runner/work/dodam/dodam/bench/.dodam-worktrees/b0123456789"],
+                    "made": True, "by_other_way": True, "pgid": 234567, "child_started": "Sun Dec  7 03:00:01 2026",
+                    "stopped": "pressure"}
+          print("record bytes:", len(json.dumps(record)))
+          for name, base in (("temporary folder", None), ("home folder", os.path.expanduser("~"))):
+              folder = Path(tempfile.mkdtemp(dir=base))
+              (folder / "state.json").write_text(json.dumps(record), encoding="utf-8")
+              fd = os.open(folder / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+              holds = []
+              for i in range(1000):
+                  fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                  took = time.monotonic_ns()
+                  state = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+                  state["made"] = not state["made"]
+                  part = folder / f"state.json.{os.getpid()}.{threading.get_ident()}.part"
+                  part.write_text(json.dumps(state), encoding="utf-8")
+                  part.replace(folder / "state.json")
+                  holds.append(time.monotonic_ns() - took)
+                  fcntl.flock(fd, fcntl.LOCK_UN)
+              os.close(fd)
+              ms = sorted(h / 1e6 for h in holds)
+              print(f"{name}: median {statistics.median(ms):.3f} ms, "
+                    f"99th {ms[989]:.3f} ms, longest {ms[-1]:.3f} ms, of {len(ms)}")
+
+          print("== 5: SA_NOCLDWAIT with the handler at its default")
+          libc = ctypes.CDLL(None, use_errno=True)
+          class Sigaction(ctypes.Structure):  # glibc's struct sigaction on x86_64
+              _fields_ = [("sa_handler", ctypes.c_void_p), ("sa_mask", ctypes.c_ulong * 16),
+                          ("sa_flags", ctypes.c_int), ("sa_restorer", ctypes.c_void_p)]
+          SA_NOCLDWAIT = 2
+          def flags():
+              old = Sigaction()
+              assert libc.sigaction(signal.SIGCHLD, None, ctypes.byref(old)) == 0, ctypes.get_errno()
+              return old.sa_handler, old.sa_flags
+          act = Sigaction(); act.sa_handler = 0; act.sa_flags = SA_NOCLDWAIT
+          assert libc.sigaction(signal.SIGCHLD, ctypes.byref(act), None) == 0, ctypes.get_errno()
+          handler, f = flags()
+          print("set: handler", handler, "SA_NOCLDWAIT", bool(f & SA_NOCLDWAIT), "getsignal:", signal.getsignal(signal.SIGCHLD))
+          p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+          print("before signal.signal: code given back:", p.wait())
+          signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+          handler, f = flags()
+          print("after signal.signal(SIGCHLD, SIG_DFL): handler", handler, "SA_NOCLDWAIT", bool(f & SA_NOCLDWAIT))
+          p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+          print("after signal.signal: code given back:", p.wait())
+
           EOF
-      - name: Install the judge's pinned packages
-        working-directory: bench
-        run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: The test on the tree, then with line 1094 made true
-        working-directory: bench
-        run: |
-          set +e  # the step's shell stops at the first failure otherwise; both outcomes are read below
-          test=tests/test_frame_lines.py::test_a_command_that_names_no_folder_does_not_read_the_allowed_folders
-          python -m pytest -q -rfEs -p no:cacheprovider "$test"; on_tree=$?
-          python - <<'EOF'
-          from pathlib import Path
-          path = Path("dodambench/frame.py")
-          lines = path.read_text(encoding="utf-8").split("\n")
-          assert lines[1093].strip() == "if allow:", lines[1093]
-          lines[1093] = lines[1093].replace("if allow:", "if True:")
-          path.write_text("\n".join(lines), encoding="utf-8")
-          print("frame.py:1094 is now:", lines[1093].strip())
-          EOF
-          python -m pytest -q -rfEs -p no:cacheprovider "$test"; broken=$?
-          echo "on the tree: pytest ended with $on_tree; with line 1094 made true: pytest ended with $broken"
-          if [ "$on_tree" -eq 0 ] && [ "$broken" -ne 0 ]; then exit 0; fi
-          exit 1
