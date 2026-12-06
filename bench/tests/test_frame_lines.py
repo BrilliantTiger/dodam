@@ -1762,6 +1762,99 @@ def test_a_record_that_cannot_be_read_during_the_command_is_left_and_nothing_is_
     assert told == []
 
 
+def test_the_mark_waits_for_a_stop_between_its_term_and_the_record_of_its_deadline(tools, handlers, tmp_path,
+                                                                                     monkeypatch):
+    """A stop's TERM and the record of the grace's deadline are one step under the command's lock. The stop's thread
+    is held between them (in its reading of the clock) while the program's leader ends of that TERM and a member that
+    ignores it lives on. The command must find the lock held when it comes to mark the program ended; then exactly one
+    TERM goes to the group, and what is left of it is given the deadline the stop wrote. Verdicts by what happened,
+    none by a time."""
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 4)
+    member_ready, leader_ready = tmp_path / "member", tmp_path / "leader"
+    main = threading.main_thread()
+    events: list = []
+    state = {"between": False, "held_once": False, "stopper": None}
+    come = threading.Event()
+    real_rlock = threading.RLock
+
+    class RecordingLock:
+        """The command's lock: asked by the command's own flow while the stop is between its TERM and its deadline,
+        it is first tried without waiting. Held: the stop may go on at once. Free: the stop goes on only when the
+        command's flow lets the lock go again, after it has read the deadline."""
+
+        def __init__(self):
+            self.lock = real_rlock()
+            self.release_lets_go = False
+
+        def acquire(self, blocking=True, timeout=-1):
+            if threading.current_thread() is main and state["between"]:
+                got = self.lock.acquire(blocking=False)
+                events.append("free" if got else "held")
+                if got:
+                    self.release_lets_go = True
+                    return True
+                come.set()
+                return self.lock.acquire()
+            return self.lock.acquire(blocking, timeout)
+
+        def release(self):
+            self.lock.release()
+            if self.release_lets_go and threading.current_thread() is main:
+                self.release_lets_go = False
+                come.set()
+
+        def __enter__(self):
+            return self.acquire()
+
+        def __exit__(self, *exc):
+            self.release()
+
+    def in_wait(seen, when):
+        if when == "before":
+            if state["between"]:
+                events.append("reap while between")
+            come.set()
+
+    def stopper(held):
+        end = time.monotonic() + 30
+        while not leader_ready.exists() and time.monotonic() < end:  # the member ignores TERM from here on
+            time.sleep(0.01)
+        held.on_stop("pressure")
+
+    def on_record(seen, held):
+        state["stopper"] = threading.Thread(target=stopper, args=(held,), daemon=True)
+        state["stopper"].start()
+    seen = _watched_command(monkeypatch, in_wait=in_wait, on_record=on_record)
+    monkeypatch.setattr(frame, "threading", types.SimpleNamespace(**{**vars(frame.threading), "RLock": RecordingLock}))
+    test_clock = frame._clock
+
+    def clock():
+        if threading.current_thread() is state["stopper"] and not state["held_once"]:
+            state["held_once"] = True
+            state["between"] = True
+            events.append("between")
+            if not come.wait(30):
+                events.append("the command came neither to the lock nor to the reap")
+            state["between"] = False
+        return test_clock()
+    monkeypatch.setattr(frame, "_clock", clock)
+    given: list = []
+    real_end_held_group = frame._end_held_group
+    monkeypatch.setattr(frame, "_end_held_group", lambda pgid, deadline: (given.append(deadline),
+                                                                          real_end_held_group(pgid, deadline))[1])
+    code = ("import os, subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', 'import signal, sys, time\\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\nopen(sys.argv[1], \"w\").close()\\ntime.sleep(60)\\n', "
+            "sys.argv[1]])\n"
+            "end = time.monotonic() + 30\nwhile not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+            "    time.sleep(0.01)\n"
+            "open(sys.argv[2], 'w').close()\ntime.sleep(60)\n")
+    assert frame.run_command(_python(code, str(member_ready), str(leader_ready)), []) == 128 + signal.SIGTERM, events
+    state["stopper"].join(30)
+    terms = [sig for sig, _, _ in seen["sent"] if sig == signal.SIGTERM]
+    assert (events, terms, given) == (["between", "held"], [signal.SIGTERM], [4.0]), (events, terms, given)
+
+
 @pytest.mark.parametrize("sender", ["a stop's TERM", "the grace's KILL"])
 def test_no_sender_is_inside_its_send_when_the_program_is_marked_ended_or_reaped(tools, handlers, tmp_path,
                                                                                   monkeypatch, sender):
