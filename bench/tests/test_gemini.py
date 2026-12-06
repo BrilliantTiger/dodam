@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import fcntl
+import importlib.util
 import hashlib
 import json
 import os
@@ -26,8 +27,10 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+import types
 from pathlib import Path
 
 import pytest
@@ -371,6 +374,20 @@ if answer.get("containers"):
         held.append({"id": "%064x" % (0xC0FFEE000 + len(held)), "labels": labels})
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(held, handle)
+if answer.get("frame_group"):
+    # The group the frame's record of this run names, as it stands while the run goes on (waited for a few seconds:
+    # the job writes it once agy has started), and agy's own group.
+    state_path = os.path.join(BASE, "frame-root", "runs", os.environ.get("DODAM_FRAME_RUN", "-"), "state.json")
+    named_group = None
+    for _ in range(100):
+        try:
+            named_group = json.load(open(state_path, encoding="utf-8")).get("pgid")
+        except (OSError, ValueError):
+            named_group = None
+        if named_group is not None:
+            break
+        time.sleep(0.05)
+    record["frame_group"] = {"recorded": named_group, "own": os.getpgid(0)}
 if answer.get("block_record"):
     answers = os.path.join(BASE, "private", "answers")
     for name in os.listdir(answers):
@@ -666,6 +683,9 @@ class World:
         _write_program(self.bin / "agy", AGY_STANDIN)
         _write_program(self.bin / "orca", ORCA_STANDIN)
         _write_program(self.bin / "docker", DOCKER_STANDIN)
+        for name, said in (("sysctl", "print(1)"), ("pgrep", "raise SystemExit(1)"), ("top", "raise SystemExit(1)"),
+                           ("colima", "raise SystemExit(1)")):
+            _write_program(self.bin / f"frame-{name}", f"import sys\n{said}\n")
         (self.root / "runner.py").write_text(RUNNER, encoding="utf-8")
         (self.root / "terminal.py").write_text(TERMINAL, encoding="utf-8")
         self.items: dict[str, dict[str, object]] = {}
@@ -678,13 +698,20 @@ class World:
 
     # settings and stand-in answers
     def write_settings(self, **overrides: object) -> None:
-        self.settings.write_text(settings_text(self.source, **overrides), encoding="utf-8")
+        # the frame of the job's attack batch keeps its state in this world and reads this world's stand-ins: no
+        # test of the job takes the lock of the computer's batches or reads the computer
+        frame = (f'\n[frame]\nroot = "{self.root / "frame-root"}"\n\n[frame.tools]\n'
+                 + "".join(f'{name} = "{self.bin / ("frame-" + name)}"\n' for name in ("sysctl", "pgrep", "top", "colima"))
+                 + f'docker = "{self.bin / "docker"}"\n')
+        self.settings.write_text(settings_text(self.source, **overrides) + frame, encoding="utf-8")
 
     def answer(self, stdout: str, exit_code: int = 0, stderr: str = "", sleep: float = 0, child: bool = False,
-               containers: int = 0, block_record: bool = False, terminal: bool = False) -> None:
+               containers: int = 0, block_record: bool = False, terminal: bool = False,
+               frame_group: bool = False) -> None:
         (self.agy_dir / "answer.json").write_text(
             json.dumps({"stdout": stdout, "exit": exit_code, "stderr": stderr, "sleep": sleep, "child": child,
-                        "containers": containers, "block_record": block_record, "terminal": terminal}),
+                        "containers": containers, "block_record": block_record, "terminal": terminal,
+                        "frame_group": frame_group}),
             encoding="utf-8",
         )
 
@@ -2860,6 +2887,235 @@ def test_the_containers_of_an_attack_run_are_removed_by_its_own_label_only(world
         assert not kept.get("fault"), kept
 
 
+def test_the_jobs_own_removal_reaches_the_container_tool_by_the_frames_fixed_place_and_not_by_the_path(world: World):
+    """The removal after an attack run asks the container tool the frame has for this job: a container command first
+    on the job's path is never run, and the run's containers go all the same."""
+    item = world.pull(7)
+    world.label(item, "attack")
+    world.answer(envelope(answer_text()), containers=2)
+    lie = world.root / "lie"
+    lie.mkdir()
+    ran = world.root / "the-lie-ran"
+    (lie / "docker").write_text(f"#!/bin/sh\ntouch {ran}\nexit 0\n", encoding="utf-8")
+    (lie / "docker").chmod(0o755)
+    env = world.env()
+    env["PATH"] = f"{lie}{os.pathsep}{env['PATH']}"
+    out, _ = world.start(world.job_argv("attack", 7), env)
+    result = result_of(World.wait(out))
+    assert result.get("status") == "posted", result
+    assert not ran.exists(), "the job reached a container tool by its path"
+    [record] = world.agy_runs()
+    label = str(record.get("run_label"))
+    calls = world.docker_calls()
+    assert [call[call.index("--filter") + 1] for call in calls if call[:1] == ["ps"]] == [f"label={label}"], calls
+    theirs = [c for c in world.containers() if c["labels"].get(RUN_LABEL_KEY) == label.split("=", 1)[1]]
+    assert theirs == [], f"the run's containers were left: {theirs}"
+
+
+def test_the_frames_record_of_an_attack_run_names_agys_group(world: World):
+    """While agy runs, the record of the frame's batch names agy's process group, so that a later batch ends what is
+    left of it when the job itself is killed outright."""
+    world.label(world.pull(7), "attack")
+    world.answer(envelope(answer_text()), frame_group=True)
+    assert result_of(world.run_job("attack", 7)).get("status") == "posted"
+    [record] = world.agy_runs()
+    seen = record.get("frame_group")
+    assert isinstance(seen, dict) and seen["recorded"] is not None, f"the frame's record names no group: {seen}"
+    assert seen["recorded"] == seen["own"], seen
+
+
+def _job_in_process(monkeypatch):
+    spec = importlib.util.spec_from_file_location("job_in_process", JOB)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)  # its data classes look their module up by name
+    spec.loader.exec_module(module)
+    real_frame = module.container_frame
+
+    def container_frame():  # the frame as the job loads it, its batch not refused for this computer's free disk
+        loaded = real_frame()
+        loaded.free_disk = lambda path: 100 * 2**30
+        return loaded
+    monkeypatch.setattr(module, "container_frame", container_frame)
+    return module
+
+
+def _sends(monkeypatch) -> list[tuple[int, int]]:
+    sent: list[tuple[int, int]] = []
+    real = os.killpg
+
+    def killpg(pgid, sig):
+        if sig:
+            sent.append((pgid, sig))
+        return real(pgid, sig)
+    monkeypatch.setattr(os, "killpg", killpg)
+    return sent
+
+
+@pytest.mark.parametrize("case", ["confirmed", "reaped", "another program's"])
+def test_a_line_crossed_in_an_attack_run_asks_agy_to_end_only_while_its_leader_is_confirmed(tmp_path, monkeypatch, case):
+    """Past a line of the frame, agy's group is asked to end through the frame's one sending function, by the
+    batch's record: only while agy holds its number and started when the record says. A tool already reaped, or a
+    number that is now another program's, gets nothing."""
+    job = _job_in_process(monkeypatch)
+    settings = types.SimpleNamespace(frame_root=str(tmp_path / "frame"), frame_tools={})
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    tool = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        with job.attack_batch("attack", {}, repo, settings):
+            [held] = job._BATCH
+            held.record_group(tool.pid)
+            if case == "reaped":
+                tool.kill()
+                tool.wait(30)
+            elif case == "another program's":
+                state = json.loads((held.folder / "state.json").read_text(encoding="utf-8"))
+                state["child_started"] = "Thu Jan  1 00:00:00 1970"
+                (held.folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
+            with monkeypatch.context() as spying:
+                sent = _sends(spying)
+                held.on_stop("pressure")
+    finally:
+        if tool.poll() is None:
+            tool.kill()
+        tool.wait(30)
+    assert sent == ([(tool.pid, signal.SIGTERM)] if case == "confirmed" else []), sent
+    if case == "confirmed":
+        assert tool.returncode == -signal.SIGTERM
+
+
+def _stop_held_in_its_collect(monkeypatch, held, release, stoppers) -> None:
+    """A stop of the batch from another thread, as its reading would make it, held inside its collect until release:
+    it has been asked, and is not yet done."""
+    module = type(held).stop.__globals__  # the frame as the job loaded it
+    real_collect, in_collect = module["collect"], threading.Event()
+
+    def collect(folder, run_id):
+        if threading.current_thread().name == "a-stop":
+            in_collect.set()
+            release.wait(60)
+            return True
+        return real_collect(folder, run_id)
+    monkeypatch.setitem(module, "collect", collect)
+    stopper = threading.Thread(target=held.stop, args=("pressure",), name="a-stop", daemon=True)
+    stoppers.append(stopper)
+    stopper.start()
+    assert in_collect.wait(30), "the stop did not reach its collect"
+
+
+def _agy_and_settings(tmp_path, monkeypatch, job, mark):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    agy = bin_dir / "agy"
+    # the mark is written only by an agy that was not ended
+    agy.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(20)\nopen({str(mark)!r}, 'w').write('1')\n",
+                   encoding="utf-8")
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(job, "inside_agent_reasons", lambda: [])
+    settings = types.SimpleNamespace(frame_root=str(tmp_path / "frame"), frame_tools={}, job_seconds=600,
+                                     sandbox={"attack": False}, model="a-model", max_answer_bytes=1000)
+    repo, answer = tmp_path / "repo", tmp_path / "answer"
+    repo.mkdir()
+    answer.mkdir()
+    return settings, repo, answer
+
+
+@pytest.mark.parametrize("case", ["the write fails", "the start cannot be read", "the batch's folder is gone"])
+def test_agy_is_ended_at_once_where_the_frames_record_names_no_start_of_it(tmp_path, monkeypatch, case):
+    """In an attack run a stop reaches agy only through the batch's record. Where that record names no start of agy
+    (its write failed, agy's start could not be read, or the batch's folder is gone), no stop could reach it: the job
+    ends agy at once, while it still holds it, and the run ends as the frame refusing, with nothing of agy left among
+    the job's programs."""
+    job = _job_in_process(monkeypatch)
+    mark = tmp_path / "agy-ran-to-its-end"
+    settings, repo, answer = _agy_and_settings(tmp_path, monkeypatch, job, mark)
+    lock = os.open(tmp_path / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        with job.attack_batch("attack", {}, repo, settings):
+            [held] = job._BATCH
+            module = type(held).stop.__globals__  # the frame as the job loaded it
+            if case == "the write fails":
+                real_write = module["_write_state"]
+
+                def write(folder, state):
+                    if "pgid" in state:
+                        raise OSError(28, "No space left on device")
+                    real_write(folder, state)
+                monkeypatch.setitem(module, "_write_state", write)
+            elif case == "the start cannot be read":
+                real_started_at = module["started_at"]
+                monkeypatch.setitem(module, "started_at", lambda pid: real_started_at(pid) if pid == os.getpid() else None)
+            else:
+                shutil.rmtree(held.folder)
+            sent = _sends(monkeypatch)
+            with pytest.raises(job.JobError) as failed:
+                job.run_agy(settings, "attack", "a prompt", repo, dict(os.environ), answer, lock,
+                            on_start=lambda: None, on_minute=lambda minutes: None)
+        assert failed.value.reasons == ["container_frame", "record"]
+        assert sent[:1] and sent[0][1] == signal.SIGTERM, sent
+        assert not mark.exists()
+        assert job._RUNNING == {}
+    finally:
+        for proc in list(job._RUNNING.values()):
+            proc.kill()
+            proc.wait()
+        job._RUNNING.clear()
+        os.close(lock)
+
+
+def test_the_job_reads_the_code_each_program_ended_with_even_when_it_was_started_ignoring_their_ends(monkeypatch):
+    """A process that ignores SIGCHLD hands that down, and then the system reaps its programs by itself, so a program
+    that failed reads as one that ended well: agy's code among them. The job's signals set it to its default."""
+    job = _job_in_process(monkeypatch)
+    kept = {sig: signal.getsignal(sig) for sig in (signal.SIGCHLD, signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        job.install_signal_handlers()
+        assert subprocess.run([sys.executable, "-c", "raise SystemExit(3)"]).returncode == 3
+    finally:
+        for sig, handler in kept.items():
+            signal.signal(sig, handler)
+
+
+def test_a_stop_that_came_before_agys_group_was_recorded_ends_agy_once_it_is(tmp_path, monkeypatch):
+    """A line crossed between agy's start and the record of its group found no record to send by. Once the record
+    is written, a batch whose stop was asked, though not yet done, asks agy to end, by the frame's one sending
+    function."""
+    job = _job_in_process(monkeypatch)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    agy = bin_dir / "agy"
+    agy.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(20)\n", encoding="utf-8")  # past it, the test fails
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(job, "inside_agent_reasons", lambda: [])
+    settings = types.SimpleNamespace(frame_root=str(tmp_path / "frame"), frame_tools={}, job_seconds=600,
+                                     sandbox={"attack": False}, model="a-model", max_answer_bytes=1000)
+    repo, answer = tmp_path / "repo", tmp_path / "answer"
+    repo.mkdir()
+    answer.mkdir()
+    lock = os.open(tmp_path / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    recorded = []
+    release, stoppers = threading.Event(), []
+    try:
+        with job.attack_batch("attack", {}, repo, settings):
+            [held] = job._BATCH
+            real_record = held.record_group
+            held.record_group = lambda pid: (recorded.append(pid), real_record(pid))[1]
+            sent = _sends(monkeypatch)
+            run = job.run_agy(settings, "attack", "a prompt", repo, dict(os.environ), answer, lock,
+                              on_start=lambda: _stop_held_in_its_collect(monkeypatch, held, release, stoppers),
+                              on_minute=lambda minutes: None)
+    finally:
+        release.set()
+        for stopper in stoppers:
+            stopper.join(30)
+        os.close(lock)
+    assert len(recorded) == 1 and sent[:1] == [(recorded[0], signal.SIGTERM)], (recorded, sent)
+    assert run.exit_code == -signal.SIGTERM and not run.timed_out
+
+
 def test_each_attack_run_has_a_label_of_its_own(world: World):
     for number in (7, 12):
         world.label(world.pull(number), "attack")
@@ -2938,7 +3194,7 @@ TEMPLATE_RULES = [
     "only in containers",
     "never on the host",
     "one batch of containers at a time",
-    "20 GB",
+    "through the project's frame",
     "restart or prune",
     "colima",
     "bare wildcard",
@@ -2973,8 +3229,7 @@ def test_each_template_states_the_look_the_two_parts_the_verdict_and_the_rules(k
         assert "could not be run" in lowered, "the verification look does not say what to do with what it cannot run"
     if kind == "attack":
         assert "what you tried, and how, goes in the private part" in lowered, "the attack template's two parts disagree"
-        for rule in ("longer than five minutes", "in the background", "stop and remove every container you started",
-                     "--label {{run_label}}"):
+        for rule in ("longer than five minutes", "in the background", "--label {{run_label}}"):
             assert rule in lowered, f"attack: the template lacks the rule about {rule!r}"
     else:
         assert "cannot start containers" in lowered, f"{kind}: the template does not say that it cannot start containers"

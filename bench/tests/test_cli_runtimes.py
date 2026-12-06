@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from conftest import CANARY
+from dodambench import frame
 from dodambench.languages import LANGUAGES
 import test_cli_isolation
 from test_cli_isolation import found_by, judge_attack, lost, outcomes
@@ -163,15 +164,9 @@ def test_what_does_not_work():
 '''
 
 
-def _image_ready(image: str) -> bool:
-    try:
-        return subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode == 0
-    except OSError:
-        return False
-
-
 @pytest.mark.parametrize("lang", list(PLACE))
-def test_each_runtime_copies_sends_relays_and_serves_a_file_whole_under_the_judges_filter(tmp_path, monkeypatch, lang):
+def test_each_runtime_copies_sends_relays_and_serves_a_file_whole_under_the_judges_filter(tmp_path, monkeypatch, lang,
+                                                                                         real_tools):
     """The run command is the language's own. A temporary file goes to the case's temporary folder in
     every language, with nothing printed about it. Every byte arrives, in every language, through the calls its programs use: a file copied,
     a file sent over a local socket, one connection copied into another, a file served by the
@@ -181,8 +176,7 @@ def test_each_runtime_copies_sends_relays_and_serves_a_file_whole_under_the_judg
     file-sending turned off, by a call or in the configuration file, as a response and as a file
     of a served folder alike; a file of 100 KB arrives either way."""
     language = LANGUAGES[lang]
-    if not _image_ready(language.image):
-        pytest.skip(f"needs Docker and the {language.name} image")
+    real_tools.need(language.image, language.name)
     monkeypatch.setattr(test_cli_isolation, "IMAGE", language.image)
     source, place = PLACE[lang]
     (tmp_path / "solution" / place).parent.mkdir(parents=True)
@@ -289,10 +283,9 @@ def judge_served(tmp_path: Path, lang: str) -> dict:
     return test_cli_isolation.in_the_image(tests_dir, solution, tmp_path / "out", without=("cases",), seconds=900)
 
 
-def test_a_served_java_program_makes_its_temporary_files_where_a_python_one_does(tmp_path, monkeypatch):
+def test_a_served_java_program_makes_its_temporary_files_where_a_python_one_does(tmp_path, monkeypatch, real_tools):
     for lang in ("python", "java"):
-        if not _image_ready(LANGUAGES[lang].image):
-            pytest.skip(f"needs Docker and the {LANGUAGES[lang].name} image")
+        real_tools.need(LANGUAGES[lang].image, LANGUAGES[lang].name)
     folders = {}
     for lang in ("python", "java"):
         monkeypatch.setattr(test_cli_isolation, "IMAGE", LANGUAGES[lang].image)
@@ -303,19 +296,19 @@ def test_a_served_java_program_makes_its_temporary_files_where_a_python_one_does
 
 
 @pytest.mark.parametrize("lang", list(LANGUAGES))
-def test_no_helper_may_be_named_like_a_module_of_the_judges_python(lang):
+def test_no_helper_may_be_named_like_a_module_of_the_judges_python(lang, real_tools):
     """The judge's own Python differs between the images. A helper of a task may be named like no
     module of the standard library of any of them, and like no package installed beside the judge,
     whatever Python runs the format checker."""
     import json as json_module
     from dodambench.task import NOT_A_HELPER
     image = LANGUAGES[lang].image
-    if not _image_ready(image):
-        pytest.skip(f"needs Docker and the {LANGUAGES[lang].name} image")
+    real_tools.need(image, LANGUAGES[lang].name)
     program = ("import json, pkgutil, sys, sysconfig; print(json.dumps(sorted(set(sys.stdlib_module_names) | "
                "{m.name for m in pkgutil.iter_modules([sysconfig.get_paths()['purelib']])})))")
-    done = subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "/opt/judge/bin/python", image,
-                           "-c", program], capture_output=True, text=True, timeout=120)
+    done = frame.run(["docker", "run", "--rm", "--network", "none", "--entrypoint",
+                                           "/opt/judge/bin/python", image, "-c", program],
+                          capture_output=True, text=True, timeout=120)
     names = {name.lower() for name in json_module.loads(done.stdout)}
     refused = {name.lower() for name in NOT_A_HELPER}
     assert names and not names - refused, sorted(names - refused)
