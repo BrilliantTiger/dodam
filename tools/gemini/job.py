@@ -970,6 +970,8 @@ def run_agy(
         for held in _BATCH:
             if hasattr(held, "record_group"):  # a batch of the job's own; a run the job is inside keeps its own record
                 held.record_group(proc.pid)
+                if held.stopped:  # a stop that came before the record found none: agy is asked to end now
+                    held.signal_recorded(signal.SIGTERM)
         timed_out = False
         began = time.monotonic()
         told = 0
@@ -1051,11 +1053,10 @@ def attack_batch(kind: str, env: dict[str, str], repo: Path, settings: Settings)
         frame.use_tools(**settings.frame_tools)
 
     def stop_agy(reason: str) -> None:
-        for proc in list(_RUNNING.values()):
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+        # by the frame's one sending function, to the group the batch recorded, and only while its leader is confirmed
+        for held in list(_BATCH):
+            if hasattr(held, "signal_recorded"):
+                held.signal_recorded(signal.SIGTERM)
     try:
         held = frame.batch(shim=True, worktrees=[repo], on_stop=stop_agy)
         given = held.__enter__()

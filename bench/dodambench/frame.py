@@ -906,35 +906,97 @@ def _group_exists(pgid: int) -> bool:
         return True
 
 
-def end_group(pgid: int | None, leader_started: str | None, grace: float | None = None,
-              leader_gone: bool = False) -> None:
-    """End the programs of one process group: asked first, then made to. A group gets a signal only when it is
-    confirmed as the one recorded: its leader lives and started when the record says, or its leader is gone and the
-    group is still there (while a group is there, no new process is given its number). A leader that lives but whose
-    start cannot be read, or differs, is another program's: no signal. A caller that has just reaped the leader
-    itself (`leader_gone`) ends the group while the group is there."""
-    if not pgid or pgid <= 1 or (leader_started is None and not leader_gone):
+# Between two reads of the process table while a group is given time to end: at most four calls of ps a second.
+GROUP_PAUSE = 0.25
+_clock = time.monotonic
+_pause = time.sleep
+
+
+def group_members(pgid: int) -> list[int] | None:
+    """The processes of one group that are not zombies, by the process table; None when the table cannot be read."""
+    said = _said("ps", ["-A", "-o", "pid=,pgid=,stat="])
+    if said is None:
+        return None
+    members = []
+    for line in said.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        if len(words) < 3 or not words[0].isdigit() or not words[1].isdigit():
+            return None
+        if int(words[1]) == pgid and not words[2].startswith("Z"):
+            members.append(int(words[0]))
+    return members
+
+
+def send_confirmed(pgid: int | None, started: str | None, sig: int) -> bool:
+    """The one way the frame sends a signal to a recorded group: only at the moment a process holds the number and is
+    confirmed to have started when the record says. True when the signal went out."""
+    if not pgid or pgid <= 1 or started is None or started_at(pgid) != started:
+        return False
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _leader_gone(pgid: int, run: str | None) -> bool:
+    """Whether the recorded leader is gone. Then nothing is sent; that a group with its number exists is said."""
+    if _exists(pgid):
+        return False
+    if _group_exists(pgid):
+        _say({"group": "a group with the recorded number exists and got no signal", "run": run, "pgid": pgid})
+    return True
+
+
+def _group_ended(pgid: int, deadline: float) -> bool:
+    """Wait until the table names no process of the group that is not a zombie, or the deadline; True when it names
+    none."""
+    while True:
+        members = group_members(pgid)
+        if members == []:
+            return True
+        if _clock() >= deadline:
+            return False
+        _pause(GROUP_PAUSE)
+
+
+def end_group(pgid: int | None, leader_started: str | None, grace: float | None = None, run: str | None = None) -> None:
+    """End the programs of one recorded group: asked first, then made to, each signal sent only when the leader is
+    confirmed at that moment (send_confirmed). A leader that is gone, or whose start differs or cannot be read, gets
+    nothing; nor does its group."""
+    if not pgid or pgid <= 1 or _leader_gone(pgid, run):
         return
-    if leader_gone:
-        if not _group_exists(pgid):
-            return
-    elif _exists(pgid):
-        if started_at(pgid) != leader_started:
-            return
-    elif not _group_exists(pgid):
+    if not send_confirmed(pgid, leader_started, signal.SIGTERM):
         return
-    for sig, wait in ((signal.SIGTERM, float(SETTINGS["end_seconds"]) if grace is None else grace), (signal.SIGKILL, 2)):
+    if _group_ended(pgid, _clock() + (float(SETTINGS["end_seconds"]) if grace is None else grace)):
+        return
+    if send_confirmed(pgid, leader_started, signal.SIGKILL):
+        _group_ended(pgid, _clock() + 2)
+
+
+def _end_held_group(pgid: int, deadline: float | None) -> None:
+    """The command's program has ended and is held unreaped, so its number is its own: what is left of its group is
+    read from the table. Nothing left: no signal. Otherwise TERM (unless a stop or a signal sent it already, whose
+    deadline is the one grace), the grace, and KILL when something is still named or the table cannot be read; then
+    at most 2 seconds."""
+    members = group_members(pgid)
+    if members == []:
+        return
+    if deadline is None:
         try:
-            os.killpg(pgid, sig)
+            os.killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
-            return
-        deadline = time.monotonic() + wait
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(pgid, 0)
-            except (ProcessLookupError, PermissionError):
-                return
-            time.sleep(0.05)
+            pass
+        deadline = _clock() + float(SETTINGS["end_seconds"])
+    if _group_ended(pgid, deadline):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    _group_ended(pgid, _clock() + 2)
 
 
 def clean_earlier(root: Path, own: str | None = None) -> None:
@@ -949,7 +1011,10 @@ def clean_earlier(root: Path, own: str | None = None) -> None:
             continue
         if _alive(state):
             continue
-        end_group(state.get("pgid"), state.get("child_started"))
+        pgid = state.get("pgid")
+        if pgid and pgid > 1 and not _leader_gone(pgid, folder.name):
+            # its parent is gone: one KILL to a confirmed leader (one that obeyed TERM would be gone before a KILL)
+            send_confirmed(pgid, state.get("child_started"), signal.SIGKILL)
         if collect(folder, folder.name):
             shutil.rmtree(folder, ignore_errors=True)
             _say({"cleaned": folder.name})
@@ -1140,6 +1205,7 @@ class Batch(_Checks):
         self._ended = threading.Event()
         self._watch: threading.Thread | None = None
         self._closed = False
+        self._entry = threading.Lock()
 
     # opening
 
@@ -1254,6 +1320,19 @@ class Batch(_Checks):
         _write_state(self.folder, state)
         return started
 
+    def forget_group(self) -> None:
+        """The record no longer names the program's group: the command reaps it next."""
+        state = _read_state(self.folder)
+        if state is not None:
+            state.pop("pgid", None)
+            state.pop("child_started", None)
+            _write_state(self.folder, state)
+
+    def signal_recorded(self, sig: int) -> bool:
+        """A signal to the group the record names, by the frame's one sending function."""
+        state = _read_state(self.folder) or {}
+        return send_confirmed(state.get("pgid"), state.get("child_started"), sig)
+
     def run(self, words, *, allow=(), machine=(), **kwargs) -> subprocess.CompletedProcess:
         return _start(self, words, allow, machine, subprocess.run, kwargs)
 
@@ -1271,14 +1350,15 @@ class Batch(_Checks):
                 self._fd = None
 
     def close(self) -> None:
-        if self._closed or self._fd is None:
-            return
-        if self._watch is threading.current_thread():
-            # In the batch's own reading thread every call of a tool is refused once the close has begun, so a close
-            # from there could not collect: refused before it changes anything; whoever opened the batch closes it.
-            raise RuntimeError("a batch is closed by whoever opened it, not from its own reading")
-        self._closed = True
-        self._ended.set()
+        with self._entry:  # the check, the refusal and the mark as one step: one close gets past them
+            if self._closed or self._fd is None:
+                return
+            if self._watch is threading.current_thread():
+                # In the batch's own reading thread every call of a tool is refused once the close has begun, so a
+                # close from there could not collect: refused before it changes anything; whoever opened it closes it.
+                raise RuntimeError("a batch is closed by whoever opened it, not from its own reading")
+            self._closed = True
+            self._ended.set()
         try:
             # Once the batch has begun to close its reading starts no call of a tool (_run), so at most one call of it
             # is under way, which ends within its own bound; a reading that failed waits retry_seconds before its next
@@ -1290,7 +1370,7 @@ class Batch(_Checks):
                     _say({"frame": "the batch's reading did not end within the bound of one call", "run": self.run_id})
             state = _read_state(self.folder) or {}
             made = bool(state.get("made"))
-            end_group(state.get("pgid"), state.get("child_started"))
+            end_group(state.get("pgid"), state.get("child_started"), run=self.run_id)
             whole = collect(self.folder, self.run_id)
             shutil.rmtree(self.tmp, ignore_errors=True)
             if whole:
@@ -1551,14 +1631,15 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
     child: subprocess.Popen | None = None
     stop = {"signal": None}
     # Until the program has been reaped, its number, and so its group's, is its own: no other process can be given
-    # it. Every signal to the group is sent under this lock, and only while the program is not reaped. The lock can be
-    # taken again by the same thread: a signal's handler runs in the main thread, which may hold it.
+    # it. Every signal to the group is sent under this lock, and only until the mark "ended", which is set once the
+    # program has ended and before it is reaped. The lock can be taken again by the same thread: a signal's handler
+    # runs in the main thread, which may hold it. The grace is one budget: its deadline is set by the first end asked.
     reaping = threading.RLock()
-    reaped = {"done": False}
+    ended = {"done": False, "deadline": None}
 
     def signal_group(sig: int) -> None:
         with reaping:
-            if child is None or reaped["done"] or child.returncode is not None:
+            if child is None or ended["done"]:
                 return
             try:
                 os.killpg(child.pid, sig)
@@ -1567,16 +1648,22 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
 
     def end_child() -> None:
         """Ask the program's group to end, and make it end after the grace."""
-        signal_group(signal.SIGTERM)
+        with reaping:
+            if child is None or ended["done"]:
+                return
+            signal_group(signal.SIGTERM)
+            if ended["deadline"] is not None:
+                return
+            ended["deadline"] = _clock() + float(SETTINGS["end_seconds"])
         timer = threading.Timer(float(SETTINGS["end_seconds"]), signal_group, args=(signal.SIGKILL,))
         timer.daemon = True
         timer.start()
 
     def end_what_is_left() -> int:
-        """Wait for the program without reaping it and ask what is left of its group to end while its number is
-        still held, so that the signal can reach no other group; then reap it, and end what is still left by the
-        group's presence (while a group is there, its number is given to no new process). The start of the program
-        is not needed for this: a leader that ended at once, whose start was never read, leaves nothing behind."""
+        """Wait for the program without reaping it; mark it ended, after which nothing is sent by anyone; end what is
+        left of its group while its number is still held (_end_held_group); take the group out of the batch's record;
+        then reap it. Where the program is not held by this process (the system reaped it), nothing is sent."""
+        held_here = True
         while True:
             try:
                 os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
@@ -1584,13 +1671,18 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
             except InterruptedError:
                 continue
             except ChildProcessError:
+                held_here = False
                 break
-        signal_group(signal.SIGTERM)
         with reaping:
-            code = child.wait()
-            reaped["done"] = True
-        end_group(child.pid, None, leader_gone=True)
-        return code
+            ended["done"] = True
+            deadline = ended["deadline"]
+        if held_here:
+            _end_held_group(child.pid, deadline)
+        try:
+            held.forget_group()
+        except Exception as err:  # noqa: BLE001 - the program is reaped all the same; what failed is said
+            _say({"record": f"{type(err).__name__}: {err}", "run": held.run_id})
+        return child.wait()
 
     def stop_child(reason: str) -> None:
         end_child()
