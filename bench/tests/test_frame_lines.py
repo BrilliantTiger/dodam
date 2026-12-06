@@ -9,6 +9,7 @@ given through a parameter of the code, never through the path; a call that would
 here, so that it fails instead of waiting."""
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
@@ -126,9 +127,11 @@ def _frame_lines(text: str) -> list[dict]:
 
 @pytest.fixture
 def handlers():
-    """The run of a command takes the signals of the process; they are given back after the test."""
-    kept = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    """The run of a command takes the signals of the process and their mask; they are given back after the test."""
+    kept = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD)}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
     yield
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     for sig, handler in kept.items():
         signal.signal(sig, handler)
 
@@ -138,7 +141,7 @@ def handlers():
 def test_the_settings_and_the_path_of_the_tools_are_these():
     assert frame.SETTINGS == {"free_disk_gib": 35, "disk_drop_gib": 10, "pressure_level": 2, "swap_used_gb": None,
                               "fseventsd_gb": 3, "every_seconds": 120, "lock_wait_seconds": 60, "trim_seconds": 30,
-                              "retry_seconds": 1, "end_seconds": 10, "command_seconds": 60}
+                              "retry_seconds": 1, "end_seconds": 10, "command_seconds": 60, "record_lock_seconds": 5}
     assert frame.FIXED_PATH == FIXED_PATH
 
 
@@ -762,6 +765,25 @@ def test_the_allowed_folders_are_judged_once_for_a_command_and_on_every_command_
     # a command that names no folder of this computer still has its named folders judged
     assert refused(["docker", "start", made_id], allow=["/"]) == "mount"
     assert refused(["docker", "info", "--format", "{{.MemTotal}}"], allow=["/"]) == "mount"
+
+
+def test_a_command_that_names_no_folder_does_not_read_the_allowed_folders(tools, monkeypatch):
+    """The folders a command may name are read once a command names a folder of this computer, and not for a command
+    that names none: the batch's own temporary folder, that of the frame run this process is inside, and the folders
+    the frame may be given are read only then."""
+    with frame.Batch() as held:
+        assert held.run(["docker", "create", "--name", "mine", IMAGE], capture_output=True).returncode == 0
+        made_here = held.tmp / "case"
+        made_here.mkdir()
+        read = []
+        real = frame._outer_temporary
+        monkeypatch.setattr(frame, "_outer_temporary", lambda: (read.append("read"), real())[1])
+        for words in (["docker", "info", "--format", "{{.MemTotal}}"], ["docker", "image", "inspect", IMAGE],
+                      ["docker", "create", "--name", "other", IMAGE], ["docker", "start", "mine"]):
+            held.checked(frame.read_command(words))
+        assert read == [], "a command that names no folder read the allowed folders"
+        held.checked(frame.read_command(["docker", "cp", f"{made_here}/.", "mine:/t"]), allow=[made_here])
+        assert read == ["read"], "a command that names a folder did not read the allowed folders once"
 
 
 def test_a_folder_in_the_batchs_own_temporary_folder_is_its_own_whatever_its_path_names(tools, tmp_path, monkeypatch):
@@ -2027,6 +2049,7 @@ def test_a_batch_whose_record_cannot_be_read_starts_stops_and_ends_by_what_it_ho
         assert done.returncode == 0 and len(tools.containers()) == 1
         held.made()
         assert frame._read_state(held.folder) is None  # nothing is written over a record that cannot be read
+        assert (held.folder / "state.json").read_text(encoding="utf-8") == "{"
         gone = _dead_pid()
         assert held.record_group(gone) is None
         assert frame._read_state(held.folder) == {"pgid": gone, "child_started": None}
@@ -2399,3 +2422,313 @@ def test_a_copy_to_or_from_the_root_is_refused_in_words_that_name_the_root(tools
     with frame.batch() as held:
         assert _checked_said(held, ["docker", "cp", "mine:/x", "/."], allow=[given]) == ("mount", words)
         assert _checked_said(held, ["docker", "cp", "/.", "mine:/x"], allow=[given]) == ("mount", words)
+
+
+
+# --- what the process hands down, and the batch's record -------------------------------------------------------------
+
+def test_a_command_started_while_ended_programs_are_ignored_gives_back_the_code_its_program_ended_with(tools, handlers):
+    """A process that ignores SIGCHLD hands that down through exec, and the system then reaps its programs by itself:
+    a program that ended with 3 would read as 0, and its number would be free before the mark. The command sets it to
+    its default before anything starts."""
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    assert frame.run_command(_python("import sys; sys.exit(3)"), []) == 3
+
+
+def test_the_program_of_a_command_has_none_of_the_three_signals_blocked_whatever_its_caller_blocked(tools, handlers,
+                                                                                                  tmp_path):
+    """A blocked signal stays blocked through exec: the command's own handlers would never run, and the program would
+    hold TERM off until the KILL after the grace. The command unblocks INT, TERM and HUP before anything starts."""
+    seen = tmp_path / "mask"
+    signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+    assert frame.run_command(_python("import signal, sys; open(sys.argv[1], 'w').write(' '.join(str(int(s)) for s in "
+                                     "signal.pthread_sigmask(signal.SIG_BLOCK, [])))", str(seen)), []) == 0
+    blocked = {int(word) for word in seen.read_text().split()}
+    assert blocked & {signal.SIGINT, signal.SIGTERM, signal.SIGHUP} == set(), blocked
+
+
+def test_a_batch_opened_while_ended_programs_are_ignored_is_refused_before_it_makes_or_takes_anything(
+        tools, handlers, tmp_path, monkeypatch):
+    """A library does not change its caller's process: where SIGCHLD is ignored a batch is refused, before the frame's
+    folder is made, its lock taken or an earlier batch cleaned, since every call of a tool would read as one that
+    ended well."""
+    root = tmp_path / "root"
+    monkeypatch.setattr(frame, "ROOT", root)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    with pytest.raises(frame.FrameRefused) as said:
+        frame.Batch().open()
+    assert (said.value.said["reason"], said.value.said["message"]) == (
+        "children_ignored", "this process ignores SIGCHLD, so the system would reap its programs and a call that failed "
+                            "would read as one that ended well; whoever owns the process sets it to its default first")
+    assert not root.exists()
+    assert tools.calls() == []
+
+
+def test_the_command_on_the_path_reads_the_codes_of_its_own_calls_whatever_its_process_ignored(tools, handlers,
+                                                                                               tmp_path, monkeypatch):
+    """The command on the path is a process of the frame's own: in a process that ignores SIGCHLD it sets it to its
+    default before its calls, so that a volume the tool does not know reads as one it does not know, and the call
+    reaches the tool."""
+    monkeypatch.chdir(tmp_path)  # the command on the path starts the tool in the root folder
+    execs = []
+    monkeypatch.setattr(frame.os, "execve", lambda program, args, env: execs.append(args[1:]))
+    with frame.Batch() as held:
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        assert frame.shim(str(held.folder), "check", ["volume", "create", "fresh"]) is None
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        assert execs == [["volume", "create", "--label", f"{frame.LABEL}={held.run_id}", "fresh"]]
+
+
+def test_a_stop_still_in_its_collect_when_the_program_becomes_known_ends_it_and_the_command_says_it_stopped(
+        tools, handlers, tmp_path, monkeypatch, capsys):
+    """A stop is seen from the moment it is asked, not once it is done: a stop that found no program and is still
+    collecting when the program's group is recorded has the program asked to end, and the command gives 3 and its
+    line while that stop is still held."""
+    in_collect, release = threading.Event(), threading.Event()
+    real_collect = frame.collect
+
+    def collect(folder, run_id):
+        if threading.current_thread().name == "a-stop":
+            in_collect.set()
+            release.wait(60)
+            return True
+        return real_collect(folder, run_id)
+    monkeypatch.setattr(frame, "collect", collect)
+    stoppers = []
+
+    def at_start():
+        stopper = threading.Thread(target=seen["batches"][0].stop, args=("pressure",), name="a-stop", daemon=True)
+        stoppers.append(stopper)
+        stopper.start()
+        assert in_collect.wait(30), "the stop did not reach its collect"
+    seen = _watched_command(monkeypatch, at_start=at_start)
+    ended = tmp_path / "ended"  # written only by a program that was not asked to end: past it, the test fails
+    try:
+        code = frame.run_command(_python("import sys, time; time.sleep(20); open(sys.argv[1], 'w').write('1')",
+                                         str(ended)), [])
+        said = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith('{"stopped"')]
+        held_still = stoppers[0].is_alive()
+    finally:
+        release.set()
+        for stopper in stoppers:
+            stopper.join(30)
+    assert (code, ended.exists(), held_still) == (3, False, True)
+    assert said == [{"stopped": "pressure", "message": "memory pressure reached the line"}]
+
+
+def _hold_record(folder: Path) -> int:
+    """The record's lock held from outside, as a frozen command on the path would hold it."""
+    fd = os.open(folder / "state.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def test_while_another_holds_the_record_past_its_bound_a_start_is_refused_and_a_stop_goes_on(tools, tmp_path,
+                                                                                            monkeypatch, capsys):
+    """Every change of the batch's record waits for its lock within a bound. Past it a start is refused, by code and on
+    the path, and the record keeps "made" false; once "made" is written a start takes no lock. A stop says that its
+    record was not written and goes on: its programs are asked to end and its containers collected."""
+    monkeypatch.chdir(tmp_path)  # the command on the path starts the tool in the root folder
+    monkeypatch.setitem(frame.SETTINGS, "record_lock_seconds", 0.2)
+    execs = []
+    monkeypatch.setattr(frame.os, "execve", lambda program, args, env: execs.append(args[1:]))
+    stops = []
+    with frame.Batch(on_stop=stops.append) as held:
+        holder = _hold_record(held.folder)
+        try:
+            with pytest.raises(frame.FrameRefused) as said:
+                held.run(["docker", "create", "--name", "a", IMAGE], capture_output=True)
+            assert (said.value.said["reason"], said.value.said["message"]) == (
+                "frame_fault", "the frame could not keep its record of the command: the batch's record was held by "
+                               "another past 0.2 seconds")
+            capsys.readouterr()
+            assert frame.shim(str(held.folder), "check", ["create", *CAPS, IMAGE]) == 2
+            assert json.loads(capsys.readouterr().err.strip().splitlines()[-1]) == {
+                "refused": True, "reason": "frame_fault",
+                "message": "TimeoutError: the batch's record was held by another past 0.2 seconds"}
+            assert execs == [] and tools.containers() == [] and frame._read_state(held.folder)["made"] is False
+        finally:
+            os.close(holder)
+        assert held.run(["docker", "create", "--name", "a", IMAGE], capture_output=True).returncode == 0
+        holder = _hold_record(held.folder)
+        try:
+            assert held.run(["docker", "create", "--name", "b", IMAGE], capture_output=True).returncode == 0
+            capsys.readouterr()
+            held.stop("pressure")
+            assert (stops, held.stopped, tools.containers()) == (["pressure"], "pressure", [])
+            assert "stopped" not in frame._read_state(held.folder)
+            assert _frame_lines(capsys.readouterr().err)[0] == {
+                "record": "TimeoutError: the batch's record was held by another past 0.2 seconds", "run": held.run_id}
+        finally:
+            os.close(holder)
+
+
+def test_two_changes_of_the_record_at_once_are_both_kept(tools, monkeypatch):
+    """A change of the record held between its read and its write, and a stop meanwhile in another thread: the stop
+    waits for the record's lock, and the record ends with both."""
+    gone = _dead_pid()
+    with frame.Batch() as held:
+        first_in, first_go, waiting = threading.Event(), threading.Event(), threading.Event()
+        real_write, real_pause = frame._write_state, frame._pause
+
+        def write(folder, state):
+            if threading.current_thread().name == "first" and not first_in.is_set():
+                first_in.set()
+                first_go.wait(30)
+            real_write(folder, state)
+        monkeypatch.setattr(frame, "_write_state", write)
+        monkeypatch.setattr(frame, "_pause", lambda seconds: (waiting.set(), real_pause(seconds)))
+        first = threading.Thread(target=held.record_group, args=(gone,), name="first")
+        first.start()
+        assert first_in.wait(30), "the first change did not reach its write"
+        second = threading.Thread(target=held.stop, args=("pressure",), name="second")
+        second.start()
+        deadline = time.monotonic() + 30
+        while not waiting.is_set() and second.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        first_go.set()
+        first.join(30)
+        second.join(30)
+        state = frame._read_state(held.folder)
+        assert (state.get("pgid"), state.get("stopped")) == (gone, "pressure"), state
+
+
+def test_a_command_whose_record_of_the_group_cannot_be_written_still_ends_and_reaps_its_program(tools, handlers,
+                                                                                                monkeypatch):
+    """Where the record of the program's group cannot be written, that is said, and the program is waited for, reaped
+    and its code given back all the same."""
+    real_write = frame._write_state
+
+    def write(folder, state):
+        if "pgid" in state:
+            raise OSError(28, "No space left on device")
+        real_write(folder, state)
+    monkeypatch.setattr(frame, "_write_state", write)
+    told: list = []
+    monkeypatch.setattr(frame, "_say", told.append)
+    seen = _watched_command(monkeypatch)
+    assert frame.run_command(_python("import sys; sys.exit(3)"), []) == 3
+    assert seen["reaped"]
+    assert told == [{"record": "OSError: [Errno 28] No space left on device", "run": seen["batches"][0].run_id}]
+
+
+def test_a_stop_whose_record_cannot_be_written_still_tells_and_collects(tools, monkeypatch):
+    """A stop whose record cannot be written says so and goes on: whoever runs the batch is told, its containers are
+    collected and the stop is done."""
+    stops, told = [], []
+    with frame.Batch(on_stop=stops.append) as held:
+        assert held.run(["docker", "create", "--name", "a", IMAGE], capture_output=True).returncode == 0
+
+        def write(folder, state):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(frame, "_write_state", write)
+        monkeypatch.setattr(frame, "_say", told.append)
+        held.stop("pressure")
+        assert (stops, held.stopped, tools.containers()) == (["pressure"], "pressure", [])
+        assert told[0] == {"record": "OSError: [Errno 28] No space left on device", "run": held.run_id}
+
+
+@pytest.mark.parametrize("case", ["the write fails", "the lock is held past its bound"])
+def test_a_group_that_cannot_be_taken_out_of_the_record_is_said_and_the_program_is_reaped_all_the_same(
+        tools, handlers, monkeypatch, case):
+    monkeypatch.setitem(frame.SETTINGS, "record_lock_seconds", 0.2)
+    told: list = []
+    monkeypatch.setattr(frame, "_say", told.append)
+    holders = []
+
+    def on_record(seen, held):
+        if case == "the write fails":
+            def write(folder, state):
+                raise OSError(28, "No space left on device")
+            monkeypatch.setattr(frame, "_write_state", write)
+        else:
+            holders.append(_hold_record(held.folder))
+    seen = _watched_command(monkeypatch, on_record=on_record)
+    try:
+        assert frame.run_command(_python("import sys; sys.exit(3)"), []) == 3
+    finally:
+        for fd in holders:
+            os.close(fd)
+    assert seen["reaped"]
+    words = ("OSError: [Errno 28] No space left on device" if case == "the write fails"
+             else "TimeoutError: the batch's record was held by another past 0.2 seconds")
+    assert told == [{"record": words, "run": seen["batches"][0].run_id}]
+
+
+def test_a_record_lock_that_is_a_link_refuses_the_start_and_makes_nothing_where_it_points(tools, tmp_path):
+    with frame.Batch() as held:
+        pointed = tmp_path / "pointed-at"
+        (held.folder / "state.lock").symlink_to(pointed)
+        with pytest.raises(frame.FrameRefused) as said:
+            held.run(["docker", "create", "--name", "a", IMAGE], capture_output=True)
+        assert said.value.said["reason"] == "frame_fault"
+        assert not pointed.exists() and not pointed.is_symlink() and tools.containers() == []
+
+
+def test_a_stop_of_a_batch_whose_folder_is_gone_says_nothing_of_its_record(tools, monkeypatch):
+    stops, told = [], []
+    held = frame.Batch(on_stop=stops.append).open()
+    try:
+        shutil.rmtree(held.folder)
+        monkeypatch.setattr(frame, "_say", told.append)
+        held.stop("pressure")
+        assert (stops, held.stopped) == (["pressure"], "pressure")
+        assert [line for line in told if "record" in line] == []
+    finally:
+        held.close()
+
+
+@pytest.mark.parametrize("case", ["the write fails", "the lock is held past its bound"])
+def test_a_note_of_a_container_made_by_another_way_that_cannot_be_written_raises_and_notes_nothing(tools, monkeypatch,
+                                                                                                  case):
+    monkeypatch.setitem(frame.SETTINGS, "record_lock_seconds", 0.2)
+    failing = {"on": False}
+    real_write = frame._write_state
+
+    def write(folder, state):
+        if failing["on"]:
+            raise OSError(28, "No space left on device")
+        real_write(folder, state)
+    monkeypatch.setattr(frame, "_write_state", write)
+    with frame.Batch() as held:
+        holder = None
+        if case == "the write fails":
+            failing["on"] = True
+        else:
+            holder = _hold_record(held.folder)
+        try:
+            with pytest.raises(OSError):
+                held.made()
+        finally:
+            failing["on"] = False
+            if holder is not None:
+                os.close(holder)
+        assert frame._read_state(held.folder)["made"] is False
+
+
+def test_a_signal_by_the_record_reaches_the_group_whose_leader_it_confirms(tools):
+    with frame.Batch() as held:
+        leader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            assert held.record_group(leader.pid) is not None
+            assert held.signal_recorded(signal.SIGTERM) is True
+            assert leader.wait(30) == -signal.SIGTERM
+        finally:
+            if leader.poll() is None:
+                leader.kill()
+                leader.wait()
+            held.forget_group()
+
+
+def test_an_opening_refused_before_its_folder_is_named_removes_nothing(tools, tmp_path, monkeypatch):
+    here = tmp_path / "here"
+    here.mkdir()
+    (here / "kept").write_text("1")
+    monkeypatch.chdir(here)
+
+    def refusing(root):
+        raise frame._refuse("lock_held", "a refusal before the batch's folder is named")
+    monkeypatch.setattr(frame, "clean_earlier", refusing)
+    with pytest.raises(frame.FrameRefused):
+        frame.Batch().open()
+    assert sorted(p.name for p in here.iterdir()) == ["kept"]

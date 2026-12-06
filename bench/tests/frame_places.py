@@ -249,6 +249,8 @@ PLACES: dict[tuple[str, str], str] = {
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_command_of_no_words_is_refused_as_one_that_does_not_begin_with_the_tool'):
         "reads the words of a refusal that name the container tool; starts nothing",
+    ('bench/tests/test_frame_lines.py', 'test_a_command_that_names_no_folder_does_not_read_the_allowed_folders'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_copy_names_one_container_of_the_batch_and_a_side_of_this_computer_in_the_allowed_folders'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_copy_to_or_from_the_root_is_refused_in_words_that_name_the_root'):
@@ -261,7 +263,11 @@ PLACES: dict[tuple[str, str], str] = {
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_question_takes_no_lock_and_opens_no_batch_unless_it_names_a_folder'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_record_lock_that_is_a_link_refuses_the_start_and_makes_nothing_where_it_points'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_socket_is_never_mounted_or_copied_but_may_lie_in_a_copied_folder'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_a_stop_whose_record_cannot_be_written_still_tells_and_collects'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_a_tool_that_is_not_a_program_is_not_there_and_a_call_of_it_gives_nothing'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
@@ -294,6 +300,8 @@ PLACES: dict[tuple[str, str], str] = {
     ('bench/tests/test_frame_lines.py', 'test_the_sensitive_names_and_the_names_never_on_the_way_are_these'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_what_the_table_has_is_read_into_this_structure'):
+        "the frame's tests line by line, whose commands reach a stand-in through the frame",
+    ('bench/tests/test_frame_lines.py', 'test_while_another_holds_the_record_past_its_bound_a_start_is_refused_and_a_stop_goes_on'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
     ('bench/tests/test_frame_lines.py', 'test_without_the_tool_at_its_place_a_command_is_refused_and_nothing_is_started'):
         "the frame's tests line by line, whose commands reach a stand-in through the frame",
