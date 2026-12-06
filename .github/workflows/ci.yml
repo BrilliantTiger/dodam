@@ -1,6 +1,5 @@
-# On this side branch only, never merged: the run by machine that breaks the frame one place at a time, by the rule
-# written in bench/experiments/frame_breaks.py, and runs the tests that stand for each file. Nine jobs, one part each, so that with the
-# commit check a push here starts ten jobs at most (on this branch the site check does not run).
+# On this side branch only, never merged: what ps and the group calls of this runner say for a leader that has ended
+# and is not reaped, with and without a living member of its group, and after the reap. One job.
 name: ci
 
 on:
@@ -14,58 +13,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  breaks:
+  probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ["1/9", "2/9", "3/9", "4/9", "5/9", "6/9", "7/9", "8/9", "9/9"]
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      # The tests read the pull request's own workflow; this branch's workflow is this file. The copy the script
-      # breaks is made from the working tree, so the pull request's workflow is put back in place first, from the
-      # head this branch was made from.
-      - name: Put the pull request's workflow in place
-        run: |
-          git show b51a5c1:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      # The premise of one row's reading: what this interpreter gives for a glob of a place that is not a folder.
-      - name: What a glob gives where there is no folder
+      - name: What ps and the group calls say around a reap
         run: |
           python - <<'EOF'
-          import pathlib, sys, tempfile
-          where = pathlib.Path(tempfile.mkdtemp())
-          (where / "a file").write_text("x")
-          (where / "a link to nothing").symlink_to(where / "nowhere")
+          import os, signal, subprocess, sys, time
           print(sys.version)
-          for name in ("missing", "a file", "a link to nothing"):
-              place = where / name
-              try:
-                  print(name, "is_dir:", place.is_dir(), "glob:", [p.name for p in sorted(place.glob("*"))])
-              except Exception as err:
-                  print(name, "is_dir:", place.is_dir(), "glob raised:", type(err).__name__, err)
+          print(os.uname())
+          print(subprocess.run(["ps", "--version"], capture_output=True, text=True).stdout.strip())
+          ready = "/tmp/probe-ready"
+          leader = subprocess.Popen([sys.executable, "-c", "import subprocess, sys; subprocess.Popen(['sleep', '120']); open(sys.argv[1], 'w').write('1')", ready], start_new_session=True)
+          deadline = time.monotonic() + 30
+          while not os.path.exists(ready) and time.monotonic() < deadline:
+              time.sleep(0.05)
+          os.waitid(os.P_PID, leader.pid, os.WEXITED | os.WNOWAIT)
+          pgid = leader.pid
+
+
+          def show(title):
+              print("==", title)
+              table = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True)
+              print("ps -A -o pid=,pgid=,stat= exit", table.returncode)
+              for line in table.stdout.splitlines():
+                  if line.split()[1:2] == [str(pgid)]:
+                      print(repr(line))
+              one = subprocess.run(["ps", "-o", "lstart=", "-p", str(pgid)], capture_output=True, text=True)
+              print("ps -o lstart= -p leader: exit", one.returncode, repr(one.stdout), repr(one.stderr))
+              for name, call in (("killpg(pgid, 0)", lambda: os.killpg(pgid, 0)), ("kill(pid, 0)", lambda: os.kill(pgid, 0))):
+                  try:
+                      call()
+                      print(name, "-> succeeded")
+                  except OSError as err:
+                      print(name, "->", type(err).__name__, err)
+
+
+          show("a zombie leader with a living member")
+          for line in subprocess.run(["ps", "-A", "-o", "pid=,pgid=,comm="], capture_output=True, text=True).stdout.splitlines():
+              parts = line.split()
+              if parts[1:2] == [str(pgid)] and parts[0] != str(pgid):
+                  os.kill(int(parts[0]), signal.SIGKILL)
+          time.sleep(1)
+          show("a zombie alone in its group")
+          leader.wait()
+          show("after the reap")
+
           EOF
-      - name: Install the judge's pinned packages
-        working-directory: bench
-        run: |
-          python -m pip install --require-hashes --only-binary=:all: -r images/judge/requirements.txt
-      - name: Install the pinned Harbor and apply Dodam's patch
-        working-directory: bench
-        run: |
-          python -m venv .harbor-venv
-          .harbor-venv/bin/python -m pip install --quiet --require-hashes --only-binary=:all: -r harbor/requirements.txt
-          python -m dodambench.harbor_patch apply
-      - name: List the breaks
-        working-directory: bench
-        run: python experiments/frame_breaks.py --list > /dev/null
-      - name: Break one part, one place at a time
-        working-directory: bench
-        env:
-          PYTHONUNBUFFERED: "1"
-        run: python experiments/frame_breaks.py --part ${{ matrix.part }}
