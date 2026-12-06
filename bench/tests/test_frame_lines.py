@@ -1568,29 +1568,52 @@ def test_the_program_is_waited_for_without_being_reaped_before_what_is_left_of_i
 
 
 
-def _watched_command(monkeypatch, *, in_wait=None, at_start=None):
+def _watched_command(monkeypatch, *, in_wait=None, at_start=None, on_timer=None, on_record=None):
     """The command's signals and its reap, by spies: every os.killpg and os.kill the frame sends (signal 0 left out),
-    each with whether the program had been reaped and the test's clock then; the batch the command opened; what the
-    batch's record held when the reap began; and what the close was given for the group. in_wait runs inside the
-    reap before it, at_start before the program starts."""
-    seen = {"reaped": False, "sent": [], "batches": [], "record": None, "closed_with": []}
+    each with whether the program had been reaped and the test's clock then (once it is reaped nothing is sent for
+    real: the number may be another program's); the batch the command opened; what the batch's record held when the
+    reap began; what the close was given for the group; and the timers the frame started, kept and never run by
+    themselves. in_wait runs inside the reap before it and after it, at_start before the program starts, on_timer when
+    a timer is started, on_record once the program's group is recorded."""
     clock = [0.0]
+    seen = {"reaped": False, "sent": [], "batches": [], "record": None, "closed_with": [], "timers": [],
+            "clock": clock}
     real_killpg, real_kill = os.killpg, os.kill
 
     def killpg(pgid, sig):
         if sig:
             seen["sent"].append((sig, seen["reaped"], clock[0]))
+            if seen["reaped"]:
+                return None
         return real_killpg(pgid, sig)
 
     def kill(pid, sig):
         if sig:
             seen["sent"].append((sig, seen["reaped"], clock[0]))
+            if seen["reaped"]:
+                return None
         return real_kill(pid, sig)
+
+    class Timer:
+        def __init__(self, interval, function, args=None, kwargs=None):
+            self.interval, self.function, self.args = interval, function, tuple(args or ())
+            self.daemon = False
+
+        def start(self):
+            seen["timers"].append(self)
+            if on_timer is not None:
+                on_timer(seen, self)
 
     class Recording(frame.Batch):
         def open(self):
             seen["batches"].append(self)
             return super().open()
+
+        def record_group(self, pgid):
+            started = super().record_group(pgid)
+            if on_record is not None:
+                on_record(seen, self)
+            return started
 
     class Reaping(subprocess.Popen):
         """The command's program; every other process (the frame's calls of its tools) is left as it is."""
@@ -1614,6 +1637,7 @@ def _watched_command(monkeypatch, *, in_wait=None, at_start=None):
                 in_wait(seen, "after")
             return code
     real_end_group = frame.end_group
+    monkeypatch.setattr(frame, "threading", types.SimpleNamespace(**{**vars(threading), "Timer": Timer}))
     monkeypatch.setattr(frame.os, "killpg", killpg)
     monkeypatch.setattr(frame.os, "kill", kill)
     monkeypatch.setattr(frame, "Batch", Recording)
@@ -1660,6 +1684,7 @@ def test_a_program_the_system_reaped_first_gets_nothing_and_its_code_is_given_ba
     def waitid(*args):
         raise ChildProcessError
     monkeypatch.setattr(frame.os, "waitid", waitid)
+    monkeypatch.setattr(frame, "group_members", lambda pgid: None)  # a reading of the table would send
     seen = _watched_command(monkeypatch, in_wait=lambda seen, when: when == "before" and signal.raise_signal(
         signal.SIGTERM))
     assert frame.run_command(_python("import sys; sys.exit(3)"), []) == 128 + signal.SIGTERM
@@ -1684,13 +1709,149 @@ def test_what_is_left_of_the_group_is_read_from_the_table_while_the_program_is_h
 
 
 def test_the_grace_is_one_budget_from_the_first_term(tools, handlers, monkeypatch):
-    """A signal that came before the program was known asks it to end as soon as it is: TERM, and the grace's deadline
-    is set then. The program ends; what is left of its group gets no second TERM, and its KILL comes at that same
-    deadline, read on the test's own clock."""
+    """A signal that came before the program was known asks it to end as soon as it is, five seconds later on the
+    test's own clock: TERM, and the grace's deadline is set then, not when the signal came. A second request two
+    seconds after sends TERM again and moves no deadline. The program ends; what is left of its group gets no further
+    TERM, and its KILL comes at the deadline of the first request."""
+    monkeypatch.setitem(frame.SETTINGS, "end_seconds", 4)
     monkeypatch.setattr(frame, "group_members", lambda pgid: [pgid + 7])
-    seen = _watched_command(monkeypatch, at_start=lambda: signal.raise_signal(signal.SIGTERM))
+    box: dict = {}
+
+    def at_start():
+        signal.raise_signal(signal.SIGTERM)  # before the program is known
+        box["seen"]["clock"][0] += 5          # it starts five seconds later
+
+    def on_timer(seen, timer):
+        if len(seen["timers"]) == 1:
+            seen["clock"][0] += 2
+            seen["batches"][0].on_stop("pressure")  # a second request, two seconds after the first
+    seen = box["seen"] = _watched_command(monkeypatch, at_start=at_start, on_timer=on_timer)
     assert frame.run_command(_python("import time; time.sleep(60)"), []) == 128 + signal.SIGTERM
-    assert seen["sent"] == [(signal.SIGTERM, False, 0.0), (signal.SIGKILL, False, frame.SETTINGS["end_seconds"])]
+    assert seen["sent"] == [(signal.SIGTERM, False, 5.0), (signal.SIGTERM, False, 7.0), (signal.SIGKILL, False, 9.0)]
+
+
+def test_the_grace_kill_of_a_timer_that_fires_once_the_program_has_ended_sends_nothing(tools, handlers, monkeypatch):
+    """The grace's KILL is sent by a timer. Fired after the program was marked ended (before its reap) and again after
+    the reap, it sends nothing."""
+    def in_wait(seen, when):
+        [timer] = seen["timers"]
+        timer.function(*timer.args)
+    seen = _watched_command(monkeypatch, in_wait=in_wait, at_start=lambda: signal.raise_signal(signal.SIGTERM))
+    assert frame.run_command(_python("import time; time.sleep(60)"), []) == 128 + signal.SIGTERM
+    assert [(sig, reaped) for sig, reaped, _ in seen["sent"]] == [(signal.SIGTERM, False)]
+
+
+def test_a_record_that_cannot_be_read_during_the_command_is_left_and_nothing_is_sent_by_it(tools, handlers,
+                                                                                         monkeypatch):
+    """Once the program's group is recorded the batch's record cannot be read: taking the group out of it does nothing
+    and says nothing, the program is reaped and its code given back; a signal by the record sends nothing."""
+    real_read = frame._read_state
+    unread = {"on": False}
+    monkeypatch.setattr(frame, "_read_state", lambda folder: None if unread["on"] else real_read(folder))
+    told: list = []
+    monkeypatch.setattr(frame, "_say", told.append)
+    answers = []
+
+    def in_wait(seen, when):
+        if when == "before":
+            answers.append(seen["batches"][0].signal_recorded(signal.SIGTERM))
+    seen = _watched_command(monkeypatch, in_wait=in_wait, on_record=lambda seen, held: unread.update(on=True))
+    assert frame.run_command(_python("import sys; sys.exit(3)"), []) == 3
+    assert answers == [False]
+    assert seen["sent"] == []
+    assert told == []
+
+
+@pytest.mark.parametrize("sender", ["a stop's TERM", "the grace's KILL"])
+def test_no_sender_is_inside_its_send_when_the_program_is_marked_ended_or_reaped(tools, handlers, tmp_path,
+                                                                                  monkeypatch, sender):
+    """Every signal to the program's group is sent under one lock, which the command takes to mark the program ended
+    before it reaps it. A sender, from another thread, is held inside its send while the program ends by itself. The
+    command must find the lock held when it comes to the mark, must not begin the reap while the sender is inside,
+    and nothing is sent once the reap has begun. Verdicts by the order of what happened, none by a time."""
+    go, ready = tmp_path / "go", tmp_path / "ready"
+    main = threading.main_thread()
+    events: list = []
+    state = {"inside": False, "reap_began": False}
+    come = threading.Event()
+    hold = signal.SIGTERM if sender == "a stop's TERM" else signal.SIGKILL
+    real_rlock = threading.RLock
+
+    class RecordingLock:
+        """The command's lock: asked by the command's own flow while a sender is inside its send, it is first tried
+        without waiting, and whether it was held or free is recorded."""
+
+        def __init__(self):
+            self.lock = real_rlock()
+
+        def acquire(self, blocking=True, timeout=-1):
+            if threading.current_thread() is main and state["inside"]:
+                got = self.lock.acquire(blocking=False)
+                events.append("free" if got else "held")
+                come.set()
+                return got or self.lock.acquire()
+            return self.lock.acquire(blocking, timeout)
+
+        def release(self):
+            self.lock.release()
+
+        def __enter__(self):
+            return self.acquire()
+
+        def __exit__(self, *exc):
+            self.release()
+
+    def in_wait(seen, when):
+        if when == "before":
+            if state["inside"]:
+                events.append("reap while inside")
+            state["reap_began"] = True
+            come.set()
+
+    def helper(seen, held):
+        end = time.monotonic() + 30
+        while not ready.exists() and time.monotonic() < end:  # the program ignores TERM from here on
+            time.sleep(0.01)
+        held.on_stop("pressure")
+        if sender == "the grace's KILL":
+            [timer] = seen["timers"]
+            timer.function(*timer.args)
+    helpers: list = []
+
+    def on_record(seen, held):
+        helpers.append(threading.Thread(target=helper, args=(seen, held), daemon=True))
+        helpers[-1].start()
+    seen = _watched_command(monkeypatch, in_wait=in_wait, on_record=on_record)
+    monkeypatch.setattr(frame, "threading", types.SimpleNamespace(**{**vars(frame.threading), "RLock": RecordingLock}))
+    spy = os.killpg
+
+    def killpg(pgid, sig):
+        if sig == hold and threading.current_thread() is not main and "held inside" not in events:
+            events.append("held inside")
+            state["inside"] = True
+            go.write_text("")  # the program ends by itself
+            if not come.wait(30):
+                events.append("the command came neither to the lock nor to the reap")
+            if state["reap_began"]:
+                events.append("not sent: the reap had begun")
+            else:
+                events.append("sent")
+                try:
+                    spy(pgid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            state["inside"] = False
+            return None
+        return spy(pgid, sig)
+    monkeypatch.setattr(frame.os, "killpg", killpg)
+    code = ("import os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nopen(sys.argv[2], 'w').close()\n"
+            "end = time.monotonic() + 60\nwhile not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+            "    time.sleep(0.01)\n")
+    assert frame.run_command(_python(code, str(go), str(ready)), []) == 0, events
+    for thread in helpers:
+        thread.join(30)
+    assert events == ["held inside", "held", "sent"], events
+    assert [s for s in seen["sent"] if s[1]] == []
 
 
 # --- the command line ---------------------------------------------------------------------------------------------------
@@ -1877,6 +2038,33 @@ def test_two_closes_at_once_only_one_gets_past_the_check(tools, monkeypatch):
         second.join(30)
     assert passed == ["first"], passed
     assert not first.is_alive() and not second.is_alive()
+
+
+@pytest.mark.parametrize("said, pgid, named", [
+    (None, 2027, None),
+    ("   2027    2027 Zs\n   2028    2027 S\n", 2027, [2028]),
+    ("75126 75126 Z\n", 75126, []),
+    ("\n   2028    2027 S\n\n", 2027, [2028]),
+    ("   3000    3001 S\n   2028    2027 S\n", 2027, [2028]),
+    ("2028 2027\n", 2027, None),
+    ("abc 2027 S\n", 2027, None),
+    ("2028 x S\n", 2027, None),
+], ids=["unreadable", "the runner's rows", "this computer's zombie alone", "blank lines", "another group",
+        "two columns", "a number that is none", "a group that is none"])
+def test_what_is_left_of_a_group_is_read_from_the_table_without_its_zombies(monkeypatch, said, pgid, named):
+    """The process table's rows as ps printed them on the runner and on this computer: a zombie, by the first letter
+    of its state, is not named, nor is another group's member; a blank line is skipped; a table that cannot be read,
+    or a row that is not three columns of a number, a number and a state, gives None."""
+    asked = []
+    monkeypatch.setattr(frame, "_said", lambda tool, args, seconds=None: (asked.append((tool, args)), said)[1])
+    assert frame.group_members(pgid) == named
+    assert asked == [("ps", ["-A", "-o", "pid=,pgid=,stat="])]
+
+
+def test_a_record_without_a_start_gets_no_signal_when_the_leaders_start_cannot_be_read(monkeypatch):
+    sent = _groups(monkeypatch, exists=True, group=True, start=None, ends_on=signal.SIGTERM)
+    assert frame.send_confirmed(GROUP, None, signal.SIGTERM) is False
+    assert sent == []
 
 
 def test_the_one_sending_function_sends_only_to_a_confirmed_leader(monkeypatch):
