@@ -98,6 +98,11 @@ SETTINGS: dict[str, object] = {
     "retry_seconds": 1,        # a reading that fails is tried once more after this; a second failure stops
     "end_seconds": 10,         # between asking the programs of a batch to end and ending them
     "command_seconds": 60,     # the bound of time for one call the frame makes itself
+    # How long a change of a batch's record waits for the record's lock. Only the batch's own two threads and the first
+    # start of a command on the path take it, each for under a millisecond (0.39 ms the longest of 2,000 changes on the
+    # automatic check's machine), so one that holds it for seconds is frozen or hostile. Too long, and a stop asks the
+    # programs to end that much later (the readings come every every_seconds); too short, and a sound start is refused.
+    "record_lock_seconds": 5,
 }
 PENDING = ("pressure_level", "swap_used_gb", "fseventsd_gb")
 
@@ -847,6 +852,34 @@ def _write_state(folder: Path, state: dict) -> None:
     part.replace(folder / "state.json")
 
 
+def _change_state(folder: Path, change) -> dict | None:
+    """The one way the record of a batch is changed once it is made: under the record's lock, which the batch's threads
+    and the command on the path take alike, the record is read, given to change, and what change gives back is
+    written. The lock is tried without waiting until record_lock_seconds have passed; past them it raises. A batch whose
+    folder is gone has no record: nothing is changed and nothing is said."""
+    try:
+        fd = os.open(folder / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        return None
+    try:
+        deadline = _clock() + float(SETTINGS["record_lock_seconds"])
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if _clock() >= deadline:
+                    raise TimeoutError(f"the batch's record was held by another past {SETTINGS['record_lock_seconds']} "
+                                       "seconds") from None
+                _pause(0.01)
+        state = change(_read_state(folder))
+        if state is not None:
+            _write_state(folder, state)
+        return state
+    finally:
+        os.close(fd)
+
+
 def _docker(args: list[str]) -> subprocess.CompletedProcess | None:
     return _run("docker", args)
 
@@ -1039,7 +1072,7 @@ class _Checks:
     worktrees: list[Path]
 
     def _stopped_reason(self) -> str | None:
-        return getattr(self, "_refusing", None) or (_read_state(self.folder) or {}).get("stopped")
+        return self.stopping or (_read_state(self.folder) or {}).get("stopped")
 
     def _refuse_if_stopped(self) -> None:
         reason = self._stopped_reason()
@@ -1048,16 +1081,12 @@ class _Checks:
 
     def _made(self) -> None:
         state = _read_state(self.folder)
-        if state is not None and not state.get("made"):
-            state["made"] = True
-            _write_state(self.folder, state)
+        if state is not None and not state.get("made"):  # once "made" is written, a start takes no lock
+            _change_state(self.folder, lambda now: None if now is None else {**now, "made": True})
 
     def made(self) -> None:
         """Note that the batch made a container by another way (the pilot's Harbor), so that space is given back."""
-        state = _read_state(self.folder)
-        if state is not None:
-            state.update(made=True, by_other_way=True)
-            _write_state(self.folder, state)
+        _change_state(self.folder, lambda now: None if now is None else {**now, "made": True, "by_other_way": True})
 
     def _own(self, name: str) -> bool:
         return _label_of(name) == self.run_id
@@ -1198,8 +1227,8 @@ class Batch(_Checks):
         self.run_id = secrets.token_hex(16)
         self.folder = Path()
         self.tmp = Path()
-        self.stopped: str | None = None
-        self._refusing: str | None = None
+        self.stopped: str | None = None    # a stop is done: its programs were asked to end and its containers collected
+        self.stopping: str | None = None   # a stop was asked: set before anything of the stop is done
         self.start_free: int | None = None
         self._fd: int | None = None
         self._ended = threading.Event()
@@ -1230,6 +1259,10 @@ class Batch(_Checks):
         (root / "holder").write_text(json.dumps({"pid": os.getpid(), "run": self.run_id}), encoding="utf-8")
 
     def open(self) -> "Batch":
+        if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+            raise _refuse("children_ignored", "this process ignores SIGCHLD, so the system would reap its programs and "
+                                              "a call that failed would read as one that ended well; whoever owns the "
+                                              "process sets it to its default first")
         root = _safe_root()
         self._lock(root)
         try:
@@ -1288,13 +1321,13 @@ class Batch(_Checks):
     def stop(self, reason: str, read: dict | None = None) -> None:
         """Past a line: start no more, tell whoever runs the batch, which stops its programs, and remove the
         batch's containers."""
-        self._refusing = reason
-        state = _read_state(self.folder)
-        if state is not None:
-            state["stopped"] = reason
-            _write_state(self.folder, state)
-        _say({"stopped": reason, "message": MESSAGES.get(reason, reason), "readings": read, "run": self.run_id})
+        self.stopping = reason
         try:
+            try:
+                _change_state(self.folder, lambda now: None if now is None else {**now, "stopped": reason})
+            except OSError as err:  # the stop goes on: its programs are asked to end and its containers collected
+                _say({"record": f"{type(err).__name__}: {err}", "run": self.run_id})
+            _say({"stopped": reason, "message": MESSAGES.get(reason, reason), "readings": read, "run": self.run_id})
             if self.on_stop is not None:
                 try:
                     self.on_stop(reason)
@@ -1315,18 +1348,20 @@ class Batch(_Checks):
     def record_group(self, pgid: int) -> str | None:
         """Note the group of the batch's program and when its leader started; returns that start."""
         started = started_at(pgid)
-        state = _read_state(self.folder) or {}
-        state.update(pgid=pgid, child_started=started)
-        _write_state(self.folder, state)
+        try:
+            _change_state(self.folder, lambda now: {**(now or {}), "pgid": pgid, "child_started": started})
+        except OSError as err:  # whoever started the program still holds it; the record names no start of it
+            _say({"record": f"{type(err).__name__}: {err}", "run": self.run_id})
+            return None
         return started
 
     def forget_group(self) -> None:
-        """The record no longer names the program's group: the command reaps it next."""
-        state = _read_state(self.folder)
-        if state is not None:
-            state.pop("pgid", None)
-            state.pop("child_started", None)
-            _write_state(self.folder, state)
+        """The record no longer names the program's group: the command reaps it next, whether or not that was written."""
+        try:
+            _change_state(self.folder, lambda now: None if now is None else {
+                key: value for key, value in now.items() if key not in ("pgid", "child_started")})
+        except OSError as err:
+            _say({"record": f"{type(err).__name__}: {err}", "run": self.run_id})
 
     def signal_recorded(self, sig: int) -> bool:
         """A signal to the group the record names, by the frame's one sending function."""
@@ -1406,6 +1441,7 @@ class Joined(_Checks):
         self.tmp = folder / "tmp"
         self.worktrees = [Path(w) for w in state.get("worktrees", [])]
         self.stopped = None
+        self.stopping = None
         self.state = state
 
     def _refuse_if_gone(self) -> None:
@@ -1596,6 +1632,7 @@ def shim(folder: str, mode: str, args: list[str]) -> int:
     """The container command that a frame run puts first on the path of its programs: the same reading and checks
     as code gets, without folders named on a call or folders of the container machine. In the mode `refuse` it
     refuses every call."""
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # the frame's own process: its calls read the codes they end with
     try:
         if mode == "refuse":
             return _shim_refuse("refuse_all", "in the automatic check the container tool is reached only through the "
@@ -1662,7 +1699,7 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
     def end_what_is_left() -> int:
         """Wait for the program without reaping it; mark it ended, after which nothing is sent by anyone; end what is
         left of its group while its number is still held (_end_held_group); take the group out of the batch's record;
-        then reap it. Where the program is not held by this process (the system reaped it), nothing is sent."""
+        then reap it. After the mark nothing is sent."""
         held_here = True
         while True:
             try:
@@ -1678,10 +1715,7 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
             deadline = ended["deadline"]
         if held_here:
             _end_held_group(child.pid, deadline)
-        try:
-            held.forget_group()
-        except Exception as err:  # noqa: BLE001 - the program is reaped all the same; what failed is said
-            _say({"record": f"{type(err).__name__}: {err}", "run": held.run_id})
+        held.forget_group()  # a record it could not change is said there; the program is reaped all the same
         return child.wait()
 
     def stop_child(reason: str) -> None:
@@ -1691,7 +1725,10 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
         stop["signal"] = signum
         end_child()
 
-    # the signals are taken before the batch opens, so that none comes between the start of the command and them
+    # the signals are taken before the batch opens, so that none comes between the start of the command and them; the
+    # system reaps no program of this process by itself, and none of the three is blocked here or in the program
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, forward)
     try:
@@ -1707,13 +1744,13 @@ def run_command(command: list[str], worktrees: list[str], refuse_all: bool = Fal
             print(json.dumps({"refused": True, "reason": "command", "message": str(err)}), file=sys.stderr)
             return 2
         held.record_group(child.pid)
-        if stop["signal"] is not None or held.stopped:
+        if stop["signal"] is not None or held.stopping:
             end_child()  # a signal or a stop that came before the program was known
         code = end_what_is_left()
     finally:
         held.close()
-    if held.stopped:
-        print(json.dumps({"stopped": held.stopped, "message": MESSAGES.get(held.stopped, "")}), file=sys.stderr)
+    if held.stopping:
+        print(json.dumps({"stopped": held.stopping, "message": MESSAGES.get(held.stopping, "")}), file=sys.stderr)
         return 3
     if stop["signal"] is not None:
         return 128 + stop["signal"]
