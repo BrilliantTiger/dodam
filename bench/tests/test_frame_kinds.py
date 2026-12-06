@@ -231,23 +231,47 @@ def test_a_batch_whose_own_start_cannot_be_read_does_not_open(tools, tmp_path):
         frame.use_tools(**before)
 
 
-def test_the_programs_of_a_dead_run_end_when_their_group_outlives_its_leader(tools):
-    group = subprocess.Popen(["sh", "-c", "sleep 30 & exit 0"], start_new_session=True)
+def test_the_programs_of_a_dead_run_whose_leader_is_gone_get_no_signal_and_a_line_says_their_group_exists(
+        tools, monkeypatch, capsys):
+    """A dead run whose recorded leader is gone: nothing confirms that its number is still the run's, so nothing is
+    sent to it, and one line says that a group with that number exists. What the leader left behind runs on. A probe
+    with signal 0 is not counted as sent: the frame asks after a number with it, and the stand-in passes it on
+    unrecorded. (A dead
+    run's program that still runs, with its start as recorded, gets one KILL: test_frame.py's
+    test_what_a_run_that_was_killed_left_is_ended_and_removed_by_the_next_batch.)"""
+    # The member must outlive the close for the last assertion: a close that took longer than its 30 seconds fails
+    # the test, and never passes it.
+    group = subprocess.Popen(["sh", "-c", "sleep 30 & echo $!; exit 0"], start_new_session=True,
+                             stdout=subprocess.PIPE, text=True)
+    member = int(group.stdout.readline())
     group.wait()  # the leader is gone; the program it left holds the group
+    group.stdout.close()
     pgid = group.pid
+    sent = []
+    real_killpg, real_kill = os.killpg, os.kill
+
+    def killpg(number, sig):
+        if sig:
+            sent.append(("killpg", number, sig))
+        return real_killpg(number, sig)
+
+    def kill(number, sig):
+        if sig:
+            sent.append(("kill", number, sig))
+        return real_kill(number, sig)
     try:
-        os.killpg(pgid, 0)
         _record(frame.ROOT, "e" * 32, {"pid": _dead_pid(), "started": "x", "pgid": pgid, "child_started": "y"})
-        frame.Batch().open().close()
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(pgid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail("the programs of a dead run were left running when their leader had gone")
+        capsys.readouterr()
+        with monkeypatch.context() as spying:
+            spying.setattr(frame.os, "killpg", killpg)
+            spying.setattr(frame.os, "kill", kill)
+            frame.Batch().open().close()
+        said = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+        assert [s for s in sent if s[1] in (pgid, -pgid, member)] == [], sent
+        assert said.count({"frame": {"group": "a group with the recorded number exists and got no signal",
+                                     "run": "e" * 32, "pgid": pgid}}) == 1, said
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(member)], capture_output=True, text=True).stdout.strip()
+        assert state and not state.startswith("Z"), f"the member's state is {state!r}"
     finally:
         try:
             os.killpg(pgid, signal.SIGKILL)
