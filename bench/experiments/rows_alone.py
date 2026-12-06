@@ -1,5 +1,6 @@
-"""On the side branch only, never merged: the breaking rule's own functions, run on the rows of the functions that the
-last two commits of the pull request changed (close, stop, _measure and _run of the frame) alone."""
+"""On the side branch only, never merged: the breaking rule's own functions, run alone on the rows of the frame's
+command (run_command and its wait, end_what_is_left), which the last commit changed, and on the two rows of the first
+test of close, whose second part a new test holds."""
 import json
 import sys
 from pathlib import Path
@@ -8,16 +9,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import frame_breaks as fb  # noqa: E402
 
 FILE = "bench/dodambench/frame.py"
-FUNCTIONS = {"close", "stop", "_measure", "_run"}
+FUNCTIONS = {"run_command", "end_what_is_left"}
+GUARD = "self._closed or self._fd is None"
 
 
 def main(argv):
     index, parts = (int(n) for n in argv[1].split("/"))
     found = fb.breaks()
-    chosen = [b for b in found if b["file"] == FILE and b["function"] in FUNCTIONS]
+    chosen = [b for b in found if b["file"] == FILE and (b["function"] in FUNCTIONS or (
+        b["function"] == "close" and b["kind"] == "operand taken out" and b["find"].strip() == GUARD))]
     print(json.dumps({"chosen": len(chosen), "of": len(found),
                       "functions": sorted({b["function"] for b in chosen})}), flush=True)
-    if {b["function"] for b in chosen} != FUNCTIONS:
+    if {b["function"] for b in chosen} != FUNCTIONS | {"close"}:
         return 2
     mine = chosen[index - 1::parts]
     base = fb.run_one(None, FILE)

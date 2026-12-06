@@ -1,5 +1,5 @@
-# On this side branch only, never merged: the breaking rule's own functions on the rows of the frame's close, stop,
-# _measure and _run alone, at the pull request's head. One job.
+# On this side branch only, never merged: the breaking rule's own functions on the rows of the frame's command and
+# of the first test of close alone, at the pull request's head. One job.
 name: ci
 
 on:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   breaks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +30,7 @@ jobs:
       # head this branch was made from.
       - name: Put the pull request's workflow in place
         run: |
-          git show 9939c2e:.github/workflows/ci.yml > .github/workflows/ci.yml
+          git show b51a5c1:.github/workflows/ci.yml > .github/workflows/ci.yml
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"

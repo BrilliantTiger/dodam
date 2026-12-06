@@ -529,6 +529,55 @@ def test_a_batch_asked_to_close_from_its_own_reading_refuses_and_its_stop_still_
     assert not held.folder.exists()
 
 
+class _SecondWait(Exception):
+    """A second close entered the wait for the batch's reading."""
+
+
+def test_a_close_that_finds_the_batch_closing_returns_at_once_and_changes_nothing(tools, monkeypatch):
+    """What a second close promises: a close that finds the batch closing or closed returns at once and changes
+    nothing; that nothing of the batch calls a tool once close has returned is said of the close that closes it. The
+    first close is inside its wait for a reading held in a call when the second is made. The wait is entered once, by
+    the close that closes the batch; the verdict is who entered it, read by no clock."""
+    said = []
+    real_say = frame._say
+    monkeypatch.setattr(frame, "_say", lambda what: (said.append(what), real_say(what)))
+    monkeypatch.setattr(frame, "PLATFORM", "darwin")
+    monkeypatch.setattr(frame, "free_disk", lambda path: 100 * GIB)
+    monkeypatch.setitem(frame.SETTINGS, "every_seconds", 0.05)
+    held = frame.Batch(on_stop=lambda reason: None).open()
+    inside, let_go = _held_inside_a_call(monkeypatch, held)
+    real_join = held._watch.join
+    entered, waiting = [], threading.Event()
+
+    def wait_entered(timeout=None):
+        entered.append(threading.current_thread().name)
+        if len(entered) > 1:
+            raise _SecondWait()
+        waiting.set()
+        return real_join(timeout)
+    held._watch.join = wait_entered
+    first = threading.Thread(target=held.close, name="the first close")
+    try:
+        assert inside.wait(30), "no reading began a call"
+        first.start()
+        assert waiting.wait(30), "the first close did not reach its wait"
+        before = (len(tools.calls()), len(said))
+        try:
+            held.close()
+        except _SecondWait:
+            pass
+        held_still, first_waits = held._watch.is_alive(), first.is_alive()
+        after = (len(tools.calls()), len(said))
+    finally:
+        let_go.set()
+        first.join(30)
+        real_join(30)
+    assert entered == ["the first close"], entered
+    assert held_still and first_waits and after == before
+    assert not first.is_alive() and not held._watch.is_alive()
+    assert not held.folder.exists()
+
+
 def test_a_stop_without_whoever_runs_the_batch_says_the_stop_and_nothing_else(tools, capsys):
     with frame.Batch() as held:
         capsys.readouterr()
@@ -1495,9 +1544,6 @@ def test_the_program_is_waited_for_without_being_reaped_before_what_is_left_of_i
     monkeypatch.setattr(frame.os, "waitid", waitid)
     assert frame.run_command(_python("pass"), []) == 0
     assert len(asked) == 1 and asked[0][0] == os.P_PID and asked[0][2] == os.WEXITED | os.WNOWAIT
-    # where the system has no way to wait without reaping, the program is reaped and its group ended all the same
-    monkeypatch.delattr(frame.os, "waitid")
-    assert frame.run_command(_python("import sys; sys.exit(5)"), []) == 5
 
 
 # --- the command line ---------------------------------------------------------------------------------------------------
@@ -1720,10 +1766,26 @@ def test_a_frame_run_is_joined_and_lends_its_folder_only_by_a_name_of_its_shape_
         assert frame._outer_temporary() == [], name
 
 
-def test_where_the_system_has_no_flag_to_wait_without_reaping_the_program_is_reaped_all_the_same(tools, handlers,
-                                                                                                  monkeypatch):
-    monkeypatch.delattr(frame.os, "WNOWAIT")
-    assert frame.run_command(_python("import sys; sys.exit(5)"), []) == 5
+@pytest.mark.parametrize("missing", ["waitid", "WNOWAIT"])
+def test_where_the_interpreter_cannot_wait_without_reaping_the_command_is_refused_before_it_starts(
+        tools, handlers, tmp_path, monkeypatch, capsys, missing):
+    """Every signal to the program's group is sent under one lock, and only while the program is not reaped. Without
+    a way to wait for the program without reaping it, the wait would hold that lock for the program's whole run: a
+    stop of the batch, and the KILL after the grace, would reach the program only once it had ended by itself. So
+    such an interpreter's command is refused before anything starts, in words that say what is missing."""
+    monkeypatch.delattr(frame.os, missing)
+    kept = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    ran = tmp_path / "ran"
+    capsys.readouterr()
+    assert frame.run_command(_python("import sys; open(sys.argv[1], 'w').write('1')", str(ran)), []) == 2
+    said = capsys.readouterr().err.strip().splitlines()
+    assert [json.loads(line) for line in said] == [{
+        "refused": True, "reason": "interpreter",
+        "message": f"this Python has no os.{missing}, so it cannot wait for the program without reaping it"}]
+    assert not ran.exists()
+    assert {sig: signal.getsignal(sig) for sig in kept} == kept
+    assert not (frame.ROOT / "runs").exists() or list((frame.ROOT / "runs").iterdir()) == []
+    assert tools.calls() == []
 
 
 IGNORING_CHILD = "import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nopen(sys.argv[1], 'w').write('1')\ntime.sleep(300)\n"
