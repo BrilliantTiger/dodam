@@ -1766,7 +1766,8 @@ def test_the_mark_waits_for_a_stop_between_its_term_and_the_record_of_its_deadli
                                                                                      monkeypatch):
     """A stop's TERM and the record of the grace's deadline are one step under the command's lock. The stop's thread
     is held between them (in its reading of the clock) while the program's leader ends of that TERM and a member that
-    ignores it lives on. The command must find the lock held when it comes to mark the program ended; then exactly one
+    ignores it lives on; the command's question for the lock is answered only once the stop sits there, so that no
+    order is left to the scheduler. The command must find the lock held when it comes to mark the program ended; then exactly one
     TERM goes to the group, and what is left of it is given the deadline the stop wrote. Verdicts by what happened,
     none by a time."""
     monkeypatch.setitem(frame.SETTINGS, "end_seconds", 4)
@@ -1774,13 +1775,14 @@ def test_the_mark_waits_for_a_stop_between_its_term_and_the_record_of_its_deadli
     main = threading.main_thread()
     events: list = []
     state = {"between": False, "held_once": False, "stopper": None}
-    come = threading.Event()
+    come, in_clock = threading.Event(), threading.Event()
     real_rlock = threading.RLock
 
     class RecordingLock:
-        """The command's lock: asked by the command's own flow while the stop is between its TERM and its deadline,
-        it is first tried without waiting. Held: the stop may go on at once. Free: the stop goes on only when the
-        command's flow lets the lock go again, after it has read the deadline."""
+        """The command's lock: asked by the command's own flow once the stop has been asked, it waits until the stop's
+        thread sits in its reading of the clock, between its TERM and its deadline, and is then tried without waiting.
+        Held: the stop may go on at once. Free: the stop goes on only when the command's flow lets the lock go again,
+        after it has read the deadline."""
 
         def __init__(self):
             self.lock = real_rlock()
@@ -1788,6 +1790,8 @@ def test_the_mark_waits_for_a_stop_between_its_term_and_the_record_of_its_deadli
 
         def acquire(self, blocking=True, timeout=-1):
             if threading.current_thread() is main and state["between"]:
+                if not in_clock.wait(30):
+                    events.append("the stop did not come to its reading of the clock")
                 got = self.lock.acquire(blocking=False)
                 events.append("free" if got else "held")
                 if got:
@@ -1819,6 +1823,10 @@ def test_the_mark_waits_for_a_stop_between_its_term_and_the_record_of_its_deadli
         end = time.monotonic() + 30
         while not leader_ready.exists() and time.monotonic() < end:  # the member ignores TERM from here on
             time.sleep(0.01)
+        # between from before the stop is asked: the command comes to the mark only once the leader has ended of
+        # the stop's TERM, so every question of the command about the lock from then on is seen
+        state["between"] = True
+        events.append("between")
         held.on_stop("pressure")
 
     def on_record(seen, held):
@@ -1831,8 +1839,7 @@ def test_the_mark_waits_for_a_stop_between_its_term_and_the_record_of_its_deadli
     def clock():
         if threading.current_thread() is state["stopper"] and not state["held_once"]:
             state["held_once"] = True
-            state["between"] = True
-            events.append("between")
+            in_clock.set()
             if not come.wait(30):
                 events.append("the command came neither to the lock nor to the reap")
             state["between"] = False
